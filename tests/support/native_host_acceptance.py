@@ -384,6 +384,8 @@ def verify_ssh_discovery_rotation():
     if ssh_discovery() != original:
         raise ValueError('retired SSH host key remained discoverable')
 
+def verify_ssh_discovery():
+    ssh_discovery_handshake(ssh_discovery(), 'ssh-ed25519', expected=b'Permission denied')
 
 def prepare():
     baseline=json.loads((ROOT/'baseline.json').read_text())
@@ -490,7 +492,7 @@ def prepare():
 def runtime():
     import fixture_runtime
     fixture_runtime.prepare()
-    ssh_discovery_handshake(ssh_discovery(), 'ssh-ed25519', expected=b'Permission denied')
+    verify_ssh_discovery()
 
 
 def fixture_failure_observation(selected, deadline):
@@ -591,7 +593,6 @@ def verify_reboot():
     expected=json.loads(Path('/etc/komizo/capacity.json').read_text())
     import fixture_runtime
     fixture_runtime.verify_reboot()
-    ssh_discovery_handshake(ssh_discovery(), 'ssh-ed25519', expected=b'Permission denied')
     actual_boundaries(expected,phase='post-reboot')
     report=json.loads((ROOT/'report.json').read_text())
     if report['profile']=='functional':
@@ -604,4 +605,5 @@ def verify_reboot():
 
 
 if __name__=='__main__':
-    {'bootstrap':prepare,'runtime':runtime,'evidence':evidence,'verify-reboot':verify_reboot}[sys.argv[1]]()
+    {'bootstrap':prepare,'runtime':runtime,'evidence':evidence,'verify-reboot':verify_reboot,
+        'verify-ssh-discovery':verify_ssh_discovery}[sys.argv[1]]()
