@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: bb96e9081fc173b04a87de1bf7bf7b6296e8e0e32cc1d8a6e10ff8c2abf1dbd0 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 9c4c88dff2d6b662c5ecded0b69600664f444406bcb34b1215038e7a8d4ea077 -->
 
 # komizo
 
@@ -55,6 +55,8 @@ komizo-box install --authorized-keys /absolute/path/submission-public-keys
 ```
 
 Bootstrap verifies the Caddy executable and provenance receipt, manages fixed OpenRC infrastructure services and creates the restricted `komizo-submit` account and independent unprivileged `komizo-proxy` account. Individual applications do not receive host SSH accounts. GitHub application/action authorization is checked independently inside the protected controller; possession of a submission key grants no application authority.
+
+To enable SSH host key discovery for CI, add `"ssh_host_keys": {"hostname": "server.example", "port": 22}` to `/etc/komizo/proxy.json`. Assign that hostname to the host's public ingress and reserve it for the platform. Caddy manages TLS and serves the public key document at `https://server.example/.well-known/komizo-ssh-host-keys`. Bootstrap publishes the document from the system `sshd` configuration. When enabling discovery on an installed host or after reloading `sshd` with rotated keys, run `komizo-box publish-ssh-host-keys` as root and verify a fresh HTTPS fetch and strict SSH connection before relying on discovery.
 
 Policy types and finite constraints are defined in [the deployment model](src/deployment/model.rs) and [validation](src/deployment/validation.rs). Protected policy, state and secret files remain private. Installed public assets use a separate readable, immutable serving cache.
 
