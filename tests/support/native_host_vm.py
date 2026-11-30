@@ -870,6 +870,7 @@ def main():
                 if not before or before == after:
                     raise ValueError('native host acceptance did not observe a real guest reboot')
                 guest.command('python3 /root/native-host/acceptance.py verify-reboot', timeout=180)
+                guest.command('python3 /root/native-host/acceptance.py verify-ssh-discovery', timeout=30)
                 result = guest.command('cat /root/native-host/report.json', capture_output=True).stdout
                 (args.output / 'report.json').write_bytes(result)
                 accepted = json.loads(result)

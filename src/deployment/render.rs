@@ -181,6 +181,20 @@ pub fn catchall() -> String {
     out
 }
 
+pub(super) fn ssh_host_keys(host: &str, document: &str) -> String {
+    let mut out = format!("{host} {{\n");
+    baseline(&mut out);
+    let (directory, file) = document
+        .rsplit_once('/')
+        .expect("absolute publication path");
+    write!(
+        out,
+        "route {{\n@sshKeys {{\nmethod GET HEAD\npath_regexp ^/[.]well-known/komizo-ssh-host-keys$\n}}\nhandle @sshKeys {{\nheader Cache-Control no-store\nheader Content-Type application/json\nrewrite * /{file}\nfile_server {{\nroot {directory}\n}}\n}}\nrespond 404\n}}\n}}\n"
+    )
+    .unwrap();
+    out
+}
+
 pub fn sites(
     document: &ReleaseDocument,
     assets_root: &str,

@@ -14,6 +14,7 @@ BINARY = '/usr/local/bin/komizo-box'
 CONTROLLER = 'komizo-controller'
 PROXY = 'komizo-proxy'
 MiB = 1 << 20
+DISCOVERY_HOST = 'ssh-discovery.localhost'
 
 
 def run(argv, *, ok=True, **options):
@@ -313,6 +314,79 @@ def actual_boundaries(expected,*,phase='bootstrap'):
     ready_notifications_absent()
 
 
+def ssh_discovery():
+    ca = '/var/lib/komizo-proxy/data/pki/authorities/local/root.crt'
+    origin = 'https://' + DISCOVERY_HOST
+    endpoint = '/.well-known/komizo-ssh-host-keys'
+    curl = ['curl', '-sS', '--max-time', '3', '--cacert', ca,
+            '--resolve', DISCOVERY_HOST + ':443:127.0.0.1']
+    headers = ROOT/'ssh-discovery-headers'
+    deadline = time.monotonic() + 20
+    while True:
+        response = run([*curl, '-f', '-D', str(headers), origin+endpoint], ok=False)
+        if response.returncode == 0:
+            break
+        if time.monotonic() >= deadline:
+            raise ValueError('trusted proxy discovery endpoint did not become available')
+        time.sleep(.25)
+    if not {'cache-control: no-store', 'content-type: application/json'}.issubset(
+            headers.read_text().lower().splitlines()):
+        raise ValueError('SSH discovery response has incorrect headers')
+    document = json.loads(response.stdout)
+    if document != json.loads(Path('/etc/komizo-proxy/ssh-host-keys.json').read_bytes()):
+        raise ValueError('served SSH public keys differ from their protected publication')
+    if (document['kind'], document['version'], document['hostname'], document['port']) != (
+            'komizo.ssh-host-keys', 1, DISCOVERY_HOST, 22):
+        raise ValueError('wrong discovery identity')
+    for path, flags in [('/', []), ('/ssh-host-keys.json', []), (endpoint + '/', []),
+                        (endpoint, ['-X', 'POST'])]:
+        if run([*curl, *flags, '-o', '/dev/null', '-w', '%{http_code}', origin+path]).stdout != b'404':
+            raise ValueError('platform site exposes a path or method outside discovery')
+    return {key['type'] + ' ' + key['blob'] for key in document['keys']}
+
+
+def ssh_discovery_handshake(keys, algorithm, *, expected):
+    pins = ROOT/'discovery-known-hosts'
+    write(pins, ''.join('127.0.0.1 ' + key + '\n' for key in sorted(keys)).encode())
+    result = run(['ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3',
+                  '-o', 'StrictHostKeyChecking=yes', '-o', 'GlobalKnownHostsFile=/dev/null',
+                  '-o', 'UserKnownHostsFile=' + str(pins), '-o', 'PreferredAuthentications=none',
+                  '-o', 'HostKeyAlgorithms=' + algorithm, 'root@127.0.0.1', 'true'], ok=False)
+    if expected not in result.stderr:
+        raise ValueError('SSH handshake did not produce the expected host verification result')
+
+
+def verify_ssh_discovery_rotation():
+    original = ssh_discovery()
+    ssh_discovery_handshake(original, 'ssh-ed25519', expected=b'Permission denied')
+    new_key = Path('/etc/ssh/ssh_host_komizo_discovery_ecdsa_key')
+    run(['ssh-keygen', '-q', '-t', 'ecdsa', '-b', '521', '-N', '', '-f', str(new_key)])
+    added = ' '.join(new_key.with_suffix('.pub').read_text().split()[:2])
+    override = Path('/etc/ssh/sshd_config.d/79-komizo-discovery-fixture.conf')
+    settings = run(['sshd', '-T']).stdout.decode().splitlines()
+    paths = [line.split(' ', 1)[1] for line in settings if line.startswith('hostkey ')]
+    write(override, ''.join('HostKey ' + str(path) + '\n' for path in [*paths, new_key]).encode())
+    try:
+        run(['sshd', '-t'])
+        run(['rc-service', 'sshd', 'reload'])
+        run([BINARY, 'publish-ssh-host-keys'])
+        after = ssh_discovery()
+        if after != original | {added}:
+            raise ValueError('effective SSH host key addition was not published')
+        ssh_discovery_handshake(original, 'ecdsa-sha2-nistp521', expected=b'Host key verification failed')
+        ssh_discovery_handshake(after, 'ecdsa-sha2-nistp521', expected=b'Permission denied')
+    finally:
+        override.unlink()
+        run(['rc-service', 'sshd', 'reload'])
+        run([BINARY, 'publish-ssh-host-keys'])
+        new_key.unlink()
+        new_key.with_suffix('.pub').unlink()
+    if ssh_discovery() != original:
+        raise ValueError('retired SSH host key remained discoverable')
+
+def verify_ssh_discovery():
+    ssh_discovery_handshake(ssh_discovery(), 'ssh-ed25519', expected=b'Permission denied')
+
 def prepare():
     baseline=json.loads((ROOT/'baseline.json').read_text())
     os_release=dict(line.split('=',1) for line in Path('/etc/os-release').read_text().splitlines() if '=' in line)
@@ -331,8 +405,10 @@ def prepare():
     if run(['stat','-fc','%T','/sys/fs/cgroup']).stdout.strip()!=b'cgroup2fs':raise ValueError('guest does not have real unified cgroup v2')
     directory=Path('/etc/komizo');directory.mkdir(mode=0o700,exist_ok=True);directory.chmod(0o700)
     expected=capacity();write(directory/'capacity.json',expected)
-    write(directory/'proxy.json',{'kind':'komizo.proxy','version':1,'trusted_proxies':[]})
+    write(directory/'proxy.json',{'kind':'komizo.proxy','version':1,'trusted_proxies':[],
+          'ssh_host_keys':{'hostname':DISCOVERY_HOST,'port':22}})
     run([BINARY,'install','--authorized-keys',str(ROOT/'submission.pub')],timeout=240)
+    verify_ssh_discovery_rotation()
     proxy_receipt=Path('/etc/komizo-proxy/binary.json');accepted_receipt=proxy_receipt.read_bytes()
     run(['runuser','-u','komizo-proxy','--',BINARY,'proxy-guard'])
     changed=json.loads(accepted_receipt);changed['binary_sha256']='sha256:'+'0'*64
@@ -408,13 +484,15 @@ def prepare():
         'checks':{'supported_host':'passed','root_peer':'passed','forged_owner_peer':'passed','proxy_uid':'passed',
             'proxy_asset_write_refusal':'passed','proxy_process_metadata_isolation':'passed','secret_isolation':'passed',
             'kernel_limits':'passed','unsafe_filesystem':'passed','idempotent_install':'passed','managed_bootstrap_upgrade':'passed','foreign_bootstrap_bytes_refused':'passed',
-            'apparmor_override_refused':'passed','typed_dns_helper_refusal':'passed','native_proxy_source_receipt':'passed','unprivileged_proxy_digest_guard':'passed'}}
+            'apparmor_override_refused':'passed','typed_dns_helper_refusal':'passed','native_proxy_source_receipt':'passed','unprivileged_proxy_digest_guard':'passed',
+            'ssh_https_discovery_and_rotation':'passed'}}
     write(ROOT/'report.json',report)
 
 
 def runtime():
     import fixture_runtime
     fixture_runtime.prepare()
+    verify_ssh_discovery()
 
 
 def fixture_failure_observation(selected, deadline):
@@ -527,4 +605,5 @@ def verify_reboot():
 
 
 if __name__=='__main__':
-    {'bootstrap':prepare,'runtime':runtime,'evidence':evidence,'verify-reboot':verify_reboot}[sys.argv[1]]()
+    {'bootstrap':prepare,'runtime':runtime,'evidence':evidence,'verify-reboot':verify_reboot,
+        'verify-ssh-discovery':verify_ssh_discovery}[sys.argv[1]]()

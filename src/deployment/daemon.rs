@@ -2,7 +2,7 @@
 use super::{
     authority, bootstrap, commands,
     controller::{self, Coordinator},
-    native, observation,
+    native, observation, proxy,
     store::Store,
     transport,
     validation::name,
@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-pub const USAGE: &str = "komizo-box -- native Komizo host\n\n  komizo-box install --authorized-keys /absolute/owner/public-keys\n  komizo-box daemon\n  komizo-box submit\n  komizo-box status\n  komizo-box proxy-guard\n  komizo-box guard|health|resource --application APP --instance INST --service SVC\n  komizo-box expire\n  komizo-box gc [--dry-run]\n  komizo-box release validate|render FILE [render flags]\n  komizo-box application validate FILE\n  komizo-box policy validate POLICY RELEASE [--instance INST]\n  komizo-box version\n";
+pub const USAGE: &str = "komizo-box -- native Komizo host\n\n  komizo-box install --authorized-keys /absolute/owner/public-keys\n  komizo-box daemon\n  komizo-box submit\n  komizo-box status\n  komizo-box proxy-guard\n  komizo-box publish-ssh-host-keys\n  komizo-box guard|health|resource --application APP --instance INST --service SVC\n  komizo-box expire\n  komizo-box gc [--dry-run]\n  komizo-box release validate|render FILE [render flags]\n  komizo-box application validate FILE\n  komizo-box policy validate POLICY RELEASE [--instance INST]\n  komizo-box version\n";
 
 fn scope(args: &[String]) -> Result<(&str, &str, &str)> {
     ensure!(
@@ -184,6 +184,13 @@ pub fn run(args: &[String], input: &mut dyn Read, output: &mut dyn Write) -> Res
                 "gc accepts only --dry-run"
             );
             native::gc(!flags.is_empty(), output)
+        }
+        "publish-ssh-host-keys" => {
+            ensure!(
+                flags.is_empty(),
+                "SSH host key publication does not accept arguments"
+            );
+            proxy::publish_ssh_host_keys()
         }
         "daemon" | "submit" | "expire" | "version" | "status" | "proxy-guard" => {
             ensure!(

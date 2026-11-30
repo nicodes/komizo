@@ -8,14 +8,18 @@ use super::{
     validation::*,
 };
 use anyhow::{Result, anyhow, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+const SSH_KEYS_PATH: &str = "/etc/komizo-proxy/ssh-host-keys.json";
+const SSH_KEYS_MAXIMUM: usize = 16 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,11 +27,26 @@ pub struct Policy {
     pub kind: String,
     pub version: u32,
     pub trusted_proxies: Vec<String>,
+    ssh_host_keys: Option<SshHost>,
 }
 
-pub fn globals() -> Result<String> {
-    let p: Policy = serde_json::from_slice(&store::read_protected(
-        Path::new("/etc/komizo/proxy.json"),
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SshHost {
+    hostname: String,
+    port: u16,
+}
+
+#[derive(Serialize, Eq, Ord, PartialEq, PartialOrd)]
+struct SshKey<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    blob: &'a str,
+}
+
+pub(super) fn policy() -> Result<Policy> {
+    let p: Policy = serde_json::from_value(bounded_value(
+        &store::read_protected(Path::new("/etc/komizo/proxy.json"), 16384)?,
         16384,
     )?)?;
     ensure!(
@@ -45,6 +64,16 @@ pub fn globals() -> Result<String> {
             "unbounded trusted proxy range"
         );
     }
+    if let Some(host) = &p.ssh_host_keys {
+        ensure!(
+            hostname(&host.hostname) && host.hostname.parse::<IpAddr>().is_err() && host.port != 0,
+            "SSH host key discovery requires an exact DNS hostname and SSH port"
+        );
+    }
+    Ok(p)
+}
+
+pub fn globals(p: &Policy) -> String {
     let mut out = String::from(
         "{\nadmin unix//run/komizo-proxy/admin.sock\nstorage file_system /var/lib/komizo-proxy/data\nservers {\n",
     );
@@ -52,7 +81,146 @@ pub fn globals() -> Result<String> {
         out.push_str(&format!("trusted_proxies static {}\ntrusted_proxies_strict\nclient_ip_headers X-Forwarded-For\n", p.trusted_proxies.join(" ")));
     }
     out.push_str("}\n}\n");
-    Ok(out)
+    out
+}
+
+pub(super) fn platform_site(policy: &Policy) -> String {
+    let Some(host) = &policy.ssh_host_keys else {
+        return String::new();
+    };
+    render::ssh_host_keys(&host.hostname, SSH_KEYS_PATH)
+}
+
+impl Policy {
+    fn check_routes(&self, release: &Release) -> Result<()> {
+        if let Some(host) = &self.ssh_host_keys {
+            ensure!(
+                release
+                    .workload
+                    .routes
+                    .iter()
+                    .all(|route| route.host != host.hostname),
+                "application route uses the platform SSH discovery hostname"
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn check_routes(release: &Release) -> Result<()> {
+    policy()?.check_routes(release)
+}
+
+fn ssh_key(output: &str) -> Result<Option<SshKey<'_>>> {
+    let mut fields = output.split_ascii_whitespace();
+    let kind = fields
+        .next()
+        .ok_or_else(|| anyhow!("missing SSH public key type"))?;
+    let blob = fields
+        .next()
+        .ok_or_else(|| anyhow!("missing SSH public key blob"))?;
+    if ![
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+    ]
+    .contains(&kind)
+    {
+        return Ok(None);
+    }
+    ensure!(blob.len() <= 4096, "SSH public key exceeds bounds");
+    let bytes = STANDARD.decode(blob)?;
+    let length = (kind.len() as u32).to_be_bytes();
+    ensure!(
+        bytes.starts_with(&length) && bytes.get(4..4 + kind.len()) == Some(kind.as_bytes()),
+        "SSH public key type differs from its wire encoding"
+    );
+    Ok(Some(SshKey { kind, blob }))
+}
+
+pub(super) fn publish_configured_keys(policy: &Policy, deadline: Instant) -> Result<()> {
+    let Some(host) = &policy.ssh_host_keys else {
+        return Ok(());
+    };
+    let settings = super::bootstrap::command("/usr/sbin/sshd", &["-T"], deadline)?;
+    let mut ports = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    let mut algorithms = BTreeSet::new();
+    for line in std::str::from_utf8(&settings)?.lines() {
+        if let Some(value) = line.strip_prefix("port ") {
+            ports.insert(value.parse::<u16>()?);
+        }
+        if let Some(path) = line.strip_prefix("hostkey ") {
+            ensure!(absolute(path), "unsupported effective SSH host key path");
+            paths.insert(path);
+        }
+        if let Some(value) = line.strip_prefix("hostkeyalgorithms ") {
+            algorithms.extend(value.split(','));
+        }
+    }
+    ensure!(
+        ports.contains(&host.port),
+        "discovery port differs from sshd configuration"
+    );
+    ensure!(
+        (1..=16).contains(&paths.len()),
+        "invalid number of SSH host key paths"
+    );
+    let mut public = Vec::new();
+    for path in paths {
+        if !Path::new(path).try_exists()? {
+            continue;
+        }
+        store::open_protected(Path::new(path), 64 << 10)?;
+        public.push(super::bootstrap::command(
+            "/usr/bin/ssh-keygen",
+            &["-y", "-P", "", "-f", path],
+            deadline,
+        )?);
+    }
+    let mut keys = BTreeSet::new();
+    for output in &public {
+        if let Some(key) = ssh_key(std::str::from_utf8(output)?)?
+            && (algorithms.contains(key.kind)
+                || (key.kind == "ssh-rsa"
+                    && (algorithms.contains("rsa-sha2-256")
+                        || algorithms.contains("rsa-sha2-512"))))
+        {
+            keys.insert(key);
+        }
+    }
+    ensure!(!keys.is_empty(), "sshd has no supported public host keys");
+    let document = serde_json::to_vec(&serde_json::json!({
+        "kind": "komizo.ssh-host-keys", "version": 1, "hostname": host.hostname,
+        "port": host.port, "keys": keys,
+    }))?;
+    ensure!(
+        document.len() <= SSH_KEYS_MAXIMUM,
+        "SSH host key document exceeds bounds"
+    );
+    store::atomic(Path::new(SSH_KEYS_PATH), &document, 0o644)
+}
+
+pub(super) fn publish_ssh_host_keys() -> Result<()> {
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "SSH host key publication requires the local owner"
+    );
+    let policy = policy()?;
+    ensure!(
+        policy.ssh_host_keys.is_some(),
+        "SSH host key discovery is not configured"
+    );
+    let store = Store::new(Path::new(super::observation::STATE).into())?;
+    for installed in instances(&store)?
+        .into_iter()
+        .filter(|instance| !instance.removed)
+    {
+        policy.check_routes(&store.release(&installed.release_digest)?.release)?;
+    }
+    publish_configured_keys(&policy, Instant::now() + Duration::from_secs(15))
 }
 
 pub fn asset_root(document: &ReleaseDocument) -> PathBuf {
@@ -188,7 +356,9 @@ fn backup_preserved_installation(
 fn refresh_locked(store: &Store, deadline: Instant) -> Result<()> {
     system::reconcile_framework_units(store, "platform", "proxy")?;
     let engine = Engine { deadline };
-    let mut body = globals()?;
+    let policy = policy()?;
+    let mut body = globals(&policy);
+    body.push_str(&platform_site(&policy));
     let mut hosts = BTreeMap::new();
     for installed in instances(store)?.into_iter().filter(|r| r.desired_running) {
         if store
@@ -204,6 +374,7 @@ fn refresh_locked(store: &Store, deadline: Instant) -> Result<()> {
             continue;
         }
         let document = store.release(&installed.release_digest)?;
+        policy.check_routes(&document.release)?;
         super::tls::require(store, &document, &installed.instance)?;
         for host in document
             .release
