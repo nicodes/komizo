@@ -1058,7 +1058,7 @@ pub fn authorized_keys(body: &[u8]) -> Result<Vec<u8>> {
         .into_bytes())
 }
 
-fn command(program: &str, arguments: &[&str], deadline: Instant) -> Result<Vec<u8>> {
+pub(super) fn command(program: &str, arguments: &[&str], deadline: Instant) -> Result<Vec<u8>> {
     let mut process = Command::new(program);
     process
         .env_clear()
@@ -1356,7 +1356,10 @@ pub fn install(public_keys: &Path) -> Result<()> {
     )?)?;
     capacity.measured()?;
     protected_file(Path::new("/etc/komizo/proxy.json"), 16384)?;
-    let initial_proxy = super::proxy::globals()? + &super::render::catchall();
+    let proxy_policy = super::proxy::policy()?;
+    let initial_proxy = super::proxy::globals(&proxy_policy)
+        + &super::proxy::platform_site(&proxy_policy)
+        + &super::render::catchall();
     for (path, mode) in [
         (CONFIG, 0o700),
         ("/etc/komizo/apps", 0o700),
@@ -1477,6 +1480,7 @@ pub fn install(public_keys: &Path) -> Result<()> {
         ],
         deadline,
     )?)?;
+    super::proxy::publish_configured_keys(&proxy_policy, deadline)?;
     let system = System { deadline };
     system::host_pools(&state, &system, &capacity)?;
     infrastructure_files_guard()?;

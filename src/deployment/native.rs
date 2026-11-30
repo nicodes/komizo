@@ -365,7 +365,7 @@ impl Native {
         system::reconcile_framework_units(store, "platform", "capacity")?;
         system::host_pools(store, &System { deadline }, &capacity)?;
         store.reconcile_interrupted()?;
-        proxy::globals()?;
+        proxy::policy()?;
         verify_startup_assets(store, |document| proxy::verify_assets(store, document))
     }
 }
@@ -3967,6 +3967,7 @@ impl Native {
                     "data preparation requires retained volumes"
                 );
                 policy.admit(&document.release, instance)?;
+                proxy::check_routes(&document.release)?;
                 advance(store, operation, "staging")?;
                 stage(store, policy, &document, job)?;
                 let snapshots = secrets::stage(&store.root, &document, policy, instance)?;
@@ -4035,6 +4036,7 @@ impl Native {
             "deploy" => {
                 let document = store.release(&job.request.release_digest)?;
                 policy.admit(&document.release, instance)?;
+                proxy::check_routes(&document.release)?;
                 if instance == "production" && !document.release.workload.volumes.is_empty() {
                     let enrolled = previous.as_ref().ok_or_else(|| {
                         anyhow!(
@@ -4204,6 +4206,7 @@ impl Native {
                     let old_document = store.release(&installed.release_digest)?;
                     let document = store.release(&next.release_digest)?;
                     policy.admit(&document.release, instance)?;
+                    proxy::check_routes(&document.release)?;
                     retained_topology(&old_document, &document)?;
                     data::require(store, &installed, &document, &engine)?;
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
@@ -4274,6 +4277,7 @@ impl Native {
                         "owner data preparation cannot activate an unstaged application source"
                     );
                     policy.admit(&document.release, instance)?;
+                    proxy::check_routes(&document.release)?;
                     data::require(store, &installed, &document, &engine)?;
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
                     capacity::reserve(store, &capacity, policy, &document, instance, true)?;
