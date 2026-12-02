@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+	<title>komizo</title>
+	<path d="M16 3 28 10v12L16 29 4 22V10L16 3Z" fill="#12181a"/>
+	<path d="M12 12v8M12 16l7-4M12 16l7 4" fill="none" stroke="#3bc9db" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
