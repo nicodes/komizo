@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Install and inspect immutable application releases on your own Alpine Linux host.">
+  <meta name="theme-color" content="#101419">
+  <meta property="og:title" content="Quickstart · Komizo">
+  <meta property="og:description" content="Install and inspect immutable application releases on your own Alpine Linux host.">
+
+  <title>Quickstart · Komizo</title>
+  <link rel="canonical" href="https://www.komizo.dev/start/">
+  <link rel="icon" href="../assets/komizo.svg">
+  <link rel="stylesheet" href="../assets/site.css">
+  <script src="../assets/site.js" defer></script>
+
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <div class="wrap masthead-inner">
+      <a class="brand" href="../" aria-label="Komizo home"><img src="../assets/komizo.svg" width="31" height="31" alt="">Komizo</a>
+      <nav class="navigation" aria-label="Main navigation"><a href="../start/" aria-current="page">Quickstart</a><a href="../docs/">Docs</a><a href="https://github.com/nicodes/komizo">GitHub</a></nav>
+    </div>
+  </header>
+  <main id="main">
+<div class="docs-layout wrap">
+  <aside class="on-page">
+    <nav aria-label="On this page">
+      <a href="#install">Install the owner client</a>
+      <a href="#connect">Connect to a prepared host</a>
+      <a href="#open">Open the owner UI</a>
+    </nav>
+  </aside>
+  <article class="article">
+    <h1 class="visually-hidden">Quickstart</h1>
+<section>
+  <h2 id="install">Install the owner client</h2>
+<p>Use a Linux or macOS workstation on x86_64 or arm64. Install the GitHub CLI and run <code>gh auth status</code> first. The installer verifies the selected release archive and its GitHub attestation before writing <code>~/.local/bin/komizo</code>.</p><div class="listing"><div class="command-bar"><span class="terminal-prompt" aria-hidden="true">$</span><code>curl -fsSL https://komizo.dev/install | sh</code><button type="button" class="copy" data-copy aria-label="Copy install command" title="Copy" hidden></button></div></div><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Terminal</strong><button type="button" class="copy" data-copy aria-label="Copy commands" title="Copy" hidden></button></div><pre tabindex="0"><code>komizo version
+komizo capabilities</code></pre></div><p>Add <code>~/.local/bin</code> to your <code>PATH</code> if your shell cannot find Komizo.</p>
+</section>
+<section>
+  <h2 id="connect">Connect to a prepared host</h2>
+<p>Use an Alpine host where the owner has installed the executor and Caddy and prepared the protected host policy. Add the host’s verified SSH public key to your known-hosts file. Replace <code>server.example</code> and <code>mailroom</code> below with your host and an admitted application.</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Terminal</strong><button type="button" class="copy" data-copy aria-label="Copy commands" title="Copy" hidden></button></div><pre tabindex="0"><code>komizo status --host server.example
+komizo inspect --host server.example --application mailroom</code></pre></div><p>The client uses strict SSH host-key checks. To choose a key, pass <code>--identity</code> with the absolute path to your private key.</p>
+</section>
+<section>
+  <h2 id="open">Open the owner UI</h2>
+<div class="listing"><div class="command-bar"><span class="terminal-prompt" aria-hidden="true">$</span><code>komizo ui --host server.example</code><button type="button" class="copy" data-copy aria-label="Copy open the UI command" title="Copy" hidden></button></div></div><p>Open the private launcher printed by the command. It connects your browser to the local Komizo API. In the UI, choose an application to view its release, resources, operations, and service or job logs.</p><p>To prepare a server from scratch, follow the <a href="../docs/#setup">host setup and artifact checks</a>.</p>
+</section>
+
+  </article>
+</div>
+  </main>
+</body>
+</html>
