@@ -362,7 +362,7 @@ impl Native {
         super::bootstrap::dns_configuration_guard()?;
         super::bootstrap::apparmor_guard()?;
         let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-        system::reconcile_framework_units(store, "platform", "capacity")?;
+        system::reconcile_framework_units(store, "platform", "capacity", deadline)?;
         system::host_pools(store, &System { deadline }, &capacity)?;
         store.reconcile_interrupted()?;
         proxy::policy()?;
@@ -554,7 +554,8 @@ fn run_task(
             application,
             instance,
             &body,
-            operation_id
+            operation_id,
+            deadline,
         )? == hash,
         "protected task configuration changed"
     );
@@ -1242,6 +1243,7 @@ fn reconcile_services(
                         &installed.instance,
                         &interrupted.operation_id,
                         &candidate.unit_sha256,
+                        system.deadline,
                     )?;
                 }
                 if candidate.id.is_empty() && engine.exists("container", &candidate.name)? {
@@ -1287,6 +1289,7 @@ fn reconcile_services(
                         &installed.application,
                         &installed.instance,
                         &interrupted.operation_id,
+                        system.deadline,
                     )?;
                 }
                 installed.resources.containers.remove(&intent.service);
@@ -1318,6 +1321,7 @@ fn reconcile_services(
                         &installed.instance,
                         intent.unit_body.as_ref().unwrap().as_bytes(),
                         &interrupted.operation_id,
+                        system.deadline,
                     )?;
                 } else {
                     system::verify_unit(
@@ -1364,6 +1368,7 @@ fn reconcile_container_ids(
             &installed.instance,
             operation_id,
             &record.unit_sha256,
+            engine.deadline,
         )?;
         installed
             .resources
@@ -1827,6 +1832,7 @@ fn stop_services(
                 &installed.application,
                 &installed.instance,
                 operation_id,
+                system.deadline,
             )?;
             installed.resources.containers.remove(&name);
             store.save_installed(installed)?;
@@ -1842,7 +1848,7 @@ fn wanted(
     store: &Store,
     installed: &mut Installed,
     value: bool,
-    _system: &System,
+    system: &System,
     operation_id: &str,
 ) -> Result<()> {
     let document = store.release(&installed.release_digest)?;
@@ -1864,6 +1870,7 @@ fn wanted(
             &installed.instance,
             &bytes,
             operation_id,
+            system.deadline,
         )?;
     }
     store.save_installed(installed)?;
@@ -2043,7 +2050,7 @@ fn install_units(
     store: &Store,
     installed: &mut Installed,
     document: &ReleaseDocument,
-    _system: &System,
+    system: &System,
 ) -> Result<()> {
     for (name, container) in &document.release.workload.services {
         let ownership = store::identity()?;
@@ -2101,6 +2108,7 @@ fn install_units(
             &installed.instance,
             body.as_bytes(),
             &installed.operation_id,
+            system.deadline,
         )?;
     }
     Ok(())
@@ -3859,6 +3867,7 @@ fn finish_remove(
             &installed.application,
             &installed.instance,
             &old.operation_id,
+            system.deadline,
         )?;
         reconcile_tasks(store, old, system)?;
         super::recovery::reconcile_objects(store, installed, &old.operation_id, engine)?;
@@ -4415,7 +4424,13 @@ impl Native {
                     .contains(&action),
                     "interrupted action has no reviewed recovery path"
                 );
-                super::recovery::reconcile_units(store, application, instance, target)?;
+                super::recovery::reconcile_units(
+                    store,
+                    application,
+                    instance,
+                    target,
+                    job.deadline,
+                )?;
                 reconcile_tasks(store, &uncertain, &system)?;
                 cleanup_captures(store, &uncertain, job, operation)?;
                 if let Some(mut installed) = previous {

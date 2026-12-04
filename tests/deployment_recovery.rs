@@ -12,6 +12,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 const APP: &str = "mailroom";
 fn installed() -> Installed {
@@ -336,14 +337,15 @@ fn scoped_unit_hash_chain_advances_installed_hash_only_through_exact_authorized_
     save_unit(&s, &i);
     ledger(&s, &i, &i.old.as_ref().unwrap().sha256);
     files.write(Path::new(&i.path), b"new").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
     let actual = system::reconciled_unit_hash_with(
         &s,
         Path::new(&i.path),
-        APP,
-        "production",
+        (APP, "production"),
         &"b".repeat(32),
         &document_digest(b"old"),
         &files,
+        deadline,
     )
     .unwrap();
     assert_eq!(actual, document_digest(b"new"));
@@ -351,11 +353,11 @@ fn scoped_unit_hash_chain_advances_installed_hash_only_through_exact_authorized_
         system::reconciled_unit_hash_with(
             &s,
             Path::new(&i.path),
-            APP,
-            "production",
+            (APP, "production"),
             &"b".repeat(32),
             &document_digest(b"unproven"),
-            &files
+            &files,
+            deadline,
         )
         .is_err()
     );
@@ -363,11 +365,11 @@ fn scoped_unit_hash_chain_advances_installed_hash_only_through_exact_authorized_
         system::reconciled_unit_hash_with(
             &s,
             Path::new(&i.path),
-            APP,
-            "production",
+            (APP, "production"),
             &"f".repeat(32),
             &document_digest(b"old"),
-            &files
+            &files,
+            deadline,
         )
         .is_err()
     );

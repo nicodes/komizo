@@ -1467,6 +1467,7 @@ pub fn install(public_keys: &Path) -> Result<()> {
             "platform",
             "proxy",
             initial_proxy.as_bytes(),
+            deadline,
         )?;
     }
     system::caddy_validate(Path::new(system::PROXY_CONFIG), deadline)?;

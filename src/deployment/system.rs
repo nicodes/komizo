@@ -225,7 +225,7 @@ pub fn reconcile_unit_intent_with(
     files: &impl UnitFiles,
 ) -> Result<()> {
     intent.validate()?;
-    let _guard = metadata_lease(store)?;
+    let _guard = metadata_lease(store, metadata_deadline())?;
     reconcile_one(store, intent, files)
 }
 fn reconcile_one(store: &Store, intent: &UnitIntent, files: &impl UnitFiles) -> Result<()> {
@@ -276,15 +276,13 @@ fn reconcile_one(store: &Store, intent: &UnitIntent, files: &impl UnitFiles) -> 
     )?;
     Ok(())
 }
-fn metadata_lease(store: &Store) -> Result<store::Guard> {
-    // Only protected filesystem/ledger operations use this bounded wait; no
-    // native execution or service lifetime is renewed by metadata contention.
-    super::controller::resource_lease(
-        store,
-        "platform",
-        "units",
-        Instant::now() + std::time::Duration::from_secs(5),
-    )
+fn metadata_deadline() -> Instant {
+    Instant::now() + std::time::Duration::from_secs(5)
+}
+
+fn metadata_lease(store: &Store, deadline: Instant) -> Result<store::Guard> {
+    super::controller::resource_lease(store, "platform", "units", deadline)
+        .context("acquiring the protected unit ledger")
 }
 
 fn transaction(
@@ -294,6 +292,7 @@ fn transaction(
     instance: &str,
     body: Option<&[u8]>,
     operation_id: Option<&str>,
+    deadline: Instant,
 ) -> Result<String> {
     ensure!(
         name(application)
@@ -302,7 +301,7 @@ fn transaction(
             && operation_id.is_none_or(|id| hex(id, 32)),
         "invalid protected unit transaction scope"
     );
-    let _guard = metadata_lease(store)?;
+    let _guard = metadata_lease(store, deadline)?;
     ensure!(
         !intent_records(store)?
             .iter()
@@ -382,8 +381,17 @@ pub fn install(
     application: &str,
     instance: &str,
     body: &[u8],
+    deadline: Instant,
 ) -> Result<String> {
-    transaction(store, path, application, instance, Some(body), None)
+    transaction(
+        store,
+        path,
+        application,
+        instance,
+        Some(body),
+        None,
+        deadline,
+    )
 }
 pub fn install_for_operation(
     store: &Store,
@@ -392,6 +400,7 @@ pub fn install_for_operation(
     instance: &str,
     body: &[u8],
     operation_id: &str,
+    deadline: Instant,
 ) -> Result<String> {
     transaction(
         store,
@@ -400,10 +409,19 @@ pub fn install_for_operation(
         instance,
         Some(body),
         Some(operation_id),
+        deadline,
     )
 }
 pub fn remove(store: &Store, path: &Path, application: &str, instance: &str) -> Result<()> {
-    transaction(store, path, application, instance, None, None)?;
+    transaction(
+        store,
+        path,
+        application,
+        instance,
+        None,
+        None,
+        metadata_deadline(),
+    )?;
     Ok(())
 }
 pub fn remove_for_operation(
@@ -412,8 +430,17 @@ pub fn remove_for_operation(
     application: &str,
     instance: &str,
     operation_id: &str,
+    deadline: Instant,
 ) -> Result<()> {
-    transaction(store, path, application, instance, None, Some(operation_id))?;
+    transaction(
+        store,
+        path,
+        application,
+        instance,
+        None,
+        Some(operation_id),
+        deadline,
+    )?;
     Ok(())
 }
 pub fn reconcile_unit_intents(
@@ -421,8 +448,16 @@ pub fn reconcile_unit_intents(
     application: &str,
     instance: &str,
     operation_id: &str,
+    deadline: Instant,
 ) -> Result<()> {
-    reconcile_unit_intents_with(store, application, instance, operation_id, &ProtectedUnits)
+    reconcile_selected_unit_intents(
+        store,
+        application,
+        instance,
+        Some(operation_id),
+        &ProtectedUnits,
+        deadline,
+    )
 }
 pub fn reconcile_unit_intents_with(
     store: &Store,
@@ -431,16 +466,31 @@ pub fn reconcile_unit_intents_with(
     operation_id: &str,
     files: &impl UnitFiles,
 ) -> Result<()> {
-    ensure!(
-        name(application) && name(instance) && hex(operation_id, 32),
-        "invalid unit reconciliation scope"
-    );
-    reconcile_selected_unit_intents(store, application, instance, Some(operation_id), files)
+    reconcile_selected_unit_intents(
+        store,
+        application,
+        instance,
+        Some(operation_id),
+        files,
+        metadata_deadline(),
+    )
 }
 /// Complete only framework-owned intents in the selected protected scope.
 /// This never consumes an operation-tagged application effect or invokes a manager.
-pub fn reconcile_framework_units(store: &Store, application: &str, instance: &str) -> Result<()> {
-    reconcile_framework_units_with(store, application, instance, &ProtectedUnits)
+pub fn reconcile_framework_units(
+    store: &Store,
+    application: &str,
+    instance: &str,
+    deadline: Instant,
+) -> Result<()> {
+    reconcile_selected_unit_intents(
+        store,
+        application,
+        instance,
+        None,
+        &ProtectedUnits,
+        deadline,
+    )
 }
 pub fn reconcile_framework_units_with(
     store: &Store,
@@ -448,11 +498,14 @@ pub fn reconcile_framework_units_with(
     instance: &str,
     files: &impl UnitFiles,
 ) -> Result<()> {
-    ensure!(
-        name(application) && name(instance),
-        "invalid framework unit reconciliation scope"
-    );
-    reconcile_selected_unit_intents(store, application, instance, None, files)
+    reconcile_selected_unit_intents(
+        store,
+        application,
+        instance,
+        None,
+        files,
+        metadata_deadline(),
+    )
 }
 fn reconcile_selected_unit_intents(
     store: &Store,
@@ -460,8 +513,13 @@ fn reconcile_selected_unit_intents(
     instance: &str,
     operation_id: Option<&str>,
     files: &impl UnitFiles,
+    deadline: Instant,
 ) -> Result<()> {
-    let _guard = metadata_lease(store)?;
+    ensure!(
+        name(application) && name(instance) && operation_id.is_none_or(|id| hex(id, 32)),
+        "invalid unit reconciliation scope"
+    );
+    let _guard = metadata_lease(store, deadline)?;
     for (path, mut intent) in intent_records(store)? {
         if scoped(&intent, application, instance, operation_id) && intent.phase == "pending" {
             reconcile_one(store, &intent, files)?;
@@ -478,27 +536,36 @@ pub fn reconciled_unit_hash(
     instance: &str,
     operation_id: &str,
     old_hash: &str,
+    deadline: Instant,
 ) -> Result<String> {
     reconciled_unit_hash_with(
         store,
         path,
-        application,
-        instance,
+        (application, instance),
         operation_id,
         old_hash,
         &ProtectedUnits,
+        deadline,
     )
 }
 pub fn reconciled_unit_hash_with(
     store: &Store,
     path: &Path,
-    application: &str,
-    instance: &str,
+    scope: (&str, &str),
     operation_id: &str,
     old_hash: &str,
     files: &impl UnitFiles,
+    deadline: Instant,
 ) -> Result<String> {
-    reconcile_unit_intents_with(store, application, instance, operation_id, files)?;
+    let (application, instance) = scope;
+    reconcile_selected_unit_intents(
+        store,
+        application,
+        instance,
+        Some(operation_id),
+        files,
+        deadline,
+    )?;
     let records = unit_records(store)?;
     let key = path.to_str().ok_or_else(|| anyhow!("invalid unit path"))?;
     let actual = records
@@ -565,11 +632,12 @@ fn resource_config(
     store: &Store,
     group: &Group,
     identity: &str,
-    application: &str,
-    instance: &str,
+    scope: (&str, &str),
     limits: &Limits,
     controls: &ResourceControls,
+    deadline: Instant,
 ) -> Result<()> {
+    let (application, instance) = scope;
     limits.validate()?;
     controls.validate(limits)?;
     let body = canonical(
@@ -582,6 +650,7 @@ fn resource_config(
         application,
         instance,
         &body,
+        deadline,
     )?;
     Ok(())
 }
@@ -632,7 +701,13 @@ pub fn host_pools(store: &Store, system: &System, capacity: &Capacity) -> Result
     ];
     for (group, identity, limits, controls) in pools {
         resource_config(
-            store, &group, identity, "platform", "capacity", limits, &controls,
+            store,
+            &group,
+            identity,
+            ("platform", "capacity"),
+            limits,
+            &controls,
+            system.deadline,
         )?;
         system.prepare_group(&group, limits, &controls)?;
     }
@@ -662,10 +737,10 @@ pub fn instance_allocation(
             "cgroup-{}",
             units::namespace(&policy.application, instance)?
         ),
-        &policy.application,
-        instance,
+        (&policy.application, instance),
         limits,
         controls,
+        system.deadline,
     )?;
     system.prepare_group(&group, limits, controls)
 }
@@ -819,15 +894,19 @@ mod metadata_lease_tests {
         let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let store = Store::new(directory.path().join("state")).unwrap();
         let prior = store.lock("platform", "units").unwrap();
+        assert!(metadata_lease(&store, Instant::now()).is_err());
         let (ready, received) = mpsc::channel();
         let (release, released) = mpsc::channel();
         let other = store.clone();
         let worker = std::thread::spawn(move || {
-            let _guard = metadata_lease(&other).unwrap();
+            let _guard = metadata_lease(&other, Instant::now() + Duration::from_secs(12)).unwrap();
             ready.send(()).unwrap();
             released.recv_timeout(Duration::from_secs(2)).unwrap();
         });
-        assert!(received.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(
+            received.recv_timeout(Duration::from_millis(5200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         drop(prior);
         received.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(store.try_lock("platform", "units").unwrap().is_none());
@@ -839,6 +918,6 @@ mod metadata_lease_tests {
             fs::Permissions::from_mode(0o666),
         )
         .unwrap();
-        assert!(metadata_lease(&store).is_err());
+        assert!(metadata_lease(&store, metadata_deadline()).is_err());
     }
 }

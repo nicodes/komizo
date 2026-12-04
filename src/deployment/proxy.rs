@@ -354,7 +354,7 @@ fn backup_preserved_installation(
 }
 
 fn refresh_locked(store: &Store, deadline: Instant) -> Result<()> {
-    system::reconcile_framework_units(store, "platform", "proxy")?;
+    system::reconcile_framework_units(store, "platform", "proxy", deadline)?;
     let engine = Engine { deadline };
     let policy = policy()?;
     let mut body = globals(&policy);
@@ -428,9 +428,16 @@ fn refresh_locked(store: &Store, deadline: Instant) -> Result<()> {
     store::atomic(&staged, body.as_bytes(), 0o600)?;
     system::caddy_validate(&staged, deadline)?;
     let previous = store::read_protected(path, 1 << 20)?;
-    system::install(store, path, "platform", "proxy", body.as_bytes())?;
+    system::install(store, path, "platform", "proxy", body.as_bytes(), deadline)?;
     if let Err(error) = system::caddy_reload(deadline) {
-        system::install(store, path, "platform", "proxy", &previous)?;
+        system::install(
+            store,
+            path,
+            "platform",
+            "proxy",
+            &previous,
+            Instant::now() + Duration::from_secs(5),
+        )?;
         return Err(error);
     }
     Ok(())
