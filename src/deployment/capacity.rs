@@ -1,11 +1,17 @@
 use super::{
+    controller::{Job, resource_lease},
     model::*,
-    store::{Store, atomic, read_protected},
+    store::{Operation, Store, atomic, read_protected},
     validation::*,
 };
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +29,8 @@ pub struct Capacity {
     pub proxy: Infrastructure,
     pub infrastructure_reserve_bytes: u64,
     pub startup_memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_reserve_bytes: Option<u64>,
     pub disk_reserve_bytes: u64,
     pub max_instances: u32,
 }
@@ -42,6 +50,8 @@ pub struct Allocation {
     pub limits: Limits,
     pub memory_reservation_bytes: u64,
     pub startup_memory_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_operation_id: Option<String>,
     pub is_static: bool,
 }
 
@@ -76,12 +86,18 @@ impl Capacity {
                 && self.infrastructure_reserve_bytes > 0
                 && self.infrastructure_reserve_bytes < self.limits.memory_bytes
                 && self.startup_memory_bytes < self.production.memory_bytes
+                && self.startup_reserve() <= self.startup_memory_bytes
                 && self.disk_reserve_bytes >= 256 << 20
                 && (1..=256).contains(&self.max_instances),
             "invalid protected host capacity"
         );
         Ok(())
     }
+    fn startup_reserve(&self) -> u64 {
+        self.startup_reserve_bytes
+            .unwrap_or(self.startup_memory_bytes)
+    }
+
     pub fn measured(&self) -> Result<()> {
         self.validate()?;
         let meminfo = fs::read_to_string("/proc/meminfo")?;
@@ -130,7 +146,11 @@ impl Capacity {
         {
             ensure!(
                 Store::instance_key(&value.application, &value.instance)? == *record_key
-                    && digest(&value.release_digest),
+                    && digest(&value.release_digest)
+                    && value
+                        .startup_operation_id
+                        .as_ref()
+                        .is_none_or(|id| { value.startup_memory_bytes > 0 && hex(id, 32) }),
                 "invalid retained capacity ownership"
             );
             let pool = if value.instance == "production" {
@@ -157,17 +177,18 @@ impl Capacity {
                 .ok_or_else(|| anyhow!("startup reservation overflow"))?;
             count += 1;
         }
+        let startup_reserve = startup.max(self.startup_reserve());
         ensure!(
             count <= self.max_instances
                 && production
-                    .checked_add(self.startup_memory_bytes)
+                    .checked_add(startup_reserve)
                     .is_some_and(|n| n <= self.production.memory_bytes)
                 && previews <= self.previews.memory_bytes
                 && startup <= self.startup_memory_bytes
                 && production
                     .checked_add(previews)
                     .and_then(|n| n.checked_add(self.infrastructure_reserve_bytes))
-                    .and_then(|n| n.checked_add(self.startup_memory_bytes))
+                    .and_then(|n| n.checked_add(startup_reserve))
                     .is_some_and(|n| n <= self.limits.memory_bytes),
             "host capacity refuses the complete reserved workload"
         );
@@ -184,51 +205,36 @@ pub fn read(path: &Path) -> Result<Capacity> {
     Ok(capacity)
 }
 
-pub fn reserve(
-    store: &Store,
-    capacity: &Capacity,
-    policy: &Policy,
-    document: &ReleaseDocument,
-    instance: &str,
-    startup: bool,
-) -> Result<()> {
-    check(store, capacity, policy, document, instance, startup, true)
+type Allocations = BTreeMap<String, Allocation>;
+
+fn allocations(store: &Store) -> Result<Allocations> {
+    let path = store.root.join("allocations.json");
+    if !path.try_exists()? {
+        return Ok(BTreeMap::new());
+    }
+    Ok(serde_json::from_value(crate::strict::value(
+        &read_protected(&path, 1 << 20)?,
+        1 << 20,
+    )?)?)
 }
 
-/// Refuse an impossible full instance before staging or credential preparation.
-/// Activation repeats admission while atomically committing its reservation.
-pub fn preflight(
-    store: &Store,
-    capacity: &Capacity,
-    policy: &Policy,
-    document: &ReleaseDocument,
-    instance: &str,
-    startup: bool,
-) -> Result<()> {
-    check(store, capacity, policy, document, instance, startup, false)
+fn save_allocations(store: &Store, records: &Allocations) -> Result<()> {
+    atomic(
+        &store.root.join("allocations.json"),
+        &serde_json::to_vec(records)?,
+        0o600,
+    )
 }
 
-fn check(
-    store: &Store,
-    capacity: &Capacity,
+fn candidate(
     policy: &Policy,
     document: &ReleaseDocument,
-    instance: &str,
+    job: &Job,
     startup: bool,
-    commit: bool,
-) -> Result<()> {
+) -> Result<Allocation> {
+    let instance = &job.request.instance;
     let is_static =
         document.release.workload.services.is_empty() && document.release.workload.jobs.is_empty();
-    let _lock = store.lock("platform", "capacity")?;
-    let path = store.root.join("allocations.json");
-    let mut records: BTreeMap<String, Allocation> = if path.try_exists()? {
-        serde_json::from_value(crate::strict::value(
-            &read_protected(&path, 1 << 20)?,
-            1 << 20,
-        )?)?
-    } else {
-        BTreeMap::new()
-    };
     let (limits, controls) = if instance == "production" {
         (&policy.limits, &policy.controls)
     } else {
@@ -238,47 +244,138 @@ fn check(
             .ok_or_else(|| anyhow!("preview allocation missing"))?;
         (&p.limits, &p.controls)
     };
-    let reservation = if is_static {
+    let memory_reservation_bytes = if is_static {
         0
     } else if policy.aggregate_mode == AggregateMode::Sum {
         limits.memory_bytes
     } else {
         controls.memory_low_bytes
     };
-    let candidate = Allocation {
+    let startup_memory_bytes = if startup && !is_static {
+        policy.startup_memory_bytes
+    } else {
+        0
+    };
+    Ok(Allocation {
         application: policy.application.clone(),
-        instance: instance.to_owned(),
+        instance: instance.clone(),
         release_digest: document.digest.clone(),
         limits: limits.clone(),
-        memory_reservation_bytes: reservation,
-        startup_memory_bytes: if startup && !is_static {
-            policy.startup_memory_bytes
-        } else {
-            0
-        },
+        memory_reservation_bytes,
+        startup_memory_bytes,
+        startup_operation_id: (startup_memory_bytes > 0).then(|| job.operation_id.clone()),
         is_static,
-    };
-    capacity.admit(&records, &candidate)?;
-    if !commit {
-        return Ok(());
+    })
+}
+
+fn admit_when_settled(
+    capacity: &Capacity,
+    records: &Allocations,
+    candidate: &Allocation,
+) -> Result<()> {
+    let mut settled = records.clone();
+    for record in settled.values_mut() {
+        record.clear_startup();
     }
-    records.insert(
-        Store::instance_key(&policy.application, instance)?,
-        candidate,
-    );
-    atomic(&path, &serde_json::to_vec(&records)?, 0o600)
+    capacity.admit(&settled, candidate)
+}
+
+/// Static feasibility is checked before registry downloads or secret staging.
+/// The startup reservation is taken separately, when the instance can activate.
+pub fn preflight(
+    store: &Store,
+    capacity: &Capacity,
+    policy: &Policy,
+    document: &ReleaseDocument,
+    job: &Job,
+) -> Result<()> {
+    let _guard = resource_lease(store, "platform", "capacity", job.deadline)?;
+    admit_when_settled(
+        capacity,
+        &allocations(store)?,
+        &candidate(policy, document, job, true)?,
+    )
+}
+
+pub fn reserve(
+    store: &Store,
+    capacity: &Capacity,
+    policy: &Policy,
+    document: &ReleaseDocument,
+    job: &Job,
+    startup: bool,
+) -> Result<()> {
+    let candidate = candidate(policy, document, job, startup)?;
+    let key = Store::instance_key(&candidate.application, &candidate.instance)?;
+    loop {
+        {
+            let _guard = resource_lease(store, "platform", "capacity", job.deadline)?;
+            let mut records = allocations(store)?;
+            match capacity.admit(&records, &candidate) {
+                Ok(()) => {
+                    records.insert(key, candidate);
+                    return save_allocations(store, &records);
+                }
+                Err(error) if !startup => return Err(error),
+                Err(_) => admit_when_settled(capacity, &records, &candidate)?,
+            }
+        }
+        let remaining = job.deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "host startup capacity did not become available before the operation deadline"
+        );
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+}
+
+impl Allocation {
+    fn clear_startup(&mut self) {
+        self.startup_memory_bytes = 0;
+        self.startup_operation_id = None;
+    }
+
+    fn startup_belongs_to(&self, operation: &Operation, reconciled: bool) -> bool {
+        self.startup_memory_bytes > 0
+            && self.release_digest == operation.release_digest
+            && match &self.startup_operation_id {
+                Some(id) => id == &operation.operation_id,
+                None => reconciled,
+            }
+    }
+}
+
+/// Release transient capacity after native quiescence. Older records without
+/// an operation ID can only be cleared by a verified, same-release recovery.
+pub fn release_startup(
+    store: &Store,
+    operation: &Operation,
+    reconciled: bool,
+    deadline: Instant,
+) -> Result<()> {
+    let _guard = resource_lease(store, "platform", "capacity", deadline)?;
+    let mut records = allocations(store)?;
+    let key = Store::instance_key(&operation.application, &operation.instance)?;
+    if let Some(record) = records.get_mut(&key)
+        && record.startup_belongs_to(operation, reconciled)
+    {
+        record.clear_startup();
+        save_allocations(store, &records)?;
+    }
+    Ok(())
 }
 
 pub fn release(store: &Store, application: &str, instance: &str) -> Result<()> {
-    let _lock = store.lock("platform", "capacity")?;
-    let path = store.root.join("allocations.json");
-    if !path.try_exists()? {
-        return Ok(());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let _guard = resource_lease(store, "platform", "capacity", deadline)?;
+    let mut records = allocations(store)?;
+    if records
+        .remove(&Store::instance_key(application, instance)?)
+        .is_some()
+    {
+        save_allocations(store, &records)?;
     }
-    let mut records: BTreeMap<String, Allocation> =
-        serde_json::from_slice(&read_protected(&path, 1 << 20)?)?;
-    records.remove(&Store::instance_key(application, instance)?);
-    atomic(&path, &serde_json::to_vec(&records)?, 0o600)
+    Ok(())
 }
 
 pub fn image_disk_allowance(image_limit: u64) -> Option<u64> {

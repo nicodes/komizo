@@ -207,8 +207,6 @@ impl Coordinator {
             policies,
             sender,
         });
-        let worker_store = coordinator.store.clone();
-        let worker_policies = coordinator.policies.clone();
         let maintenance_store = coordinator.store.clone();
         let maintenance_backend = backend.clone();
         let live = Arc::downgrade(&coordinator);
@@ -229,15 +227,15 @@ impl Coordinator {
                     }));
                 }
             })?;
-        std::thread::Builder::new()
-            .name("komizo-effects".into())
-            .spawn(move || {
-            // One effect worker preserves the shared startup and disk budget.
-            // Authentication and read-only inspection remain independently live.
+        let worker_store = coordinator.store.clone();
+        let worker_policies = coordinator.policies.clone();
+        let receiver = Mutex::new(receiver);
+        let work = Arc::new(move || {
             loop {
-                let job = match receiver.recv() {
-                    Ok(job) => job,
-                    Err(_) => break,
+                let job = {
+                    let Ok(receiver) = receiver.lock() else { break };
+                    let Ok(job) = receiver.recv() else { break };
+                    job
                 };
                 let result = (|| -> Result<Operation> {
                     let mut operation = worker_store.operation(&job.operation_id)?;
@@ -317,7 +315,15 @@ impl Coordinator {
                     let _ = response.send(operation);
                 }
             }
-        })?;
+        });
+        // Only dequeueing is shared. Each admitted Job retains the exclusive
+        // lease for its application and instance until its effects settle.
+        for worker in 0..2 {
+            let work = work.clone();
+            std::thread::Builder::new()
+                .name(format!("komizo-effects-{worker}"))
+                .spawn(move || work())?;
+        }
         Ok(coordinator)
     }
 
