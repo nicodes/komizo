@@ -157,7 +157,12 @@ pub fn reserve(store: &Store, document: &ReleaseDocument, instance: &str, now: i
         return Ok(());
     }
     let p = policy()?;
-    let _lock = store.lock("platform", "preview-tls")?;
+    let _lock = super::controller::resource_lease(
+        store,
+        "platform",
+        "preview-tls",
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )?;
     let mut value = ledger(store)?;
     allocate(
         &p,
@@ -181,7 +186,12 @@ pub fn require(store: &Store, document: &ReleaseDocument, instance: &str) -> Res
         return Ok(());
     }
     let p = policy()?;
-    let _lock = store.lock("platform", "preview-tls")?;
+    let _lock = super::controller::resource_lease(
+        store,
+        "platform",
+        "preview-tls",
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )?;
     let value = ledger(store)?;
     for host in names {
         let domain = p.domain(&host)?;

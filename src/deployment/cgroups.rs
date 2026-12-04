@@ -455,6 +455,30 @@ pub fn empty(group: &Group) -> Result<bool> {
         None => Ok(true),
     }
 }
+pub(crate) fn jobs_empty(application: &str, instance: &str) -> Result<bool> {
+    let parent = instance_group(application, instance)?;
+    if directory(&parent, false)?.is_none() {
+        return Ok(true);
+    }
+    let path = Path::new(ROOT).join(parent.relative.trim_start_matches('/'));
+    for entry in std::fs::read_dir(path)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((logical, ownership)) = name
+            .strip_prefix("job-")
+            .and_then(|value| value.rsplit_once('-'))
+        else {
+            continue;
+        };
+        let job = workload_group(application, instance, WorkloadKind::Job, logical, ownership)?;
+        // The entire job subtree includes the runtime monitor and payload.
+        if !empty(&job)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn kill(group: &Group, deadline: Instant) -> Result<()> {
     ensure!(
         group.disposable,

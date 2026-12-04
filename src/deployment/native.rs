@@ -828,6 +828,25 @@ fn task_quiescent(kind: &str, operation_id: &str) -> Result<()> {
     Ok(())
 }
 
+fn startup_quiescent(store: &Store, operation: &Operation) -> Result<bool> {
+    let journal = store.root.join("journal").join(&operation.operation_id);
+    if journal.join("prepare-task.json").try_exists()?
+        || journal.join("capture-helpers").try_exists()?
+        || store
+            .root
+            .join("exports")
+            .join(&operation.operation_id)
+            .join(".capture-staging.json")
+            .try_exists()?
+    {
+        return Ok(false);
+    }
+    for kind in ["backup", "prepare", "reconcile"] {
+        task_quiescent(kind, &operation.operation_id)?;
+    }
+    super::cgroups::jobs_empty(&operation.application, &operation.instance)
+}
+
 fn reconcile_tasks(store: &Store, operation: &Operation, system: &System) -> Result<()> {
     let journal = store.root.join("journal").join(&operation.operation_id);
     for kind in ["backup", "prepare", "reconcile"] {
@@ -3545,14 +3564,7 @@ fn activate(
     advance(store, operation, "readiness")?;
     readiness(document, policy, &installed.instance, job.deadline)?;
     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-    capacity::reserve(
-        store,
-        &capacity,
-        policy,
-        document,
-        &installed.instance,
-        false,
-    )?;
+    capacity::reserve(store, &capacity, policy, document, job, false)?;
     advance(store, operation, "ready")
 }
 
@@ -3657,6 +3669,7 @@ fn backup(
     operation: &mut Operation,
     deadline: Instant,
 ) -> Result<()> {
+    let _disk_lease = retention::staging_lease(store, deadline)?;
     let task = policy
         .backup
         .as_ref()
@@ -3924,6 +3937,15 @@ impl Backend for Native {
         operation: &mut Operation,
     ) -> Result<()> {
         let outcome = self.run_effect(store, policy, job, operation);
+        if outcome.is_err()
+            && matches!(job.request.action.as_str(), "deploy" | "start" | "restart")
+            && startup_quiescent(store, operation).unwrap_or(false)
+        {
+            // Release temporary capacity after the tasks are quiet. Preserve the
+            // operation outcome and its requirement for explicit reconciliation.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let _ = capacity::release_startup(store, operation, false, deadline);
+        }
         // Retention never changes the outcome of an otherwise good deploy.
         if outcome.is_ok() && job.request.action == "deploy" && operation.phase == "ready" {
             retention::after_deploy(store, operation, job.deadline);
@@ -4051,7 +4073,7 @@ impl Native {
                 preview_capacity(store, policy, instance)?;
                 if previous.as_ref().is_none_or(|p| p.desired_running) {
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-                    capacity::preflight(store, &capacity, policy, &document, instance, true)?;
+                    capacity::preflight(store, &capacity, policy, &document, job)?;
                 }
                 advance(store, operation, "staging")?;
                 super::tls::reserve(store, &document, instance, controller::now()?)?;
@@ -4089,7 +4111,7 @@ impl Native {
                     return advance(store, operation, "prepared_stopped");
                 }
                 let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-                capacity::reserve(store, &capacity, policy, &document, instance, true)?;
+                capacity::reserve(store, &capacity, policy, &document, job, true)?;
                 let mut resources = Resources::default();
                 if let Some(mut previous) = previous {
                     if needs_backup(policy, instance, &document) {
@@ -4210,7 +4232,7 @@ impl Native {
                     retained_topology(&old_document, &document)?;
                     data::require(store, &installed, &document, &engine)?;
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-                    capacity::reserve(store, &capacity, policy, &document, instance, true)?;
+                    capacity::reserve(store, &capacity, policy, &document, job, true)?;
                     if needs_backup(policy, instance, &document)
                         && !data::fresh_empty(store, &installed, &engine)?
                     {
@@ -4280,7 +4302,7 @@ impl Native {
                     proxy::check_routes(&document.release)?;
                     data::require(store, &installed, &document, &engine)?;
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-                    capacity::reserve(store, &capacity, policy, &document, instance, true)?;
+                    capacity::reserve(store, &capacity, policy, &document, job, true)?;
                     advance(store, operation, "jobs")?;
                     system::instance_allocation(store, &system, policy, instance)?;
                     if job.request.action == "restart" {
@@ -4320,7 +4342,7 @@ impl Native {
                     proxy::refresh(store, job.deadline)?;
                     advance(store, operation, "readiness")?;
                     readiness(&document, policy, instance, job.deadline)?;
-                    capacity::reserve(store, &capacity, policy, &document, instance, false)?;
+                    capacity::reserve(store, &capacity, policy, &document, job, false)?;
                     advance(store, operation, "ready")
                 }
             }
@@ -4487,6 +4509,9 @@ impl Native {
                         "uninstalled recovery source differs from interrupted admission"
                     );
                     engine.prove_absent(&units::namespace(application, instance)?)?;
+                }
+                if super::cgroups::jobs_empty(application, instance)? {
+                    capacity::release_startup(store, &uncertain, true, job.deadline)?;
                 }
                 store::atomic(
                     &store

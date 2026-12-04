@@ -84,10 +84,12 @@ fn setup(
 }
 fn wait(store: &Store, id: &str) -> Operation {
     let deadline = Instant::now() + Duration::from_secs(3);
+    let target = store.operation(id).unwrap();
     loop {
-        // Every fixture uses this instance. Its Job lease brackets all phase
-        // writes, so read the protected record only after the writer settles.
-        if let Some(_guard) = store.try_lock("mailroom", "production").unwrap() {
+        if let Some(_guard) = store
+            .try_lock(&target.application, &target.instance)
+            .unwrap()
+        {
             let operation = store.operation(id).unwrap();
             if operation.terminal() {
                 assert!(Instant::now() < deadline, "worker did not complete");
@@ -134,6 +136,60 @@ fn disconnected_submitter_does_not_cancel_or_repeat_an_admitted_effect() {
     .unwrap();
     assert!(!audit.contains("PRIVATE_REGISTRY_TOKEN"));
     assert!(!audit.contains("\"proof\""));
+}
+
+#[test]
+fn independent_deployments_reach_effects_concurrently() {
+    let (_dir, c, gate, calls, mut first) = setup(false);
+    let policy = fs::read_to_string(c.policies.join("mailroom.json"))
+        .unwrap()
+        .replace("mailroom", "reports")
+        .replace("mail.example", "reports.example");
+    store::atomic(&c.policies.join("reports.json"), policy.as_bytes(), 0o600).unwrap();
+    let mut second: Value = serde_json::from_str(
+        &first
+            .to_string()
+            .replace("mailroom", "reports")
+            .replace("mail.example", "reports.example"),
+    )
+    .unwrap();
+    second["release_digest"] = json!(
+        read_release(&serde_json::to_vec(&second["release"]).unwrap())
+            .unwrap()
+            .digest
+    );
+    let submit = |request: &Value| {
+        c.admit(
+            serde_json::to_vec(request).unwrap(),
+            0,
+            1000,
+            &mut |_| panic!(),
+        )
+    };
+    drop(submit(&first).unwrap());
+    drop(submit(&second).unwrap());
+    let id = |request: &Value| {
+        store::operation_identity(&serde_json::from_value(request.clone()).unwrap()).unwrap()
+    };
+    let first_id = id(&first);
+    let second_id = id(&second);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while calls.load(Ordering::Acquire) < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "independent deploys were serialized"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    first["nonce"] = json!("d".repeat(32));
+    assert!(
+        submit(&first).is_err(),
+        "another operation leased the same instance"
+    );
+    gate.send(()).unwrap();
+    gate.send(()).unwrap();
+    assert!(wait(&c.store, &first_id).ok);
+    assert!(wait(&c.store, &second_id).ok);
 }
 
 #[test]
