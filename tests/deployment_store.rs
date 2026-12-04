@@ -15,6 +15,11 @@ fn interrupted_atomic_writes_do_not_become_operations_and_committed_ids_cannot_b
     fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(store.operation_ids().unwrap().is_empty());
     assert_eq!(store.reconcile_interrupted().unwrap(), 0);
+    // A directory reader may already hold this name when its writer completes.
+    fs::remove_file(&pending).unwrap();
+    assert!(komizo::deployment::store::pending(&pending, 4096).unwrap());
+    let invalid = store.root.join("operations/.komizo-pending-unexpected");
+    assert!(komizo::deployment::store::pending(&invalid, 4096).is_err());
     let mut accepted = operation();
     store.create_operation(&accepted).unwrap();
     let original = fs::read(
