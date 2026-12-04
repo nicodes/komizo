@@ -9,7 +9,7 @@ use super::{
 use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{collections::BTreeSet, fs, path::PathBuf, time::Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -255,6 +255,7 @@ pub fn reconcile_units(
     application: &str,
     instance: &str,
     operation_id: &str,
+    deadline: Instant,
 ) -> Result<()> {
-    system::reconcile_unit_intents(store, application, instance, operation_id)
+    system::reconcile_unit_intents(store, application, instance, operation_id, deadline)
 }
