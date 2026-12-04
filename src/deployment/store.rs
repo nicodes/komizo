@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
@@ -544,7 +544,18 @@ pub fn pending(path: &Path, maximum: u64) -> Result<bool> {
         tail.len() == 6 && tail.bytes().all(|b| b.is_ascii_alphanumeric()),
         "unexpected private pending filename"
     );
-    let file = open_protected(path, maximum)?;
+    let file = match open_protected(path, maximum) {
+        Ok(file) => file,
+        // The atomic writer can publish this entry after it was listed.
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|cause| cause.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    };
     ensure!(
         file.metadata()?.mode() & 0o077 == 0,
         "pending bytes are not privately owned"
