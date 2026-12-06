@@ -112,6 +112,8 @@ jobs:
     needs: build-test
     runs-on: ubuntu-24.04
     timeout-minutes: 170
+    env:
+      MISE_LOCKED: 'true'
     permissions:
       contents: read
     steps:
@@ -155,6 +157,10 @@ jobs:
         run: |
           set -euo pipefail
           mise exec -- cargo fetch --locked
+          if ! git diff --quiet HEAD --; then
+            git diff --name-only HEAD --
+            exit 1
+          fi
       - name: Run the independent host and consumer acceptance
         run: mise run test:e2e
       - name: Preserve nonsecret native acceptance evidence
