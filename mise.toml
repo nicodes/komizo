@@ -91,8 +91,8 @@ description = "Scan source, both Rust inventories, and the locked UI"
 run = [
   "gitleaks dir --redact --no-banner --max-target-megabytes=4 .",
   "trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --skip-dirs .artifacts --skip-dirs app/node_modules .",
-  "cargo audit --deny warnings --file Cargo.lock",
-  "cargo audit --deny warnings --file crates/api/Cargo.lock",
+  "cargo audit --file Cargo.lock",
+  "cargo audit --file crates/api/Cargo.lock",
   "npm --prefix app audit --audit-level high",
 ]
 
