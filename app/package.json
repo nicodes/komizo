@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@solidjs/router": "1.0.0",
+    "@solidjs/router": "2.0.1",
     "solid-js": "1.9.17"
   },
   "devDependencies": {
