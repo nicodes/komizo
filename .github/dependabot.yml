@@ -1,155 +1,40 @@
 version: 2
 updates:
-- package-ecosystem: github-actions
-  directory: /
-  schedule:
-    interval: weekly
-    day: monday
-    time: "09:08"
-    timezone: Etc/UTC
-  groups:
-    routine-updates:
-      patterns:
-      - '*'
-      exclude-patterns:
-      - nicodes/tools/*
-      - nicodes/cicd/*
-      - nicodes/komizo-actions/*
-      - aviorstudio/gdam-actions/*
-      - '*clerk*'
-      - '*pocketbase*'
-      - '*crypto*'
-      - '*jsonwebtoken*'
-      - '*jose*'
-      - '*oauth*'
-      - '*openid*'
-      - '*passport*'
-      - '*bcrypt*'
-      - '*argon2*'
-      - '@noble/*'
-      - '*prisma*'
-      - '*drizzle*'
-      - '*migrate*'
-      - modernc.org/sqlite
-      - github.com/jackc/pgx/*
-      - github.com/go-sql-driver/mysql
-      - go.mongodb.org/mongo-driver/*
-      update-types:
-      - minor
-      - patch
-    managed-releases:
-      patterns:
-      - nicodes/tools/*
-      - nicodes/cicd/*
-      - nicodes/komizo-actions/*
-      - aviorstudio/gdam-actions/*
-      update-types:
-      - minor
-      - patch
-    security-fixes:
-      applies-to: security-updates
-      patterns:
-      - '*'
-      exclude-patterns:
-      - nicodes/tools/*
-      - nicodes/cicd/*
-      - nicodes/komizo-actions/*
-      - aviorstudio/gdam-actions/*
-      - '*clerk*'
-      - '*pocketbase*'
-      - '*crypto*'
-      - '*jsonwebtoken*'
-      - '*jose*'
-      - '*oauth*'
-      - '*openid*'
-      - '*passport*'
-      - '*bcrypt*'
-      - '*argon2*'
-      - '@noble/*'
-      - '*prisma*'
-      - '*drizzle*'
-      - '*migrate*'
-      - modernc.org/sqlite
-      - github.com/jackc/pgx/*
-      - github.com/go-sql-driver/mysql
-      - go.mongodb.org/mongo-driver/*
-  open-pull-requests-limit: 5
-  cooldown:
+- cooldown:
     default-days: 3
-- package-ecosystem: gomod
+    exclude:
+    - nicodes/akros*
   directories:
   - /
+  - /.akros
+  groups:
+    actions-minor-patch:
+      exclude-patterns:
+      - nicodes/akros*
+      patterns:
+      - "*"
+      update-types:
+      - minor
+      - patch
+    akros:
+      patterns:
+      - nicodes/akros*
+  package-ecosystem: github-actions
+  schedule:
+    interval: daily
+- package-ecosystem: cargo
+  directories: [/, /crates/api]
   schedule:
     interval: weekly
-    day: monday
-    time: "09:08"
-    timezone: Etc/UTC
-  open-pull-requests-limit: 5
-  cooldown:
-    default-days: 3
   groups:
-    routine-updates:
-      patterns:
-      - '*'
-      exclude-patterns:
-      - nicodes/tools/*
-      - nicodes/cicd/*
-      - nicodes/komizo-actions/*
-      - aviorstudio/gdam-actions/*
-      - '*clerk*'
-      - '*pocketbase*'
-      - '*crypto*'
-      - '*jsonwebtoken*'
-      - '*jose*'
-      - '*oauth*'
-      - '*openid*'
-      - '*passport*'
-      - '*bcrypt*'
-      - '*argon2*'
-      - '@noble/*'
-      - '*prisma*'
-      - '*drizzle*'
-      - '*migrate*'
-      - modernc.org/sqlite
-      - github.com/jackc/pgx/*
-      - github.com/go-sql-driver/mysql
-      - go.mongodb.org/mongo-driver/*
-      update-types:
-      - minor
-      - patch
-    managed-releases:
-      patterns:
-      - nicodes/tools/*
-      - nicodes/cicd/*
-      - nicodes/komizo-actions/*
-      - aviorstudio/gdam-actions/*
-      update-types:
-      - minor
-      - patch
-    security-fixes:
+    rust-security:
       applies-to: security-updates
-      patterns:
-      - '*'
-      exclude-patterns:
-      - nicodes/tools/*
-      - nicodes/cicd/*
-      - nicodes/komizo-actions/*
-      - aviorstudio/gdam-actions/*
-      - '*clerk*'
-      - '*pocketbase*'
-      - '*crypto*'
-      - '*jsonwebtoken*'
-      - '*jose*'
-      - '*oauth*'
-      - '*openid*'
-      - '*passport*'
-      - '*bcrypt*'
-      - '*argon2*'
-      - '@noble/*'
-      - '*prisma*'
-      - '*drizzle*'
-      - '*migrate*'
-      - modernc.org/sqlite
-      - github.com/jackc/pgx/*
-      - github.com/go-sql-driver/mysql
-      - go.mongodb.org/mongo-driver/*
+      patterns: ['*']
+- package-ecosystem: npm
+  directory: /app
+  schedule:
+    interval: weekly
+  groups:
+    ui-security:
+      applies-to: security-updates
+      patterns: ['*']

@@ -1,0 +1,65 @@
+name: Build and verify native Komizo
+description: Compile the native host and CLI, execute all source gates, and transfer exact outputs
+inputs:
+  target:
+    description: Exact Rust release target
+    required: true
+  platform:
+    description: Linux or Darwin
+    required: true
+  arch:
+    description: x86_64 or arm64
+    required: true
+  tag:
+    description: Expected vX.Y.Z release or dev
+    default: dev
+runs:
+  using: composite
+  steps:
+    - name: Install native musl linker
+      if: inputs.platform == 'Linux'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends musl-tools
+    - name: Prepare the locked project
+      shell: bash
+      env:
+        AKROS_RUST_TARGET: ${{ inputs.target }}
+      run: mise run setup
+    - name: Build the native release candidate
+      shell: bash
+      env:
+        AKROS_RUST_TARGET: ${{ inputs.target }}
+        AKROS_RUST_PLATFORM: ${{ inputs.platform }}
+        AKROS_RUST_ARCH: ${{ inputs.arch }}
+        NATIVE_TAG: ${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        if test "$NATIVE_TAG" != dev; then export AKROS_RELEASE_TAG="$NATIVE_TAG"; fi
+        mise run build
+    - name: Run native and source validation
+      shell: bash
+      run: mise run test
+    - name: Fetch and verify the native proxy companion
+      if: inputs.platform == 'Linux'
+      shell: bash
+      env:
+        NATIVE_PLATFORM: ${{ inputs.platform }}/${{ inputs.arch }}
+      run: |
+        set -euo pipefail
+        python3 -I -B tests/support/native_proxy.py fetch --platform "$NATIVE_PLATFORM"
+        python3 -I -B tests/support/native_proxy.py verify --platform "$NATIVE_PLATFORM"
+    - name: Create the closed native handoff
+      shell: bash
+      env:
+        NATIVE_PLATFORM: ${{ inputs.platform }}_${{ inputs.arch }}
+        NATIVE_TAG: ${{ inputs.tag }}
+      run: python3 -I -B tests/support/native_handoff.py stage "$NATIVE_PLATFORM" "$NATIVE_TAG" ".artifacts/native-handoff"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: native-${{ inputs.platform }}_${{ inputs.arch }}
+        path: .artifacts/native-handoff/
+        if-no-files-found: error
+        retention-days: 7

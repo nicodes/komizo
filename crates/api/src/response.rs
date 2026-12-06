@@ -1,10 +1,10 @@
 use axum::{body::Body, response::Response};
 use tokio::sync::OwnedSemaphorePermit;
-struct HeldBody {
+struct HeldBody<T> {
     body: Body,
-    _permit: OwnedSemaphorePermit,
+    _retained: T,
 }
-impl http_body::Body for HeldBody {
+impl<T: Unpin> http_body::Body for HeldBody<T> {
     type Data = bytes::Bytes;
     type Error = axum::Error;
     fn poll_frame(
@@ -21,10 +21,14 @@ impl http_body::Body for HeldBody {
     }
 }
 pub fn hold(response: Response, permit: OwnedSemaphorePermit) -> Response {
+    retain(response, permit)
+}
+
+pub(crate) fn retain<T: Send + Unpin + 'static>(response: Response, retained: T) -> Response {
     response.map(|body| {
         Body::new(HeldBody {
             body,
-            _permit: permit,
+            _retained: retained,
         })
     })
 }

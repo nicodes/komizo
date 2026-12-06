@@ -5,7 +5,18 @@ use komizo_api::{
 use std::time::Duration;
 #[tokio::main]
 async fn main() {
-    httpcontract::init_logging();
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    let targets = tracing_subscriber::filter::Targets::new()
+        .with_target("http_contract", tracing::Level::INFO);
+    let _ = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .with_filter(targets),
+        )
+        .try_init();
     if let Err(error) = run().await {
         eprintln!("komizo UI: {}", error.message);
         std::process::exit(1);

@@ -1,0 +1,13 @@
+name: Prepare disposable Linux host tools
+description: Verify hardware virtualization and prepare tools for an isolated Alpine VM
+runs:
+  using: composite
+  steps:
+    - name: Prepare the KVM runner
+      shell: bash
+      run: |
+        set -euo pipefail
+        test -c /dev/kvm
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils acl
+        sudo setfacl -m "u:$(id -u):rw" /dev/kvm

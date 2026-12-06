@@ -1,5 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod config;
+mod contract;
 pub mod error;
 pub mod response;
 pub mod server;

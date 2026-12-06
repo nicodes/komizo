@@ -128,11 +128,19 @@ async fn call_as(
         .unwrap();
     let status = response.status().as_u16();
     assert_eq!(response.headers()["x-frame-options"], "DENY");
+    let request_id = response.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(request_id.len(), 32);
+    assert!(request_id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    assert_ne!(request_id, "caller-controlled");
     let bytes = to_bytes(response.into_body(), 8 << 20).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if status >= 400 && method != "HEAD" {
+        assert_eq!(value["error"]["request_id"], request_id);
+    }
+    (status, value)
 }
 fn action() -> Value {
     json!({"application":"mailroom","instance":"production","action":"restart","release_digest":format!("sha256:{}","a".repeat(64)),"nonce":"b".repeat(32)})
@@ -197,7 +205,20 @@ async fn forged_local_headers_without_the_private_launch_capability_never_invoke
 async fn local_health_and_remote_status_are_separate_and_history_is_observed_only() {
     let f = Fixture::new();
     std::fs::write(f.root.join("offline"), b"unavailable").unwrap();
-    assert_eq!(call(&f.ui, "GET", "/readyz", &[], Value::Null).await.0, 200);
+    let (status, readiness) = call(
+        &f.ui,
+        "GET",
+        "/readyz",
+        &[("x-request-id", "caller-controlled")],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(readiness["status"], "ready");
+    assert_eq!(
+        readiness["revision"],
+        option_env!("SOURCE_COMMIT").unwrap_or("development")
+    );
     assert!(f.calls().is_empty());
     assert_eq!(
         call(&f.ui, "GET", "/api/status", &[], Value::Null).await.0,
