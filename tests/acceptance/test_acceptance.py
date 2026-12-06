@@ -480,9 +480,9 @@ class NativeRecoverySourceGuards(unittest.TestCase):
             original = b'raise RuntimeError("source must not execute during admission")\n'
             path = root / 'fixture.py'; path.write_bytes(original)
             git('add', 'fixture.py'); git('commit', '-qm', 'Source fixture')
-            git('remote', 'add', 'origin', 'https://github.com/nicodes/tools.git')
+            git('remote', 'add', 'origin', 'https://github.com/nicodes/komizo.git')
             revision = git('rev-parse', 'HEAD').decode().strip()
-            self.assertEqual(recovery.selected(root, 'nicodes/tools', revision), root)
+            self.assertEqual(recovery.selected(root, 'nicodes/komizo', revision), root)
             self.assertEqual(recovery.source_file(root, revision, 'fixture.py'), original)
             for relative in ['../fixture.py', '/fixture.py', 'a/../fixture.py']:
                 with self.subTest(relative=relative), self.assertRaises(ValueError):
@@ -490,7 +490,7 @@ class NativeRecoverySourceGuards(unittest.TestCase):
             with self.assertRaises(ValueError):recovery.selected(root, 'nicodes/other', revision)
             path.write_bytes(b'changed accepted bytes')
             with self.assertRaises(ValueError):recovery.source_file(root, revision, 'fixture.py')
-            with self.assertRaises(subprocess.CalledProcessError):recovery.selected(root, 'nicodes/tools', revision)
+            with self.assertRaises(subprocess.CalledProcessError):recovery.selected(root, 'nicodes/komizo', revision)
 
 
 if __name__ == '__main__':

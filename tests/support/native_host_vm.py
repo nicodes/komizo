@@ -693,8 +693,8 @@ def owner_recovery(guest, directory, key, sources):
             manifest=recovered.get('postgresql',{})
             deployment=manifest.get('deployment',{})
             if (deployment.get('release_digest')!=record['release_digest']
-                    or deployment.get('release',{}).get('providers')!=sources.providers
-                    or deployment.get('provider')!=sources.providers
+                    or deployment.get('release',{}).get('providers') is not None
+                    or deployment.get('provider') is not None
                     or deployment.get('release',{}).get('source')!=sources.source):
                 raise ValueError('owner PostgreSQL package lost exact source or tested provider binding')
             dump=payload/'database.dump'
@@ -720,8 +720,6 @@ def main():
     parser.add_argument('--profile',choices=['functional','bounded'],default='functional')
     parser.add_argument('--source-candidate', action='store_true')
     parser.add_argument('--cli',type=Path,help='exact shipping cold owner executable; required for the bounded profile')
-    parser.add_argument('--cookbook-source',type=Path,default=os.environ.get('COOKBOOK_ROOT') or os.environ.get('RECIPE_SOURCE_SDK'))
-    parser.add_argument('--tools-source',type=Path,default=os.environ.get('TOOLS_ROOT'))
     parser.add_argument('--output', type=Path, default=ROOT / '.artifacts/native-host')
     args = parser.parse_args()
     if args.profile=='bounded' and (args.cli is None or args.cli.is_symlink() or not args.cli.is_file()):raise ValueError('bounded native acceptance requires its exact cold owner client')
@@ -732,12 +730,10 @@ def main():
         raise ValueError('real native host acceptance requires accessible KVM; no simulated success fallback')
     baseline = json.loads((FIXTURES / 'baseline.json').read_text())
     image_record = fixture_image_download_record(baseline)
-    if args.cookbook_source is None or args.tools_source is None:
-        raise ValueError('native capture requires the selected immutable Cookbook and Tools source directories')
     spec=importlib.util.spec_from_file_location('native_recovery_sources',ROOT/'tests/support/native_host_recovery.py')
     recovery=importlib.util.module_from_spec(spec);spec.loader.exec_module(recovery)
-    sources=recovery.Sources(ROOT,args.cookbook_source,args.tools_source,source=os.environ.get('NATIVE_HOST_SOURCE',''),
-        repository_id=os.environ.get('GITHUB_REPOSITORY_ID',''),tools_revision=baseline['tools_revision'])
+    sources=recovery.Sources(ROOT, source=os.environ.get('NATIVE_HOST_SOURCE',''),
+        repository_id=os.environ.get('GITHUB_REPOSITORY_ID',''))
     caddy=args.proxy_binary.absolute();proxy_receipt=args.proxy_receipt.absolute()
     for path,maximum in [(caddy,128<<20),(proxy_receipt,16384)]:
         if path.is_symlink() or not path.is_file() or not 0<path.stat().st_size<=maximum:raise ValueError('native host requires exact ordinary proxy outputs')

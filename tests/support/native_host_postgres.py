@@ -156,7 +156,6 @@ def prepare(report):
     write('/etc/komizo/apps/pgbox.json',policy)
     identity=source()
     release=runtime.release('pgbox',identity['revision'],dynamic=True,graph=False,source=identity)
-    release['providers']=json.loads((ROOT/'profile.json').read_text())['providers']
     release['artifacts']['postgres']=artifact
     workload=release['workload'];workload['volumes']={'postgres-data':{}}
     workload['services']['postgres']={'artifact':'postgres','user':user,'limits':runtime.limits(128,300,64),
