@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import tempfile
 from unittest.mock import patch
 from pathlib import Path
@@ -48,6 +49,7 @@ class CapacityCeiling(unittest.TestCase):
         for physical in (None,True,32*self.fixture.MiB,0,-1):
             with self.assertRaises(ValueError):self.fixture.memory_ceiling(physical)
 
+    @unittest.skipUnless(hasattr(os, 'sched_getaffinity'), 'requires Linux CPU affinity')
     def test_actual_policy_keeps_reserves_and_parent_below_selected_boot_ceiling(self):
         mib=self.fixture.MiB
         for profile,raw,reserve in [('functional',2071482368,512*mib),('bounded',1000000000,256*mib)]:

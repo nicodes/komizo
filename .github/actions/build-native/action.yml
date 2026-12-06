@@ -49,8 +49,8 @@ runs:
         NATIVE_PLATFORM: ${{ inputs.platform }}/${{ inputs.arch }}
       run: |
         set -euo pipefail
-        python3 -I -B tests/support/native_proxy.py fetch --platform "$NATIVE_PLATFORM"
-        python3 -I -B tests/support/native_proxy.py verify --platform "$NATIVE_PLATFORM"
+        python3 -E -s -B tests/support/native_proxy.py fetch --platform "$NATIVE_PLATFORM"
+        python3 -E -s -B tests/support/native_proxy.py verify --platform "$NATIVE_PLATFORM"
     - name: Create the closed native handoff
       shell: bash
       env:
