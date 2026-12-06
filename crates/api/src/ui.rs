@@ -78,9 +78,7 @@ impl Ui {
         self.tasks.join().await;
     }
     pub fn router(self: &Arc<Self>) -> Router {
-        Router::new()
-            .fallback(handle)
-            .layer(axum::middleware::from_fn(httpcontract::observe))
+        crate::contract::with_request_diagnostics(Router::new().fallback(handle))
             .with_state(self.clone())
     }
     async fn invoke(
@@ -399,10 +397,10 @@ async fn dispatch(ui: Arc<Ui>, request: Request) -> Response {
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             },
-            httpcontract::health(
-                if ready { "ready" } else { "stopping" },
-                option_env!("SOURCE_COMMIT").unwrap_or("development"),
-            ),
+            Json(json!({
+                "status": if ready { "ready" } else { "stopping" },
+                "revision": option_env!("SOURCE_COMMIT").unwrap_or("development"),
+            })),
         )
             .into_response();
     }

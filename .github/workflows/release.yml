@@ -1,478 +1,261 @@
-# Generated cookbook caller. Change recipe data and regenerate.
-# Attestation stays in this source workflow to preserve published installer trust.
 name: Release
-run-name: "Release · ${{ inputs.bump }}"
-'on':
+run-name: Release · ${{ inputs.bump }}
+on:
   workflow_dispatch:
     inputs:
       bump:
-        description: Version bump
-        required: true
+        description: Stable version increment for the native release
         type: choice
+        required: true
         default: patch
         options: [patch, minor, major]
+
 permissions: {}
+
 concurrency:
   group: release-${{ github.repository }}
   cancel-in-progress: false
+
+env:
+  NATIVE_EXTRA_ASSETS: caddy_Linux_x86_64,caddy_Linux_x86_64.json,caddy_Linux_arm64,caddy_Linux_arm64.json,komizo-box_Linux_x86_64,komizo-box_Linux_x86_64.json,komizo-box_Linux_arm64,komizo-box_Linux_arm64.json
+  NATIVE_EVIDENCE_ASSETS: komizo-acceptance.json,komizo-performance.json
+
 jobs:
   plan:
     name: Plan release
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
-      version: ${{ steps.identity.outputs.version }}
       tag: ${{ steps.identity.outputs.tag }}
-      date: ${{ steps.identity.outputs.date }}
-    env:
-      SOURCE_SHA: ${{ github.sha }}
-      COOKBOOK_SHA: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      RELEASE_BUMP: ${{ inputs.bump }}
-      GH_TOKEN: ${{ github.token }}
-      MISE_GITHUB_TOKEN: ${{ github.token }}
     steps:
-      - name: Require an accepted provider and explicit source dispatch
-        run: |
-          set -euo pipefail
-          [[ "$COOKBOOK_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-          relation="$(gh api "repos/nicodes/cookbook/compare/$COOKBOOK_SHA...main" --jq .status)"
-          [[ "$relation" == ahead || "$relation" == identical ]]
-      - name: Check out exact source data
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
-      - name: Prepare the provider interpreter without caller configuration
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+      - uses: ./.akros
         with:
-          python-version: '3.13.11'
-          check-latest: false
-      - name: Check out accepted Cookbook
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: nicodes/cookbook
-          ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-          path: .artifacts/recipe-sdks/_cookbook
-          persist-credentials: false
-      - name: Prepare separate immutable Cookbook and Tools sources
-        uses: ./.artifacts/recipe-sdks/_cookbook/sdk-dependencies
-        with:
-          cookbook-ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Prepare tools
-        uses: ./.artifacts/recipe-sdks/_cookbook/sdk-setup
-        with:
-          tools: python
-      - name: Prepare pinned Rust audit tools
-        timeout-minutes: 15
-        uses: ./.artifacts/recipe-sdks/_cookbook/sdk-setup
-        with:
-          tools: python rust cargo:cargo-audit
-      - name: Audit Rust lockfiles
-        timeout-minutes: 15
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/native_ci.py audit --source "$SOURCE_SHA" --cookbook-ref "$COOKBOOK_SHA"
-      - name: Select unused native release identity without mutation
-        id: identity
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_release.py identity --source "$SOURCE_SHA" --cookbook-ref "$COOKBOOK_SHA" --bump "$RELEASE_BUMP"
-  build-test:
-    name: Build and test (${{ matrix.platform }}-${{ matrix.arch }})
+          task: binary-only
+      - id: identity
+        env:
+          RELEASE_BUMP: ${{ inputs.bump }}
+        run: akros release plan --tag-prefix v --first 0.1.0 --bump "$RELEASE_BUMP"
+
+  validate:
+    name: Validate (${{ matrix.platform }}-${{ matrix.arch }})
     needs: plan
     strategy:
       fail-fast: false
       matrix:
         include:
-          - id: 1-Linux-x86_64
-            runner: ubuntu-24.04
+          - runner: ubuntu-24.04
             platform: Linux
             arch: x86_64
             target: x86_64-unknown-linux-musl
-            timeout_minutes: 60
-          - id: 1-Linux-arm64
-            runner: ubuntu-24.04-arm
+          - runner: ubuntu-24.04-arm
             platform: Linux
             arch: arm64
             target: aarch64-unknown-linux-musl
-            timeout_minutes: 60
-          - id: 1-Darwin-x86_64
-            runner: macos-15-intel
+          - runner: macos-15-intel
             platform: Darwin
             arch: x86_64
             target: x86_64-apple-darwin
-            timeout_minutes: 60
-          - id: 1-Darwin-arm64
-            runner: macos-26
+          - runner: macos-26
             platform: Darwin
             arch: arm64
             target: aarch64-apple-darwin
-            timeout_minutes: 60
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ matrix.timeout_minutes }}
+    timeout-minutes: 60
     permissions:
       contents: read
-      actions: read
-      pull-requests: read
-    env:
-      COOKBOOK_VALIDATION_TIMEOUT: '110'
-      COOKBOOK_CANDIDATE_COMMIT: ${{ github.sha }}
-      COOKBOOK_NATIVE_RELEASE: 'true'
     steps:
-      - name: Prepare
-        timeout-minutes: 20
-        uses: nicodes/cookbook/prepare@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
+      - uses: actions/checkout@v7
         with:
-          cookbook-ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-          source: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.akros
+      - uses: ./.github/actions/build-native
+        with:
           target: ${{ matrix.target }}
-          version: ${{ needs.plan.outputs.version }}
-          date: ${{ needs.plan.outputs.date }}
-      - name: Build
-        timeout-minutes: ${{ matrix.timeout_minutes }}
-        uses: nicodes/cookbook/build@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Test
-        timeout-minutes: ${{ matrix.timeout_minutes }}
-        uses: nicodes/cookbook/test@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Export native packet
-        timeout-minutes: 15
-        uses: nicodes/cookbook/export-native@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-        with:
-          entry: ${{ matrix.id }}
-      - name: Finish
-        if: always()
-        timeout-minutes: 5
-        uses: nicodes/cookbook/finish@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-        with:
-          status: ${{ job.status }}
-          entry: ${{ matrix.id }}
-  build-test-host:
-    name: Build and test (integration)
-    needs: [plan, build-test]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    env:
-      COOKBOOK_VALIDATION_TIMEOUT: '110'
-      COOKBOOK_CANDIDATE_COMMIT: ${{ github.sha }}
-      COOKBOOK_NATIVE_WAVE: host
-      COOKBOOK_NATIVE_RELEASE: 'true'
-    steps:
-      - name: Prepare
-        timeout-minutes: 20
-        uses: nicodes/cookbook/prepare@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-        with:
-          cookbook-ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-          source: ${{ github.sha }}
-          target: x86_64-unknown-linux-musl
-          version: ${{ needs.plan.outputs.version }}
-          date: ${{ needs.plan.outputs.date }}
-          advisories: run
-      - name: Import native packets
-        timeout-minutes: 15
-        uses: nicodes/cookbook/import-native@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Build
-        timeout-minutes: 180
-        uses: nicodes/cookbook/build@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Test
-        id: test
-        timeout-minutes: 180
-        uses: nicodes/cookbook/test@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Upload accepted outputs and fresh evidence
-        timeout-minutes: 15
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: cookbook-full-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ steps.test.outputs.artifact-paths }}
-          if-no-files-found: error
-          include-hidden-files: true
-          retention-days: 7
-      - name: Finish
-        if: always()
-        timeout-minutes: 5
-        uses: nicodes/cookbook/finish@c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-        with:
-          status: ${{ job.status }}
+          platform: ${{ matrix.platform }}
+          arch: ${{ matrix.arch }}
+          tag: ${{ needs.plan.outputs.tag }}
+
   accept:
-    name: Attest archives
-    needs: [plan, build-test-host]
+    name: Attest the native build
+    needs: [plan, validate]
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 20
     permissions:
-      contents: read
       actions: read
       attestations: write
+      contents: read
       id-token: write
     outputs:
-      artifact: ${{ steps.accepted.outputs.artifact-id }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     env:
-      SOURCE_SHA: ${{ github.sha }}
-      COOKBOOK_SHA: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
-      - name: Require an accepted provider and explicit source dispatch
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: .artifacts/native-inputs
+      - run: python3 -I -B tests/support/native_handoff.py assemble "$TAG" .artifacts/native-inputs dist
+      - name: Validate the complete native archive and host inventory
         run: |
           set -euo pipefail
-          [[ "$COOKBOOK_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-          relation="$(gh api "repos/nicodes/cookbook/compare/$COOKBOOK_SHA...main" --jq .status)"
-          [[ "$relation" == ahead || "$relation" == identical ]]
-      - name: Check out exact source data
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+          python3 -I -B -c 'import sys; sys.path.insert(0, "tests/acceptance"); from native_release import inventory; inventory("dist", *sys.argv[1:])' "$GITHUB_SHA" "$TAG"
+      - uses: ./.akros
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
-          persist-credentials: false
-      - name: Prepare the provider interpreter without caller configuration
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
-        with:
-          python-version: '3.13.11'
-          check-latest: false
-      - name: Check out accepted Cookbook
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: nicodes/cookbook
-          ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-          path: .artifacts/recipe-sdks/_cookbook
-          persist-credentials: false
-      - name: Prepare separate immutable Cookbook and Tools sources
-        uses: ./.artifacts/recipe-sdks/_cookbook/sdk-dependencies
-        with:
-          cookbook-ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Download this execution's complete source acceptance
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
-          name: cookbook-full-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .artifacts/cli-input/full
-      - name: Stage only closed original archive and proof data
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_inputs.py --input full
-      - name: Recheck complete native and host proof and exact publication bytes
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_release.py accept --source "$SOURCE_SHA" --cookbook-ref "$COOKBOOK_SHA" --tag "$RELEASE_TAG" --before-acceptance
-      - name: Attest build provenance under the published source workflow identity
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
-        with:
+          task: attest
           subject-path: dist/*
-      - name: Preserve original accepted archives and source proof
-        id: accepted
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: akros release accept --tag "$TAG" --assets dist --extra-assets "$NATIVE_EXTRA_ASSETS"
+      - uses: actions/upload-artifact@v7
+        id: upload
         with:
-          name: accepted-cli-archives-${{ github.sha }}-${{ github.run_attempt }}
-          path: |
-            dist/
-            .artifacts/cookbook-validation.json
-          include-hidden-files: true
+          name: signed-native-${{ github.run_attempt }}
+          path: dist/
           if-no-files-found: error
           retention-days: 7
-  product-acceptance:
-    name: Verify product
+
+  lifecycle:
+    name: Independent lifecycle acceptance
     needs: [plan, accept]
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     permissions:
-      contents: read
       actions: read
       attestations: read
+      contents: read
     outputs:
       artifact: ${{ steps.evidence.outputs.artifact-id }}
     env:
-      SOURCE_SHA: ${{ github.sha }}
-      COOKBOOK_SHA: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
-      - name: Require an accepted provider and explicit source dispatch
-        run: |
-          set -euo pipefail
-          [[ "$COOKBOOK_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-          relation="$(gh api "repos/nicodes/cookbook/compare/$COOKBOOK_SHA...main" --jq .status)"
-          [[ "$relation" == ahead || "$relation" == identical ]]
-      - name: Check out exact source data
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
           persist-credentials: false
-      - name: Prepare the provider interpreter without caller configuration
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+      - uses: ./.akros
         with:
-          python-version: '3.13.11'
-          check-latest: false
-      - name: Check out accepted Cookbook
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: nicodes/cookbook
-          ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-          path: .artifacts/recipe-sdks/_cookbook
-          persist-credentials: false
-      - name: Prepare separate immutable Cookbook and Tools sources
-        uses: ./.artifacts/recipe-sdks/_cookbook/sdk-dependencies
-        with:
-          cookbook-ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Download original authenticated native archives and source proof
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          task: binary-only
+      - uses: ./.github/actions/host-tools
+      - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.accept.outputs.artifact }}
-          path: .artifacts/cli-input/archives
-      - name: Stage only authenticated native archive and proof data
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_inputs.py --input archives
-      - name: Run owned lifecycle assertions and verification without signing or publication authority
-        id: domain
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_release.py acceptance --source "$SOURCE_SHA" --cookbook-ref "$COOKBOOK_SHA" --tag "$RELEASE_TAG"
-      - name: Preserve only declared nonsecret assertion diagnostics on failure
-        if: failure() && steps.domain.outcome == 'failure'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+          path: dist
+      - name: Verify the original signed native payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: akros release accept --tag "$TAG" --assets dist --extra-assets "$NATIVE_EXTRA_ASSETS"
+      - name: Run the bounded owner and host acceptance
+        id: acceptance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -I -B tests/acceptance/release_lifecycle_test.py --artifacts dist
+          --evidence .artifacts/cli-publication-evidence --release "$TAG" --source "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v7
+        if: failure() && steps.acceptance.outcome == 'failure'
         with:
-          name: cli-acceptance-failure-${{ github.sha }}-${{ github.run_attempt }}
+          name: native-lifecycle-diagnostics-${{ github.run_attempt }}
           path: |
             .artifacts/cli-publication-evidence/cleanup-status.json
             .artifacts/cli-publication-evidence/status.json
-          if-no-files-found: error
-          include-hidden-files: true
+          if-no-files-found: warn
           retention-days: 30
-      - name: Preserve only declared product evidence and its bound receipt
-        id: evidence
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - id: evidence
+        uses: actions/upload-artifact@v7
         with:
-          name: accepted-cli-product-${{ github.sha }}-${{ github.run_attempt }}
+          name: native-lifecycle-evidence-${{ github.run_attempt }}
           path: |
-            .artifacts/cli-publication-evidence/receipt.json
             .artifacts/cli-publication-evidence/komizo-acceptance.json
             .artifacts/cli-publication-evidence/komizo-performance.json
-          include-hidden-files: true
           if-no-files-found: error
           retention-days: 7
+
   attest-evidence:
-    name: Attest evidence
-    needs: [plan, accept, product-acceptance]
+    name: Attest independently verified lifecycle evidence
+    needs: [plan, accept, lifecycle]
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 20
     permissions:
-      contents: read
       actions: read
       attestations: write
+      contents: read
       id-token: write
     outputs:
-      artifact: ${{ steps.accepted.outputs.artifact-id }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     env:
-      SOURCE_SHA: ${{ github.sha }}
-      COOKBOOK_SHA: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
     steps:
-      - name: Require an accepted provider and explicit source dispatch
-        run: |
-          set -euo pipefail
-          [[ "$COOKBOOK_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-          relation="$(gh api "repos/nicodes/cookbook/compare/$COOKBOOK_SHA...main" --jq .status)"
-          [[ "$relation" == ahead || "$relation" == identical ]]
-      - name: Check out exact source data
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
           persist-credentials: false
-      - name: Prepare the provider interpreter without caller configuration
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
-        with:
-          python-version: '3.13.11'
-          check-latest: false
-      - name: Check out accepted Cookbook
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: nicodes/cookbook
-          ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-          path: .artifacts/recipe-sdks/_cookbook
-          persist-credentials: false
-      - name: Prepare separate immutable Cookbook and Tools sources
-        uses: ./.artifacts/recipe-sdks/_cookbook/sdk-dependencies
-        with:
-          cookbook-ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Download original accepted archives independently of product execution
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.accept.outputs.artifact }}
-          path: .artifacts/cli-input/archives
-      - name: Download only the product evidence handoff
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          path: dist
+      - uses: actions/download-artifact@v8
         with:
-          artifact-ids: ${{ needs.product-acceptance.outputs.artifact }}
-          path: .artifacts/cli-input/product
-      - name: Stage original archives and closed product evidence without source overlays
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_inputs.py --input archives --product
-      - name: Admit source-bound evidence and actual read-only execution without product execution
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_release.py accept --source "$SOURCE_SHA" --cookbook-ref "$COOKBOOK_SHA" --tag "$RELEASE_TAG"
-      - name: Attest accepted product release evidence under the published source identity
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+          artifact-ids: ${{ needs.lifecycle.outputs.artifact }}
+          path: .artifacts/cli-publication-evidence
+      - name: Verify actual product evidence and original native bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          evidence=.artifacts/cli-publication-evidence
+          python3 -I -B tests/acceptance/release_acceptance.py --bundle "$evidence" --artifacts dist --release "$TAG" --source "$GITHUB_SHA"
+          cp -- "$evidence/komizo-acceptance.json" "$evidence/komizo-performance.json" dist/
+      - uses: ./.akros
         with:
+          task: attest
           subject-path: |
             dist/komizo-acceptance.json
             dist/komizo-performance.json
-      - name: Preserve the accepted immutable publication payload
-        id: accepted
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          akros release accept --tag "$TAG" --assets dist --extra-assets "$NATIVE_EXTRA_ASSETS"
+          --evidence-assets "$NATIVE_EVIDENCE_ASSETS"
+      - uses: actions/upload-artifact@v7
+        id: upload
         with:
-          name: accepted-cli-${{ github.sha }}-${{ github.run_attempt }}
-          path: |
-            dist/
-            .artifacts/cookbook-validation.json
-            .artifacts/cli-publication-evidence/receipt.json
-            .artifacts/cli-publication-evidence/komizo-acceptance.json
-            .artifacts/cli-publication-evidence/komizo-performance.json
-          include-hidden-files: true
+          name: accepted-native-${{ github.run_attempt }}
+          path: dist/
           if-no-files-found: error
           retention-days: 7
+
   publish:
     name: Publish
     needs: [plan, attest-evidence]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
-      contents: write
       actions: read
       attestations: read
-    env:
-      SOURCE_SHA: ${{ github.sha }}
-      COOKBOOK_SHA: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      RELEASE_TAG: ${{ needs.plan.outputs.tag }}
-      GH_TOKEN: ${{ github.token }}
+      contents: write
     steps:
-      - name: Require an accepted provider and explicit source dispatch
-        run: |
-          set -euo pipefail
-          [[ "$COOKBOOK_SHA" =~ ^[a-f0-9]{40}$ && "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]
-          relation="$(gh api "repos/nicodes/cookbook/compare/$COOKBOOK_SHA...main" --jq .status)"
-          [[ "$relation" == ahead || "$relation" == identical ]]
-      - name: Check out exact source data
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@v7
         with:
-          ref: ${{ github.sha }}
-          fetch-depth: 1
           persist-credentials: false
-      - name: Prepare the provider interpreter without caller configuration
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+      - uses: ./.akros
         with:
-          python-version: '3.13.11'
-          check-latest: false
-      - name: Check out accepted Cookbook
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: nicodes/cookbook
-          ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-          path: .artifacts/recipe-sdks/_cookbook
-          persist-credentials: false
-      - name: Prepare separate immutable Cookbook and Tools sources
-        uses: ./.artifacts/recipe-sdks/_cookbook/sdk-dependencies
-        with:
-          cookbook-ref: c931d5e38af1b21a11ebd71ad4c6f8254c24c112
-      - name: Download exactly the accepted caller artifact
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+          task: binary-only
+      - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.attest-evidence.outputs.artifact }}
-          path: .artifacts/cli-input/publication
-          merge-multiple: true
-      - name: Stage only admitted release data without overlaying source or providers
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_inputs.py --input publication
-      - name: Recheck exact source proof and publish immutable native bytes
-        run: python3 -I -B -c 'import pathlib,runpy,sys;p=pathlib.Path(sys.argv[1]);sys.argv=sys.argv[1:];sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name="__main__")' .artifacts/recipe-sdks/_cookbook/cookbook/cli_release.py publish --source "$SOURCE_SHA" --cookbook-ref "$COOKBOOK_SHA" --tag "$RELEASE_TAG"
+          path: dist
+      - name: Publish only the source-bound accepted payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: >-
+          akros release publish --tag "$TAG" --assets dist --extra-assets "$NATIVE_EXTRA_ASSETS"
+          --evidence-assets "$NATIVE_EVIDENCE_ASSETS" --current-main true

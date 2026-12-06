@@ -1,0 +1,186 @@
+name: ci
+run-name: >-
+  ${{ inputs.head != '' && format('validate #{0} {1} {2}', inputs.pr, inputs.head, inputs.source) || 'ci' }}
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Expected merged main revision
+        type: string
+        required: false
+      pr:
+        description: Pull request number for proposed merge validation
+        type: string
+      head:
+        description: Expected dependency pull request head
+        type: string
+
+permissions: {}
+
+env:
+  MISE_LOCKED: 'true'
+
+concurrency:
+  group: ci-${{ inputs.head || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-test:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Build and test (${{ matrix.platform }}-${{ matrix.arch }})
+    if: github.event.pull_request.draft != true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: 1-Linux-x86_64
+            runner: ubuntu-24.04
+            platform: Linux
+            arch: x86_64
+            target: x86_64-unknown-linux-musl
+            timeout_minutes: 60
+          - id: 1-Linux-arm64
+            runner: ubuntu-24.04-arm
+            platform: Linux
+            arch: arm64
+            target: aarch64-unknown-linux-musl
+            timeout_minutes: 60
+          - id: 1-Darwin-x86_64
+            runner: macos-15-intel
+            platform: Darwin
+            arch: x86_64
+            target: x86_64-apple-darwin
+            timeout_minutes: 60
+          - id: 1-Darwin-arm64
+            runner: macos-26
+            platform: Darwin
+            arch: arm64
+            target: aarch64-apple-darwin
+            timeout_minutes: 60
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
+          persist-credentials: false
+      - name: Confirm dispatched source
+        if: github.event_name == 'workflow_dispatch' && inputs.source != ''
+        env:
+          AKROS_EXPECTED_SOURCE: ${{ inputs.source }}
+        run: test "$GITHUB_SHA" = "$AKROS_EXPECTED_SOURCE"
+      - name: Prepare proposed dependency merge
+        id: merge
+        if: inputs.head != ''
+        env:
+          AKROS_BASE: ${{ inputs.source }}
+          AKROS_HEAD: ${{ inputs.head }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = 'github-actions[bot]'
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$AKROS_BASE"
+          test "$(git rev-parse HEAD)" = "$AKROS_BASE"
+          [[ "$AKROS_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          date=$(git show -s --format=%cI "$AKROS_BASE")
+          export GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date"
+          git -c user.name=Akros -c user.email=akros@example.invalid -c commit.gpgsign=false \
+            merge --no-ff --no-edit "$AKROS_HEAD"
+          test "$(git show -s --format=%P HEAD)" = "$AKROS_BASE $AKROS_HEAD"
+          printf 'tree=%s\n' "$(git show -s --format=%T HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: ./.akros
+      - uses: ./.github/actions/build-native
+        with:
+          target: ${{ matrix.target }}
+          platform: ${{ matrix.platform }}
+          arch: ${{ matrix.arch }}
+      - name: Validated tree ${{ steps.merge.outputs.tree }}
+        if: inputs.head != ''
+        env:
+          AKROS_TREE: ${{ steps.merge.outputs.tree }}
+        run: |
+          set -euo pipefail
+          test "$(git show -s --format=%T HEAD)" = "$AKROS_TREE"
+          git diff --quiet HEAD --
+  build-test-host:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Build and test (integration)
+    if: github.event.pull_request.draft != true
+    needs: build-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
+          persist-credentials: false
+      - name: Confirm dispatched source
+        if: github.event_name == 'workflow_dispatch' && inputs.source != ''
+        env:
+          AKROS_EXPECTED_SOURCE: ${{ inputs.source }}
+        run: test "$GITHUB_SHA" = "$AKROS_EXPECTED_SOURCE"
+      - name: Prepare proposed dependency merge
+        id: merge
+        if: inputs.head != ''
+        env:
+          AKROS_BASE: ${{ inputs.source }}
+          AKROS_HEAD: ${{ inputs.head }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = 'github-actions[bot]'
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_SHA" = "$AKROS_BASE"
+          test "$(git rev-parse HEAD)" = "$AKROS_BASE"
+          [[ "$AKROS_HEAD" =~ ^[0-9a-f]{40}$ ]]
+          date=$(git show -s --format=%cI "$AKROS_BASE")
+          export GIT_AUTHOR_DATE="$date" GIT_COMMITTER_DATE="$date"
+          git -c user.name=Akros -c user.email=akros@example.invalid -c commit.gpgsign=false \
+            merge --no-ff --no-edit "$AKROS_HEAD"
+          test "$(git show -s --format=%P HEAD)" = "$AKROS_BASE $AKROS_HEAD"
+          printf 'tree=%s\n' "$(git show -s --format=%T HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-Linux_x86_64
+          path: .artifacts/incoming-native
+      - name: Verify the exact tested native handoff
+        run: python3 -I -B tests/support/native_handoff.py restore-host dev .artifacts/incoming-native
+      - name: Prepare locked offline Rust root fixtures
+        run: |
+          set -euo pipefail
+          mise exec -- cargo fetch --locked
+          if ! git diff --quiet HEAD --; then
+            git diff --name-only HEAD --
+            exit 1
+          fi
+      - name: Run the independent host and consumer acceptance
+        run: mise run test:e2e
+      - name: Preserve nonsecret native acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-ci-evidence
+          path: |
+            .artifacts/independent-deployment/candidate-deployment.json
+            .artifacts/independent-deployment/candidate-performance.json
+            .artifacts/independent-deployment/candidate-onboarding.json
+            .artifacts/independent-deployment/cleanup.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Validated tree ${{ steps.merge.outputs.tree }}
+        if: inputs.head != ''
+        env:
+          AKROS_TREE: ${{ steps.merge.outputs.tree }}
+        run: |
+          set -euo pipefail
+          test "$(git show -s --format=%T HEAD)" = "$AKROS_TREE"
+          git diff --quiet HEAD --

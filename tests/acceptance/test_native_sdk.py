@@ -16,7 +16,7 @@ import tarfile
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, sentinel
 
 
 class NativePinnedImageTransport(unittest.TestCase):
@@ -684,6 +684,8 @@ class ProxyRefreshObserver(unittest.TestCase):
     def admin_fixture(self, peer=(123,1,1), mode=0o200):
         import stat
         import struct
+        if not hasattr(socket, 'SO_PEERCRED'):
+            self.enterContext(patch.object(socket, 'SO_PEERCRED', sentinel.peer_credentials, create=True))
         functions=self.functions();clock=[0.0];calls=[]
         metadata=SimpleNamespace(st_dev=1,st_ino=2,st_mode=stat.S_IFSOCK|mode,st_uid=1,st_gid=1,st_nlink=1)
         class FixedPath:
