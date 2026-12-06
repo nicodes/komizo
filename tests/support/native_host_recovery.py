@@ -5,9 +5,9 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
-import tomllib
 
 HELPERS = ('snapshot.py', 'postgres-recovery.py')
+BACKUP = Path('scripts/backup')
 
 
 def git(root, *arguments):
@@ -45,40 +45,39 @@ def source_file(root, revision, relative):
 
 
 class Sources:
-    def __init__(self, root, cookbook, tools, *, source, repository_id, tools_revision):
+    def __init__(self, root, *, source, repository_id):
         self.root = selected(root, 'nicodes/komizo', source)
         if not isinstance(repository_id, str) or not re.fullmatch('[1-9][0-9]{0,19}', repository_id):
             raise ValueError('native capture requires its actual source repository identity')
-        cookbook_revision = tomllib.loads(source_file(self.root, source, 'mise.toml').decode())['vars']['cookbook_ref']
-        self.cookbook = selected(cookbook, 'nicodes/cookbook', cookbook_revision)
-        actual_tools = tomllib.loads(source_file(self.cookbook, cookbook_revision, 'mise.toml').decode())['vars']['tools_ref']
-        if actual_tools != tools_revision:
-            raise ValueError('native capture provider does not select the accepted format-2 Tools source')
-        self.tools = selected(tools, 'nicodes/tools', tools_revision)
-        self.providers = {'cookbook_revision': cookbook_revision, 'tools_revision': tools_revision, 'core_revision': source}
+        self.revision = source
         self.source = {'repository': 'nicodes/komizo', 'repository_id': repository_id, 'revision': source}
-        self.helpers = {name: source_file(self.tools, tools_revision, 'helpers/' + name) for name in HELPERS}
+        self.helpers = {name: self.helper(name) for name in HELPERS}
         self.hashes = {name: hashlib.sha256(body).hexdigest() for name, body in self.helpers.items()}
+
+    def helper(self, name):
+        return source_file(self.root, self.revision, (BACKUP / 'helpers' / name).as_posix())
 
     def bundle(self, directory, recipient):
         program = directory / 'capture-pgbox.bundle'
         home = directory / 'bundle-home'; home.mkdir(mode=0o700)
-        script = ('import sys;sys.path.insert(0,sys.argv[1]);import backup_bundle;'
-            'backup_bundle.build(sys.argv[2],"pgbox","tests/fixtures/native_host/pg-capture.py",'
-            '__import__("pathlib").Path(sys.argv[3]),__import__("pathlib").Path(sys.argv[4]))')
-        subprocess.run([sys.executable, '-I', '-B', '-c', script, str(self.cookbook / 'cookbook'),
-            str(self.root), str(recipient), str(program)], check=True, timeout=60,
-            env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'TOOLS_ROOT': str(self.tools), 'GIT_OPTIONAL_LOCKS': '0'})
+        script = BACKUP / 'backup_bundle.py'
+        source_file(self.root, self.revision, script.as_posix())
+        subprocess.run([sys.executable, '-I', '-B', str(self.root / script), '--root', str(self.root),
+            '--application', 'pgbox', '--capture', 'tests/fixtures/native_host/pg-capture.py',
+            '--recipient', str(recipient), '--output', str(program)], check=True, timeout=60,
+            env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(home), 'GIT_OPTIONAL_LOCKS': '0'})
         return program
 
     def snapshot(self):
         for name, original in self.helpers.items():
-            if source_file(self.tools, self.providers['tools_revision'], 'helpers/' + name) != original:
+            if self.helper(name) != original:
                 raise ValueError('native owner recovery source changed after capture preparation')
-        spec = importlib.util.spec_from_file_location('native_owner_snapshot', self.tools / 'helpers/snapshot.py')
+        for name in ('container_runtime.py', 'image_user.py'):
+            self.helper(name)
+        spec = importlib.util.spec_from_file_location('native_owner_snapshot', self.root / BACKUP / 'helpers/snapshot.py')
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
 
     def profile(self, name):
-        return {'profile': name, 'source': self.source, 'providers': self.providers, 'backup_helpers': self.hashes}
+        return {'profile': name, 'source': self.source, 'backup_helpers': self.hashes}

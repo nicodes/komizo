@@ -30,8 +30,8 @@ def virtualization(deadline):
     import shutil
     tools=('qemu-system-x86_64','qemu-img','cloud-localds','setfacl')
     if any(shutil.which(name) is None for name in tools):
-        provider=ROOT/'.artifacts/recipe-sdks/_cookbook/cookbook/ubuntu_ci.py'
-        if provider.is_symlink() or not provider.is_file():raise ValueError('native acceptance requires its immutable Ubuntu CI provider')
+        provider=ROOT/'tests/support/ubuntu_ci.py'
+        if provider.is_symlink() or not provider.is_file():raise ValueError('native acceptance requires its checkout-owned Ubuntu CI provider')
         # The fixed helper has a 300s independent lifetime. Do not start it when
         # its full window and startup/reap reserve cannot fit this aggregate.
         if remaining(deadline,305)<305:raise ValueError('native runner preparation cannot fit the original aggregate deadline')

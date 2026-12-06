@@ -145,7 +145,7 @@ class NativeRelease(unittest.TestCase):
         self.assertEqual(timeouts,[40,30])
 
     def test_virtualization_prepares_once_and_rechecks_each_guest_kvm_acl(self):
-        provider=self.root/'.artifacts/recipe-sdks/_cookbook/cookbook/ubuntu_ci.py'
+        provider=self.root/'tests/support/ubuntu_ci.py'
         provider.parent.mkdir(parents=True);provider.write_text('# synthetic provider is never executed\n')
         clock=[0];installed=[False];calls=[]
         def execute(arguments,**options):
@@ -173,15 +173,15 @@ class NativeRelease(unittest.TestCase):
                 mock.patch.object(shutil,'which',return_value=None), \
                 mock.patch.object(lifecycle.time,'monotonic',return_value=0), \
                 mock.patch.object(lifecycle.subprocess,'run') as execute:
-            with self.assertRaisesRegex(ValueError,'immutable Ubuntu CI provider'):lifecycle.virtualization(500)
-            provider=self.root/'.artifacts/recipe-sdks/_cookbook/cookbook/ubuntu_ci.py'
+            with self.assertRaisesRegex(ValueError,'checkout-owned Ubuntu CI provider'):lifecycle.virtualization(500)
+            provider=self.root/'tests/support/ubuntu_ci.py'
             provider.parent.mkdir(parents=True);provider.write_text('# synthetic provider is never executed\n')
             with self.assertRaisesRegex(ValueError,'original aggregate deadline'):lifecycle.virtualization(304)
             with self.assertRaisesRegex(ValueError,'original aggregate deadline'):lifecycle.virtualization(0)
             execute.assert_not_called()
 
     def test_virtualization_provider_failure_never_retries_or_renews_aggregate(self):
-        provider=self.root/'.artifacts/recipe-sdks/_cookbook/cookbook/ubuntu_ci.py'
+        provider=self.root/'tests/support/ubuntu_ci.py'
         provider.parent.mkdir(parents=True);provider.write_text('# synthetic provider is never executed\n')
         installed=[False];clock=[0]
         with mock.patch.object(lifecycle,'ROOT',self.root),mock.patch.object(lifecycle.sys,'platform','linux'), \
