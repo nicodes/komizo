@@ -1,0 +1,65 @@
+{
+  "files": {
+    "Containerfile": {
+      "sha256": "a5ea736a585c8d297403bdf43d3c112546cd5fc29b693e94dee770ebd89ec05b",
+      "size": 992
+    },
+    "build-launcher.sh": {
+      "sha256": "606f79345d403e464cbd15381bdd90b10603e22229338120d219e34b4fe36957",
+      "size": 527
+    },
+    "consumer.py": {
+      "sha256": "2827132eb185c2b20f4116a276c20ee6ef63d2ac0fdd54c40fa8a28753904465",
+      "size": 5850
+    },
+    "contract.py": {
+      "sha256": "079fbcf22121b841fa907ad8a56ca05231f53a8c7a7d6173b0b4cff1dd0fc72a",
+      "size": 23662
+    },
+    "prepare-build.sh": {
+      "sha256": "091abb6a9ee5a3f9d1fd77dabf03ec0781377c603b983eab7b88c440b2651037",
+      "size": 1394
+    },
+    "runtime/PIN.json": {
+      "sha256": "44db922d96617286a101866b8cf0731c78a0dcbd035dbb1c91a2f8d7aa2f69a9",
+      "size": 2791
+    },
+    "runtime/build.py": {
+      "sha256": "2bbb068ad4406c608c07685b601d4a10a80bc55fa3edd154badb4ff156573817",
+      "size": 24849
+    },
+    "runtime/entrypoint/AUTHORS": {
+      "sha256": "a016549e5373f5fd36b698ac4d73a894e7818b50a0c0837f18788cccd6a6da1a",
+      "size": 186
+    },
+    "runtime/entrypoint/LICENSE": {
+      "sha256": "87ffd2c45e3f90cfa3407b5c40ef8333e87c3e875e4895f8b64df758198deafc",
+      "size": 1084
+    },
+    "runtime/entrypoint/docker-entrypoint.sh": {
+      "sha256": "9c440299ae04a0a79d55b8bf03307036d890a40979d2fb698073c9050d4b20a5",
+      "size": 14577
+    },
+    "su-exec/PIN.json": {
+      "sha256": "f77815490d415c0a9a4d5c1f62600bacc8cf3c7f45aeb3a074a922889dc64e76",
+      "size": 1161
+    },
+    "su-exec/SHA256SUMS": {
+      "sha256": "cf427866e1bbd3b0afbc1329adda903e080f1167257223bd42c7be211977e2c4",
+      "size": 232
+    },
+    "su-exec/source/LICENSE": {
+      "sha256": "a0f3f75e286f08be153fd2b7a91788f0bbcd7d5155a40cdca6952742c293fb14",
+      "size": 1073
+    },
+    "su-exec/source/account-files.h": {
+      "sha256": "92aabce8d222868120917c7af37ca62e44070d537c8173ab6b3767875abd7fb4",
+      "size": 1338
+    },
+    "su-exec/source/su-exec.c": {
+      "sha256": "f4c8c9a67ee538c0023f43265d8c087abd339b492c34387c77d59aaa5cf053bf",
+      "size": 2000
+    }
+  },
+  "version": 1
+}
