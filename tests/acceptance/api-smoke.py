@@ -19,6 +19,10 @@ import urllib.parse
 binary = str(Path(sys.argv[1]).resolve())
 assets = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path(__file__).resolve().parents[2] / '.artifacts/ui'
 assert (assets / 'index.html').is_file()
+probe_python = '/usr/bin/python3'
+if sys.platform == 'darwin':
+    # Resolve Apple's launcher as the CI user before running the probe under nobody.
+    probe_python = subprocess.check_output(['/usr/bin/xcrun', '--find', 'python3'], text=True, timeout=10).strip()
 
 
 def children(parent):
@@ -100,15 +104,16 @@ except PermissionError:pass
 else:raise AssertionError("foreign UID read private bootstrap")
 base=sys.argv[2]
 headers={"Origin":base,"X-Komizo-Request":"1","Content-Type":"application/json"}
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 for path in ("/api/status","/api/history","/api/logs","/api/operation","/api/actions"):
  data=json.dumps({"application":"mailroom","instance":"production","action":"stop","release_digest":"sha256:"+"a"*64,"nonce":"b"*32}).encode() if path.endswith("actions") else None
  request=urllib.request.Request(base+path,headers=headers,data=data)
- try:urllib.request.urlopen(request,timeout=3)
+ try:opener.open(request,timeout=3)
  except urllib.error.HTTPError as error:assert error.code==403
  else:raise AssertionError("foreign UID invoked owner API")
 print("foreign UID bootstrap and forged owner requests refused")
 '''
-            command = ['/usr/bin/python3', '-I', '-B', '-c', probe, str(launcher), base, str(os.geteuid())]
+            command = [probe_python, '-I', '-B', '-c', probe, str(launcher), base, str(os.geteuid())]
             drop = None
             if os.geteuid() == 0:
                 nobody = pwd.getpwnam('nobody')
@@ -117,7 +122,7 @@ print("foreign UID bootstrap and forged owner requests refused")
             else:
                 command = ['sudo', '-n', '-u', 'nobody', *command]
             checked = subprocess.run(command, env={'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent'},
-                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15, preexec_fn=drop)
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, preexec_fn=drop)
             assert checked.returncode == 0, 'actual foreign-UID owner boundary failed: ' + checked.stderr[-1024:]
             assert not (root / 'calls').exists(), 'foreign UID reached owner transport'
             try:
