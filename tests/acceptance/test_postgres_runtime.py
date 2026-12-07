@@ -284,7 +284,8 @@ class SourceOwnedEntrypoint(unittest.TestCase):
 
     def test_exact_caller_source_mode_and_bytes_remain_mandatory(self):
         with tempfile.TemporaryDirectory(prefix='postgres-wrapper-source-') as directory:
-            source = Path(directory) / 'entrypoint.sh'
+            root = Path(directory).resolve(strict=True)
+            source = root / 'entrypoint.sh'
             raw = b'#!/bin/sh\nexec /usr/local/bin/docker-entrypoint.sh "$@"\n'
             source.write_bytes(raw)
             path, expected = self.contract.wrapper_input({'path': '/usr/local/bin/project-postgres', 'source': source})
@@ -296,7 +297,7 @@ class SourceOwnedEntrypoint(unittest.TestCase):
             for path in ['/tmp/entrypoint', '/usr/local/bin/../entrypoint', '/usr/local/bin/docker-entrypoint.sh']:
                 with self.assertRaises(ValueError):
                     self.contract.wrapper_input({'path': path, 'source': source})
-            linked = Path(directory) / 'alias'
+            linked = root / 'alias'
             linked.symlink_to(source)
             with self.assertRaises(ValueError):
                 self.contract.wrapper_input({'path': '/usr/local/bin/project-postgres', 'source': linked})
