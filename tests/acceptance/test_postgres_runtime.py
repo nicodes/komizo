@@ -247,7 +247,7 @@ class ImmutableConsumer(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='postgres-source-archive-') as directory:
             archive = Path(directory) / 'source.tar.gz'
 
-            def write(changed=False):
+            def write(changed=False, repository='komizo'):
                 with tarfile.open(archive, 'w:gz') as output:
                     for path in sorted((ROOT / 'postgres-runtime').rglob('*')):
                         if not path.is_file():
@@ -255,7 +255,7 @@ class ImmutableConsumer(unittest.TestCase):
                         data = path.read_bytes()
                         if changed and path.name == 'build.py':
                             data += b'\n# substituted constructor\n'
-                        name = 'tools-' + revision + '/postgres-runtime/' + str(path.relative_to(ROOT / 'postgres-runtime'))
+                        name = repository + '-' + revision + '/postgres-runtime/' + str(path.relative_to(ROOT / 'postgres-runtime'))
                         member = tarfile.TarInfo(name)
                         member.size = len(data)
                         output.addfile(member, io.BytesIO(data))
@@ -263,6 +263,9 @@ class ImmutableConsumer(unittest.TestCase):
             write()
             self.assertEqual(self.consumer.verify_archive(archive, revision), hashlib.sha256(archive.read_bytes()).hexdigest())
             write(changed=True)
+            with self.assertRaises(ValueError):
+                self.consumer.verify_archive(archive, revision)
+            write(repository='tools')
             with self.assertRaises(ValueError):
                 self.consumer.verify_archive(archive, revision)
 

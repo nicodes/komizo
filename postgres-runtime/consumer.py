@@ -88,7 +88,7 @@ def verify_archive(path, revision):
         raise ValueError('source archive exceeds its finite ordinary-file boundary')
     expected = {name: item['sha256'] for name, item in record['files'].items()}
     expected['bundle.json'] = hashlib.sha256((ROOT / 'bundle.json').read_bytes()).hexdigest()
-    prefix = 'tools-' + revision + '/postgres-runtime/'
+    prefix = 'komizo-' + revision + '/postgres-runtime/'
     seen = set()
     count = total = 0
     with tarfile.open(path, 'r:gz') as archive:
