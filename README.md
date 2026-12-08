@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: dbd8b60a37b4f4ec468b0bae9d19f84e68a9af04a69cbb84c6b7c2bff0f953ae -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 56820ab5ccd61a80e13745e2d7ae7476723ec7b7d4c1fb44d13e3f80cb6d8df2 -->
 
 # komizo
 
@@ -106,7 +106,7 @@ Previews use the same full workload graph, private database, volumes, resource a
 
 ## Contributor verification
 
-`mise.toml` pins contributor SDKs. `cookbook.toml` declares native components, acceptance suites and package assets. Generated task and CI callers use the same immutable Cookbook source.
+Contributor tools are pinned in `mise.toml`. The repository owns the native build, acceptance tests, and release workflows. Akros checks the repository contract and verifies release inputs.
 
 ```sh
 mise run help
