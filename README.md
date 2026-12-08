@@ -106,7 +106,7 @@ Previews use the same full workload graph, private database, volumes, resource a
 
 ## Contributor verification
 
-`mise.toml` pins contributor SDKs. `cookbook.toml` declares native components, acceptance suites and package assets. Generated task and CI callers use the same immutable Cookbook source.
+Contributor tools are pinned in `mise.toml`. The repository owns the native build, acceptance tests, and release workflows. Akros checks the repository contract and verifies release inputs.
 
 ```sh
 mise run help
