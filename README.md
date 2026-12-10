@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 56820ab5ccd61a80e13745e2d7ae7476723ec7b7d4c1fb44d13e3f80cb6d8df2 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 6f6209f1a9f79b7be42e07b5bc40046b6e186729554f40ceb92f5f3a192d6815 -->
 
 # komizo
 
