@@ -3846,17 +3846,49 @@ fn needs_backup(_policy: &Policy, instance: &str, document: &ReleaseDocument) ->
     !document.release.workload.volumes.is_empty() && instance == "production"
 }
 
+fn require_retirement_target(
+    installed: &Installed,
+    volumes: &BTreeMap<String, String>,
+) -> Result<()> {
+    ensure!(
+        installed.instance == "production" && !installed.desired_running && !installed.removed,
+        "production removal requires a deliberately stopped installed instance"
+    );
+    ensure!(
+        volumes.len() == installed.resources.volumes.len()
+            && installed
+                .resources
+                .volumes
+                .iter()
+                .all(|(logical, record)| volumes.get(logical) == Some(&record.id)),
+        "production removal fingerprints differ from the installed volumes"
+    );
+    Ok(())
+}
+
 fn finish_remove(
     store: &Store,
     installed: &mut Installed,
     engine: &Engine,
     system: &System,
     operation_id: &str,
+    retirement: Option<(&BTreeMap<String, String>, &str)>,
 ) -> Result<()> {
     ensure!(
-        installed.instance != "production",
-        "only ephemeral data may be removed"
+        (installed.instance == "production") == retirement.is_some(),
+        "production removal requires explicit volume authority"
     );
+    if let Some((volumes, _)) = retirement {
+        ensure!(
+            !installed.desired_running
+                && installed
+                    .resources
+                    .volumes
+                    .iter()
+                    .all(|(logical, record)| volumes.get(logical) == Some(&record.id)),
+            "production removal no longer matches the stopped instance"
+        );
+    }
     let pending = store.unresolved(&installed.application, &installed.instance)?;
     for old in pending
         .iter()
@@ -3874,8 +3906,19 @@ fn finish_remove(
         reconcile_services(store, old, installed, engine, system)?;
         super::recovery::reconcile_object_removals(store, installed, &old.operation_id, engine)?;
     }
+    if retirement.is_some() {
+        for record in installed.resources.volumes.values() {
+            engine.owned_object("volume", record)?;
+        }
+    }
     stop_services(store, installed, engine, system, true, operation_id)?;
-    jobs::cleanup_ephemeral(store, installed, operation_id, engine.deadline)?;
+    jobs::cleanup_removed(
+        store,
+        installed,
+        operation_id,
+        retirement.is_some(),
+        engine.deadline,
+    )?;
     for (logical, record) in installed.resources.volumes.clone() {
         remove_object(
             store,
@@ -3910,6 +3953,9 @@ fn finish_remove(
     if prepared.try_exists()? {
         fs::remove_file(prepared)?;
     }
+    if let Some((_, retirement_operation)) = retirement {
+        data::archive_enrollment(store, installed, retirement_operation)?;
+    }
     installed.expires_at = None;
     installed.removed = true;
     installed.operation_id = operation_id.into();
@@ -3924,7 +3970,9 @@ fn finish_remove(
                 .root
                 .join("reconciliations")
                 .join(format!("{}.json", old.operation_id)),
-            &canonical(&json!({"resolved_by":operation_id,"outcome":"ephemeral_removed"}))?,
+            &canonical(
+                &json!({"resolved_by":operation_id,"outcome":if retirement.is_some() {"production_removed"} else {"ephemeral_removed"}}),
+            )?,
             0o600,
         )?;
     }
@@ -3980,13 +4028,20 @@ impl Native {
             deadline: job.deadline,
         };
         let mut previous = store.installed(application, instance)?;
-        if job.request.action == "deploy"
+        if matches!(job.request.action.as_str(), "deploy" | "data-prepare")
             && previous.as_ref().is_some_and(|installed| installed.removed)
         {
-            ensure!(
-                instance != "production",
-                "production cannot be an ephemeral removed instance"
-            );
+            if let Some(retired) = previous.as_ref().filter(|_| instance == "production") {
+                let receipt = store.operation(&retired.operation_id)?;
+                ensure!(
+                    receipt.ok
+                        && receipt.application == *application
+                        && receipt.instance == *instance
+                        && receipt.release_digest == retired.release_digest
+                        && !data::enrolled(store, retired)?,
+                    "production recreation requires completed retirement"
+                );
+            }
             engine.prove_absent(&units::namespace(application, instance)?)?;
             previous = None;
         }
@@ -4356,14 +4411,25 @@ impl Native {
                 }
             }
             "remove" => {
-                ensure!(
-                    instance != "production",
-                    "production retained data requires explicit owner transfer"
-                );
                 let mut installed = previous.ok_or_else(|| anyhow!("instance absent"))?;
+                let retirement = job
+                    .request
+                    .remove_volumes
+                    .as_ref()
+                    .map(|volumes| (volumes, job.operation_id.as_str()));
+                if let Some((volumes, _)) = retirement {
+                    require_retirement_target(&installed, volumes)?;
+                }
                 advance(store, operation, "staging")?;
                 advance(store, operation, "installing")?;
-                finish_remove(store, &mut installed, &engine, &system, &job.operation_id)?;
+                finish_remove(
+                    store,
+                    &mut installed,
+                    &engine,
+                    &system,
+                    &job.operation_id,
+                    retirement,
+                )?;
                 advance(store, operation, "prepared_stopped")
             }
             "secret-set" => {
@@ -4388,13 +4454,10 @@ impl Native {
                         && uncertain.reconciliation_required,
                     "recovery target is outside this uncertain instance"
                 );
+                let interrupted_journal = store.root.join("journal").join(target);
                 let admission = bounded_value(
                     &store::read_protected(
-                        &store
-                            .root
-                            .join("journal")
-                            .join(target)
-                            .join("admission.json"),
+                        &interrupted_journal.join("admission.json"),
                         MAX_DOCUMENT_BYTES,
                     )?,
                     MAX_DOCUMENT_BYTES,
@@ -4424,6 +4487,25 @@ impl Native {
                     .contains(&action),
                     "interrupted action has no reviewed recovery path"
                 );
+                let retirement = if action == "remove" && instance == "production" {
+                    let volumes: BTreeMap<String, String> =
+                        serde_json::from_value(admission["remove_volumes"].clone())?;
+                    let original: Installed = serde_json::from_slice(&store::read_protected(
+                        &interrupted_journal.join("previous.json"),
+                        MAX_DOCUMENT_BYTES,
+                    )?)?;
+                    original.validate()?;
+                    ensure!(
+                        original.application == *application
+                            && original.instance == *instance
+                            && original.release_digest == uncertain.release_digest,
+                        "retirement recovery differs from the original installed instance"
+                    );
+                    require_retirement_target(&original, &volumes)?;
+                    Some(volumes)
+                } else {
+                    None
+                };
                 super::recovery::reconcile_units(
                     store,
                     application,
@@ -4436,8 +4518,9 @@ impl Native {
                 if let Some(mut installed) = previous {
                     if action == "remove" {
                         ensure!(
-                            job.request.release_digest == installed.release_digest,
-                            "ephemeral recovery source changed"
+                            job.request.release_digest == installed.release_digest
+                                && uncertain.release_digest == installed.release_digest,
+                            "removal recovery source changed"
                         );
                         if operation.phase == "admitted" {
                             advance(store, operation, "staging")?;
@@ -4445,7 +4528,14 @@ impl Native {
                         if operation.phase == "staging" {
                             advance(store, operation, "jobs")?;
                         }
-                        finish_remove(store, &mut installed, &engine, &system, &job.operation_id)?;
+                        finish_remove(
+                            store,
+                            &mut installed,
+                            &engine,
+                            &system,
+                            &job.operation_id,
+                            retirement.as_ref().map(|volumes| (volumes, target)),
+                        )?;
                         return advance(store, operation, "ready");
                     }
                     let document = store.release(&installed.release_digest)?;

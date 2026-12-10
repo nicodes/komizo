@@ -391,13 +391,16 @@ def enroll_empty(document):
     """The synthetic owner explicitly accepts only a never-started empty graph."""
     app=document['application'];identity=registry.digest(registry.canonical(document))
     record=Path('/var/lib/komizo/instances/'+app+'--production.json')
-    if not document['workload']['volumes'] or record.exists():return False
+    before = record.read_bytes() if record.exists() else None
+    if not document['workload']['volumes'] or (before is not None and not json.loads(before)['removed']):
+        return False
     policy=Path('/etc/komizo/apps/'+app+'.json');selected=ROOT/('owner-data-'+app+'.json');write(selected,document)
     admitted=json.loads(run([BINARY,'policy','validate',str(policy),str(selected)]).stdout)
     if admitted.get('release_digest')!=identity or admitted.get('application')!=app:
         raise ValueError('offline owner policy review changed candidate identity')
     refused=submit(request(app,'deploy',identity,release=document))
-    if refused.get('kind')!='komizo.operation' or refused.get('phase')!='failed' or refused.get('ok') is not False or record.exists():
+    after = record.read_bytes() if record.exists() else None
+    if refused.get('kind')!='komizo.operation' or refused.get('phase')!='failed' or refused.get('ok') is not False or before != after:
         raise ValueError('unenrolled production expected a completed data-safety refusal: '+json.dumps(refused))
     prepared=submit(request(app,'data-prepare',identity,release=document))
     if prepared.get('phase')!='prepared_stopped' or not prepared.get('ok'):
@@ -870,6 +873,51 @@ def removed_asset_cache_restart(production):
         raise ValueError('cold controller lost the current production asset tree')
 
 
+def production_retirement():
+    app = 'retirebox'
+    host_policy(app)
+    _, original = deploy(release(app, 'a' * 40, dynamic=True))
+    if not original.get('ok'):
+        raise ValueError('initial production retirement fixture failed: ' + json.dumps(original))
+    identity = original['release_digest']
+    original_volumes = installed(app)['resources']['volumes']
+    selection = {logical: volume['id'] for logical, volume in original_volumes.items()}
+    if submit(request(app, 'remove', identity, remove_volumes=selection)).get('phase') != 'failed':
+        raise ValueError('production removal accepted a running instance')
+    if not submit(request(app, 'stop', identity)).get('ok'):
+        raise ValueError('failed to stop production retirement fixture')
+    stopped = installed(app)
+    wrong = {logical: 'sha256:' + '0' * 64 for logical in selection}
+    for rejected in ({}, wrong, {**selection, 'unknown': 'sha256:' + '0' * 64}):
+        if submit(request(app, 'remove', identity, remove_volumes=rejected)).get('phase') != 'failed':
+            raise ValueError('production removal accepted an inexact volume selection')
+        if installed(app) != stopped:
+            raise ValueError('rejected production removal changed the installed instance')
+    removed = submit(request(app, 'remove', identity, remove_volumes=selection))
+    if not removed.get('ok') or not installed(app)['removed']:
+        raise ValueError('production retirement did not finish: ' + json.dumps(removed))
+    journal = Path('/var/lib/komizo/journal') / removed['operation_id']
+    old_admission = json.loads((journal / 'retired-data-admission.json').read_text())
+    if old_admission['evidence']['volumes'] != original_volumes:
+        raise ValueError('retirement lost the original volume enrollment')
+    for volume in original_volumes.values():
+        if run(['podman', '--remote=false', 'volume', 'exists', volume['name']], ok=False).returncode != 1:
+            raise ValueError('retirement did not remove the selected owned volume')
+    restart_controller()
+    _, replacement = deploy(release(app, 'b' * 40, dynamic=True))
+    if not replacement.get('ok') or b'b' * 40 not in fetch(app, replacement['release_digest']) or count(app) != 1:
+        raise ValueError('replacement production did not initialize exactly once')
+    new_volumes = installed(app)['resources']['volumes']
+    if any(volume['id'] == original_volumes[logical]['id'] for logical, volume in new_volumes.items()):
+        raise ValueError('replacement production reused a retired fingerprint')
+    replacement_id = replacement['release_digest']
+    if not submit(request(app, 'stop', replacement_id)).get('ok'):
+        raise ValueError('failed to stop replacement fixture')
+    new_selection = {logical: volume['id'] for logical, volume in new_volumes.items()}
+    if not submit(request(app, 'remove', replacement_id, remove_volumes=new_selection)).get('ok'):
+        raise ValueError('failed to clean up replacement production fixture')
+
+
 def prepare():
     profile=json.loads((ROOT/'profile.json').read_text())
     if profile['profile']=='bounded':return bounded_prepare()
@@ -892,6 +940,7 @@ def prepare():
     if run(['runuser','-u','komizo-proxy','--','test','-w',str(public)],ok=False).returncode==0:
         raise ValueError('unprivileged proxy UID can change accepted public assets')
     removed_asset_cache_restart(result['release_digest'])
+    production_retirement()
     app=release('mailroom','a'*40,dynamic=True)
     mutation,ready=deploy(app)
     if ready.get('phase')!='ready' or not ready.get('ok'):raise ValueError('actual API/job release failed: '+json.dumps(ready))
@@ -928,7 +977,7 @@ def prepare():
     if prepared.get('phase')!='prepared_stopped' or count('mailroom')!=1:raise ValueError('stopped preparation executed jobs or changed retained data')
     if installed('mailroom')['release_digest']!=ready['release_digest']:raise ValueError('prepared candidate silently replaced installed identity')
     report=json.loads((ROOT/'report.json').read_text())
-    report['checks'].update({'static_archive':'passed','service_job_dag':'passed','owner_empty_data_enrollment':'passed','nonempty_data_initialization_refused':'passed','unenrolled_production_refused':'passed','mutation_replay':'passed',
+    report['checks'].update({'static_archive':'passed','service_job_dag':'passed','owner_empty_data_enrollment':'passed','nonempty_data_initialization_refused':'passed','unenrolled_production_refused':'passed','mutation_replay':'passed','production_retirement_and_recreation':'passed',
         'source_bound_https':'passed','forwarded_ip_refused':'passed','controller_death':'passed',
         'dns_after_controller_death':'passed','dns_after_other_application_stop':'passed','shared_dns_control_budget':'passed',
         'stopped_candidate_no_jobs':'passed','application_kernel_limits':'passed',

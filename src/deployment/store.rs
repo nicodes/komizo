@@ -167,8 +167,7 @@ impl Installed {
                 && digest(&self.release_digest)
                 && hex(&self.operation_id, 32)
                 && (!self.removed
-                    || (self.instance != "production"
-                        && !self.desired_running
+                    || (!self.desired_running
                         && self.expires_at.is_none()
                         && self.resources.containers.is_empty()
                         && self.resources.networks.is_empty()

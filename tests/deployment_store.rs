@@ -259,7 +259,7 @@ fn native_service_configs_preserve_literal_arguments_without_ports_or_repull() {
 }
 
 #[test]
-fn removed_preview_state_cannot_retain_data_or_be_confused_with_a_deliberate_stop() {
+fn removed_instance_state_cannot_retain_data_or_be_confused_with_a_deliberate_stop() {
     let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
     let store = Store::new(dir.path().join("state")).unwrap();
     let mut installed = Installed {
@@ -306,6 +306,8 @@ fn removed_preview_state_cannot_retain_data_or_be_confused_with_a_deliberate_sto
     assert!(installed.validate().is_err());
     installed.desired_running = false;
     installed.instance = "production".into();
+    assert!(installed.validate().is_ok());
+    installed.expires_at = Some(1);
     assert!(installed.validate().is_err());
     let pending = store.root.join("instances/.komizo-pending-A1b2C3");
     fs::write(&pending, b"{partial").unwrap();

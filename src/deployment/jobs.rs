@@ -884,30 +884,33 @@ pub fn reconcile(
     reconcile_with_evidence(store, document, installed, operation_id, deadline, false)
 }
 
-/// A separately admitted ephemeral instance removal may cancel and remove its
+/// A separately admitted instance removal may cancel and remove its
 /// exact jobs. Their durable completed/failed/uncertain receipts remain intact.
-pub fn cleanup_ephemeral(
+pub fn cleanup_removed(
     store: &Store,
     installed: &Installed,
     operation_id: &str,
+    production_retirement: bool,
     deadline: std::time::Instant,
 ) -> Result<()> {
-    cleanup_ephemeral_with(
+    cleanup_removed_with(
         store,
         installed,
         operation_id,
+        production_retirement,
         &super::engine::Engine { deadline },
     )
 }
-fn cleanup_ephemeral_with(
+fn cleanup_removed_with(
     store: &Store,
     installed: &Installed,
     operation_id: &str,
+    production_retirement: bool,
     runtime: &impl Runtime,
 ) -> Result<()> {
     ensure!(
-        installed.instance != "production" && hex(operation_id, 32),
-        "job removal requires an admitted ephemeral instance"
+        (installed.instance == "production") == production_retirement && hex(operation_id, 32),
+        "job removal requires matching instance removal authority"
     );
     let directory = store.root.join("jobs").join(super::units::namespace(
         &installed.application,
@@ -990,7 +993,7 @@ fn cleanup_ephemeral_with(
         runtime.run(&["rm", "--force", "--", &receipt.container_id])?;
         ensure!(
             !runtime.exists("container", &receipt.container_name)?,
-            "ephemeral job removal remains uncertain"
+            "job removal remains uncertain"
         );
     }
     Ok(())
@@ -2056,10 +2059,11 @@ mod tests {
         let mut runtime = Fake::new(&fixture);
         runtime.cleanup_operation = Some("e".repeat(32));
         fixture.run(&runtime).unwrap();
-        cleanup_ephemeral_with(
+        cleanup_removed_with(
             &fixture.store,
             &fixture.installed,
             &"e".repeat(32),
+            false,
             &runtime,
         )
         .unwrap();
@@ -2085,10 +2089,11 @@ mod tests {
         runtime.container.borrow_mut().as_mut().unwrap()["Config"]["Labels"]["io.komizo.ownership"] =
             json!("f".repeat(32));
         assert!(
-            cleanup_ephemeral_with(
+            cleanup_removed_with(
                 &foreign.store,
                 &foreign.installed,
                 &"e".repeat(32),
+                false,
                 &runtime
             )
             .is_err()
@@ -2106,10 +2111,11 @@ mod tests {
         runtime.cleanup_operation = Some("e".repeat(32));
         assert!(fixture.run(&runtime).is_err());
         assert_eq!(fixture.receipt().unwrap().phase, "uncertain");
-        cleanup_ephemeral_with(
+        cleanup_removed_with(
             &fixture.store,
             &fixture.installed,
             &"e".repeat(32),
+            false,
             &runtime,
         )
         .unwrap();
@@ -2120,10 +2126,11 @@ mod tests {
         let production = Fixture::new();
         let runtime = Fake::new(&production);
         assert!(
-            cleanup_ephemeral_with(
+            cleanup_removed_with(
                 &production.store,
                 &production.installed,
                 &"e".repeat(32),
+                false,
                 &runtime
             )
             .is_err()

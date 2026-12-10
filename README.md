@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 56820ab5ccd61a80e13745e2d7ae7476723ec7b7d4c1fb44d13e3f80cb6d8df2 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 6f6209f1a9f79b7be42e07b5bc40046b6e186729554f40ceb92f5f3a192d6815 -->
 
 # komizo
 
@@ -95,6 +95,8 @@ It prints a `komizo.retention` JSON report with the keep set and its reasons, an
 Deploying to a stopped instance stages an accepted prepared release without starting databases, jobs or public routes. Start selects that exact prepared release. Restart, Stop and ordinary Backup select the installed release.
 
 Volume-bearing production applications require explicit owner enrollment. Owner-only `data-prepare` creates stopped owned data resources from the reviewed descriptor. Owner-only `data-accept` binds their actual volume fingerprints to explicit empty initialization or an exact hashed transfer-verification report. Empty initialization refuses existing data. Transfer acceptance records database, authorization and file verification evidence. Data preparation alone cannot activate application source; the admitted delivery must stage that source first.
+
+To retire production, stop the instance and inspect its installed release and volume fingerprints. Submit an owner `remove` request for that release with `remove_volumes` set to the complete map of logical volume names to their native fingerprints. An empty map confirms a volume-free instance. The request authorizes permanent deletion of the selected volumes. Export any backup you want to keep before stopping. Removal preserves encrypted backups and operation history. A later deployment under the same name must enroll its own volumes.
 
 Protected backup bundles capture the actual installed descriptor and data, encrypt snapshots to the owner's public recovery certificate and export exact ciphertext/receipt pairs. The private recovery key stays with the owner. Retained data can be captured when an API never started. Migration or credential recovery requires independently verified owner evidence.
 
