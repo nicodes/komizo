@@ -333,7 +333,7 @@ mod tests {
     fn retirement_resumes_archiving_after_the_receipt_was_written() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store {
-            root: directory.path().into(),
+            root: directory.path().canonicalize().unwrap(),
         };
         let operation = "a".repeat(32);
         let journal = store.root.join("journal").join(&operation);
