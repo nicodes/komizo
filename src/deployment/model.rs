@@ -545,6 +545,8 @@ pub struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_volumes: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry: Option<RegistryCredential>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_proof: Option<ReleaseProof>,

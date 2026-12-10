@@ -9,7 +9,7 @@ use anyhow::{Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
@@ -68,6 +68,41 @@ fn path(store: &Store, directory: &str, installed: &Installed) -> Result<PathBuf
 }
 pub fn enrolled(store: &Store, installed: &Installed) -> Result<bool> {
     Ok(path(store, "data-admissions", installed)?.try_exists()?)
+}
+
+pub fn archive_enrollment(store: &Store, installed: &Installed, operation: &str) -> Result<()> {
+    ensure!(
+        installed.instance == "production"
+            && !installed.desired_running
+            && installed.resources.volumes.is_empty()
+            && hex(operation, 32),
+        "data enrollment can be archived only after production volume removal"
+    );
+    let journal = store.root.join("journal").join(operation);
+    for (directory, filename) in [
+        ("data-admissions", "retired-data-admission.json"),
+        ("data-evidence", "retired-data-evidence.json"),
+    ] {
+        let active = path(store, directory, installed)?;
+        if active.try_exists()? {
+            let body = store::read_protected(&active, 1 << 20)?;
+            let archive = journal.join(filename);
+            if archive.try_exists()? {
+                ensure!(
+                    store::read_protected(&archive, 1 << 20)? == body,
+                    "archived data enrollment differs from the active record"
+                );
+            } else {
+                store::atomic(&archive, &body, 0o600)?;
+            }
+            fs::remove_file(active)?;
+        }
+        let directory = store.root.join(directory);
+        if directory.try_exists()? {
+            File::open(directory)?.sync_all()?;
+        }
+    }
+    Ok(())
 }
 fn same_volumes(
     left: &BTreeMap<String, ObjectRecord>,
@@ -288,4 +323,53 @@ pub fn fresh_empty(store: &Store, installed: &Installed, engine: &Engine) -> Res
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_resumes_archiving_after_the_receipt_was_written() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store {
+            root: directory.path().into(),
+        };
+        let operation = "a".repeat(32);
+        let journal = store.root.join("journal").join(&operation);
+        let mut installed = Installed {
+            kind: "komizo.installed".into(),
+            version: 1,
+            application: "example".into(),
+            instance: "production".into(),
+            release_digest: format!("sha256:{}", "b".repeat(64)),
+            operation_id: operation.clone(),
+            desired_running: false,
+            removed: false,
+            expires_at: None,
+            resources: Default::default(),
+            secret_snapshots: BTreeMap::new(),
+        };
+        let active = path(&store, "data-admissions", &installed).unwrap();
+        let archive = journal.join("retired-data-admission.json");
+        store::atomic(&active, b"example admission", 0o600).unwrap();
+        store::atomic(&archive, b"other admission", 0o600).unwrap();
+        assert!(archive_enrollment(&store, &installed, &operation).is_err());
+        assert!(enrolled(&store, &installed).unwrap());
+
+        installed.resources.volumes.insert(
+            "data".into(),
+            ObjectRecord {
+                name: "volume".into(),
+                id: format!("sha256:{}", "c".repeat(64)),
+            },
+        );
+        store::atomic(&archive, b"example admission", 0o600).unwrap();
+        assert!(archive_enrollment(&store, &installed, &operation).is_err());
+        installed.resources.volumes.clear();
+        archive_enrollment(&store, &installed, &operation).unwrap();
+        archive_enrollment(&store, &installed, &operation).unwrap();
+        assert!(!enrolled(&store, &installed).unwrap());
+        assert_eq!(fs::read(archive).unwrap(), b"example admission");
+    }
 }

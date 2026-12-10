@@ -376,12 +376,26 @@ pub fn admit(
             || ["inspect", "recover", "export"].contains(&request.action.as_str()),
         "operation selector is invalid for this action"
     );
-    ensure!(
-        request.action != "remove"
-            || request.instance != "production"
-            || request.authority == "owner",
-        "production removal needs explicit owner authority"
-    );
+    if request.action == "remove" && request.instance == "production" {
+        ensure!(
+            request.authority == "owner",
+            "production removal needs owner authority"
+        );
+        ensure!(
+            request.remove_volumes.as_ref().is_some_and(|volumes| {
+                volumes.len() <= 32
+                    && volumes
+                        .iter()
+                        .all(|(logical, id)| name(logical) && digest(id))
+            }),
+            "production removal needs explicit volume fingerprints"
+        );
+    } else {
+        ensure!(
+            request.remove_volumes.is_none(),
+            "explicit volume removal applies only to production removal"
+        );
+    }
     let unsigned = body_without_proof(&raw)?;
     ensure!(
         request.expected_secret_generations.len() <= 32

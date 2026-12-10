@@ -689,6 +689,33 @@ fn current_is_only_a_read_selector_and_secret_updates_are_owner_only() {
 }
 
 #[test]
+fn production_removal_requires_owner_and_explicit_volume_fingerprints() {
+    let p = policy();
+    let mut r = request();
+    let r_fields = r.as_object_mut().unwrap();
+    r_fields.remove("release");
+    r_fields.remove("release_proof");
+    r_fields.remove("proof");
+    r["authority"] = json!("owner");
+    r["action"] = json!("remove");
+    assert!(admit(&r, &p, 0).is_err());
+    r["remove_volumes"] = json!({"postgres-data": "wrong"});
+    assert!(admit(&r, &p, 0).is_err());
+    r["remove_volumes"] = json!({"postgres-data": format!("sha256:{}", "a".repeat(64))});
+    assert!(admit(&r, &p, 0).is_ok());
+    assert!(admit(&r, &p, 1000).is_err());
+    r["authority"] = json!("github");
+    r["proof"] = json!(sign(&claims(&r)));
+    assert!(admit(&r, &p, 1000).is_err());
+    r["authority"] = json!("owner");
+    r.as_object_mut().unwrap().remove("proof");
+    r["remove_volumes"] = json!({});
+    assert!(admit(&r, &p, 0).is_ok());
+    r["action"] = json!("stop");
+    assert!(admit(&r, &p, 0).is_err());
+}
+
+#[test]
 fn retained_data_preparation_and_acceptance_require_the_kernel_owner_and_exact_evidence() {
     let p = policy();
     let mut r = request();

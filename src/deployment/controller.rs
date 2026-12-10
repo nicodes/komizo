@@ -418,7 +418,7 @@ impl Coordinator {
         store::atomic(
             &journal.join("admission.json"),
             &serde_json::to_vec(
-                &json!({"kind":"komizo.admission","version":1,"operation_id":id,"action":request.action,"policy_digest":policy_digest,"target_operation":request.operation,"evidence":evidence}),
+                &json!({"kind":"komizo.admission","version":1,"operation_id":id,"action":request.action,"policy_digest":policy_digest,"target_operation":request.operation,"evidence":evidence,"remove_volumes":request.remove_volumes}),
             )?,
             0o600,
         )?;
