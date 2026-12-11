@@ -94,6 +94,22 @@ class PacketPublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'exact accepted packet'):
                 admit_publication(path, 'fixture', ENVIRONMENT)
 
+    def test_activation_history_reads_the_adapter_from_either_repository(self):
+        import packet_activation
+
+        sha = 'a' * 40
+        old = 'nicodes/komizo-actions/.github/workflows/deploy-packet.yml@' + sha
+        new = 'nicodes/komizo/.github/workflows/deploy-packet.yml@' + sha
+        for path in (old, new):
+            self.assertEqual(packet_activation.adapter({'referenced_workflows': [{'path': path, 'sha': sha}]}), sha)
+        self.assertIsNone(packet_activation.adapter({'referenced_workflows': []}))
+        self.assertIsNone(packet_activation.adapter({'referenced_workflows': [
+            {'path': 'example/elsewhere/.github/workflows/deploy-packet.yml@' + sha, 'sha': sha}]}))
+        for rows in ([{'path': old, 'sha': sha}, {'path': new, 'sha': sha}],
+                     [{'path': old, 'sha': 'b' * 40}], [{'path': new, 'sha': 'not-a-commit'}]):
+            with self.assertRaisesRegex(ValueError, 'one exact immutable delivery adapter'):
+                packet_activation.adapter({'referenced_workflows': rows})
+
     def test_packet_history_requires_the_exact_ready_deploy_receipt(self):
         from shutil import copyfile
         from unittest.mock import patch
