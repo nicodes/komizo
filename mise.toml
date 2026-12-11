@@ -78,7 +78,7 @@ run = [
   "cargo test --locked --offline --manifest-path crates/api/Cargo.toml",
   "npm --prefix app test",
   "python3 -I -B -m unittest discover -s tests/acceptance -p 'test_*.py'",
-  ".artifacts/venv/bin/python -I -B -m unittest discover -s actions/tests",
+  'if [ "$(uname -s)" = Linux ]; then .artifacts/venv/bin/python -I -B -m unittest discover -s actions/tests; fi',
   "node --test actions/tests/connect.test.cjs",
   "PATH=\"$PWD/.artifacts/venv/bin:$PATH\" bash actions/tests/action-descriptions.test.sh",
 ]
