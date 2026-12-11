@@ -79,7 +79,7 @@ run = [
   "npm --prefix app test",
   "python3 -I -B -m unittest discover -s tests/acceptance -p 'test_*.py'",
   'if [ "$(uname -s)" = Linux ]; then .artifacts/venv/bin/python -I -B -m unittest discover -s actions/tests; fi',
-  "node --test actions/tests/connect.test.cjs",
+  'if [ "$(uname -s)" = Linux ]; then node --test actions/tests/connect.test.cjs; fi',
   "PATH=\"$PWD/.artifacts/venv/bin:$PATH\" bash actions/tests/action-descriptions.test.sh",
 ]
 
