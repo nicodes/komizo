@@ -31,7 +31,8 @@
 <a href="#artifacts">Verify release artifacts</a></div></details>
       <details open><summary>Usage</summary><div class="on-page-subsections" role="group" aria-label="Usage topics"><a href="#usage">Inspect a deployment</a>
 <a href="#operate">Operate a release</a>
-<a href="#declare">Declare an application</a></div></details>
+<a href="#declare">Declare an application</a>
+<a href="#workflows">Deliver from GitHub Actions</a></div></details>
       <details open><summary>Testing</summary><div class="on-page-subsections" role="group" aria-label="Testing topics"><a href="#testing">Validate definitions locally</a>
 <a href="#verify-source">Verify a source checkout</a></div></details>
       <details open><summary>Architecture</summary><div class="on-page-subsections" role="group" aria-label="Architecture topics"><a href="#architecture">How a release gets installed</a>
@@ -71,6 +72,19 @@ komizo logs --host server.example --application mailroom --service migrate</code
   <h3 id="declare">Declare an application</h3>
 <p>The <code>deploy/application.toml</code> definition describes services, one-shot jobs, static assets, private networks, volumes, routes, and readiness. Dependencies name the condition they require: started, healthy, or completed. Secret references resolve through protected host grants.</p><p>Use the <a href="https://github.com/nicodes/komizo/blob/main/src/deployment/model.rs">source model</a> for the fields supported by your version.</p>
 </section>
+<section>
+  <h3 id="workflows">Deliver from GitHub Actions</h3>
+<p>The repository publishes reusable workflows and composite actions that carry a tested release packet to a host. Call each one with a full commit SHA and pass the same SHA as <code>komizo-ref</code>. The host independently checks the approved repository, protected environment, source and action before it accepts effects.</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Workflow</strong><button type="button" class="copy" data-copy aria-label="Copy workflow" title="Copy" hidden></button></div><pre tabindex="0"><code>jobs:
+  deploy:
+    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      komizo-ref: 0123456789abcdef0123456789abcdef01234567
+      environment: Production
+      application: mailroom
+      publication-artifact-id: ${{ needs.publish.outputs.publication-artifact-id }}
+    secrets:
+      KOMIZO_DEPLOY_KEY: ${{ secrets.KOMIZO_DEPLOY_KEY }}</code></pre></div><p>Production uses <code>attest-packet-private.yml</code> (private repositories), <code>publish-packet.yml</code>, <code>deploy-packet.yml</code> and <code>operations-packet.yml</code>. Previews use <code>dispatch-packet-preview.yml</code>, <code>publish-preview-packet.yml</code> and <code>preview-packet-effects.yml</code>. <code>notify.yml</code> sends the Discord notification. The standalone actions <code>actions/connect</code>, <code>actions/deploy</code>, <code>actions/run-task</code>, <code>actions/health-check</code> and <code>actions/notify-discord</code> cover single steps.</p><p>The same workflows remain available from <code>nicodes/komizo-actions</code> while applications move. Use the location your host operator has admitted.</p>
+</section>
 </div>
 </section>
 <section>
@@ -87,6 +101,7 @@ komizo-box policy validate policy.json release.json --instance production</code>
 <p>From the repository, use the pinned Mise tasks to prepare dependencies, build the clients and host assets, and test those outputs.</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Terminal</strong><button type="button" class="copy" data-copy aria-label="Copy commands" title="Copy" hidden></button></div><pre tabindex="0"><code>mise run setup
 mise run build
 mise run test</code></pre></div>
+<p>The test task also runs the delivery workflows' unit tests from <code>actions/tests</code>.</p>
 </section>
 </div>
 </section>

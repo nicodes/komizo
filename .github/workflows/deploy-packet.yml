@@ -1,0 +1,195 @@
+name: Deploy packet
+'on':
+  workflow_call:
+    inputs:
+      komizo-ref:
+        description: Immutable nicodes/komizo revision used by the caller
+        type: string
+        required: true
+      publication-artifact-id:
+        description: Accepted publication artifact ID from this workflow run attempt
+        type: string
+        required: true
+      application:
+        description: Native application identity in the release document
+        type: string
+        required: true
+      environment:
+        description: Existing protected GitHub environment used for host authority
+        type: string
+        required: true
+      timeout-minutes:
+        description: Protected delivery runner deadline
+        type: number
+        default: 35
+      health-urls:
+        description: Whitespace-separated HTTPS readiness URLs for this application
+        type: string
+        default: ''
+      expected-secret-generations:
+        description: JSON map of owner-installed secret generation identities
+        type: string
+        default: '{}'
+      backup:
+        description: Capture the verified encrypted state before deployment
+        type: boolean
+        default: false
+      backup-upload:
+        description: Also retain the encrypted backup in the configured object store
+        type: boolean
+        default: false
+      backup-allowed-products:
+        description: Reviewed JSON array of products allowed to use the backup bucket
+        type: string
+        default: ''
+    secrets:
+      KOMIZO_DEPLOY_KEY:
+        description: Fixed-role Komizo submission key
+        required: true
+      BACKUP_S3_ACCESS_KEY:
+        description: Runner-only backup storage access key
+        required: false
+      BACKUP_S3_SECRET_KEY:
+        description: Runner-only backup storage secret key
+        required: false
+permissions: {}
+jobs:
+  deliver:
+    name: Deploy
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-production
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+      id-token: write
+    steps:
+    - name: Confirm immutable delivery adapter
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KOMIZO_REF: ${{ inputs.komizo-ref }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$KOMIZO_REF" =~ ^[a-f0-9]{40}$ && "$TIMEOUT_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]]
+        (( TIMEOUT_MINUTES <= 180 ))
+        provider="nicodes/komizo/.github/workflows/deploy-packet.yml@$KOMIZO_REF"
+        gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" |
+          jq -e --arg provider "$provider" --arg commit "$KOMIZO_REF" --arg source "$GITHUB_SHA" \
+            '.head_sha == $source and ([.referenced_workflows[] | select(.path == $provider and .sha == $commit)] | length == 1)' >/dev/null
+        relation=$(gh api "repos/nicodes/komizo/compare/$KOMIZO_REF...main" --jq .status)
+        [[ "$relation" == ahead || "$relation" == identical ]]
+    - name: Check out the exact delivery adapter
+      uses: actions/checkout@v7
+      with:
+        repository: nicodes/komizo
+        ref: ${{ inputs.komizo-ref }}
+        persist-credentials: false
+        path: _packet_actions
+    - name: Bind the original protected operation deadline
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      shell: bash
+      run: python3 -I -B _packet_actions/actions/scripts/operation_budget.py --job deliver --total-minutes "$TIMEOUT_MINUTES"
+    - name: Admit exact same-run publication before transport
+      id: admission
+      env:
+        GH_TOKEN: ${{ github.token }}
+        APPLICATION: ${{ inputs.application }}
+        KOMIZO_REF: ${{ inputs.komizo-ref }}
+        ARTIFACT_ID: ${{ inputs.publication-artifact-id }}
+        BACKUP: ${{ inputs.backup }}
+        BACKUP_UPLOAD: ${{ inputs.backup-upload }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        backup=()
+        if [[ "$BACKUP" == true ]]; then backup=(--backup); fi
+        [[ "$BACKUP_UPLOAD" == false || "$BACKUP" == true ]]
+        python3 -I -B _packet_actions/actions/scripts/packet_deployment.py admit "$APPLICATION" "$KOMIZO_REF" "$ARTIFACT_ID" .artifacts/komizo-release "${backup[@]}"
+    - name: Prepare host connection
+      uses: ./_packet_actions/actions/connect
+      with:
+        host: ${{ vars.KOMIZO_SERVER_URL }}
+        key: ${{ secrets.KOMIZO_DEPLOY_KEY }}
+    - name: Capture the protected encrypted backup
+      id: backup
+      if: inputs.backup
+      env:
+        APPLICATION: ${{ inputs.application }}
+      shell: bash
+      run: python3 -I -B _packet_actions/actions/scripts/packet_backup.py capture "$APPLICATION"
+    - name: Upload the verified encrypted backup
+      if: inputs.backup-upload && steps.backup.outputs.has-export == 'true'
+      env:
+        APPLICATION: ${{ inputs.application }}
+        BACKUP_ALLOWED_SLUGS: ${{ inputs.backup-allowed-products }}
+        BACKUP_S3_ACCESS_KEY: ${{ secrets.BACKUP_S3_ACCESS_KEY }}
+        BACKUP_S3_SECRET_KEY: ${{ secrets.BACKUP_S3_SECRET_KEY }}
+        BACKUP_S3_HOSTNAME: ${{ vars.BACKUP_S3_HOSTNAME }}
+        BACKUP_S3_BUCKET: ${{ vars.BACKUP_S3_BUCKET }}
+      shell: bash
+      run: python3 -I -B _packet_actions/actions/scripts/packet_backup.py upload "$APPLICATION"
+    - name: Recheck protected source and mint the bounded release proof
+      env:
+        GH_TOKEN: ${{ github.token }}
+        APPLICATION: ${{ inputs.application }}
+        KOMIZO_REF: ${{ inputs.komizo-ref }}
+        ARTIFACT_ID: ${{ inputs.publication-artifact-id }}
+        RELEASE_DIGEST: ${{ steps.admission.outputs.release-digest }}
+        BACKUP: ${{ inputs.backup }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        backup=()
+        if [[ "$BACKUP" == true ]]; then backup=(--backup); fi
+        python3 -I -B _packet_actions/actions/scripts/packet_deployment.py prove "$APPLICATION" "$KOMIZO_REF" "$ARTIFACT_ID" .artifacts/komizo-release --release-digest "$RELEASE_DIGEST" "${backup[@]}"
+    - name: Deploy exact release
+      id: deploy
+      uses: ./_packet_actions/actions/deploy
+      with:
+        application: ${{ inputs.application }}
+        registry-user: ${{ github.repository_owner }}
+        registry-token: ${{ github.token }}
+        expected-secret-generations: ${{ inputs.expected-secret-generations }}
+    - name: Check independently served health endpoints
+      if: steps.deploy.outputs.phase == 'ready' && inputs.health-urls != ''
+      uses: ./_packet_actions/actions/health-check
+      with:
+        urls: ${{ inputs.health-urls }}
+    - name: Retain the native operation receipt
+      if: always()
+      uses: actions/upload-artifact@v7
+      with:
+        name: activation-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: .artifacts/komizo-operation.json
+        include-hidden-files: true
+        if-no-files-found: warn
+        retention-days: 30
+    - name: Retain the verified encrypted backup pair
+      if: always() && steps.backup.outputs.has-export == 'true'
+      uses: actions/upload-artifact@v7
+      with:
+        name: backup-${{ github.run_id }}-${{ github.run_attempt }}
+        path: .artifacts/backup/export/
+        include-hidden-files: true
+        if-no-files-found: error
+        retention-days: 30
+    - name: Retain the distinct absent or stopped backup status
+      if: always() && steps.backup.outputs.has-export == 'false'
+      uses: actions/upload-artifact@v7
+      with:
+        name: backup-status-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          .artifacts/backup/first-deployment.json
+          .artifacts/backup/stopped.json
+        include-hidden-files: true
+        if-no-files-found: error
+        retention-days: 30

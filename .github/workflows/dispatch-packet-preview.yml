@@ -1,0 +1,47 @@
+name: Dispatch packet preview
+on:
+  workflow_call:
+    inputs:
+      komizo-ref:
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  dispatch:
+    name: Dispatch preview request from its signal
+    if: github.event_name == 'workflow_run' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Confirm the exact preview dispatcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KOMIZO_REF: ${{ inputs.komizo-ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$KOMIZO_REF" =~ ^[0-9a-f]{40}$ ]]
+          provider="nicodes/komizo/.github/workflows/dispatch-packet-preview.yml@$KOMIZO_REF"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" |
+            jq -e --arg provider "$provider" --arg commit "$KOMIZO_REF" --arg source "$GITHUB_SHA" '
+              .head_sha == $source and ([.referenced_workflows[] | select(.path == $provider and .sha == $commit)] | length == 1)' >/dev/null
+          relation=$(gh api "repos/nicodes/komizo/compare/$KOMIZO_REF...main" --jq .status)
+          [[ "$relation" == ahead || "$relation" == identical ]]
+      - name: Check out the exact preview dispatcher
+        uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: ${{ inputs.komizo-ref }}
+          persist-credentials: false
+          path: _packet_actions
+      - name: Dispatch the current authorized preview request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: python3 -I -B _packet_actions/actions/scripts/packet_preview_signal.py

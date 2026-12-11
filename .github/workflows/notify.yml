@@ -1,0 +1,86 @@
+name: Notify
+'on':
+  workflow_call:
+    inputs:
+      source-ref:
+        description: Optional caller source identity metadata
+        type: string
+        default: ''
+      cookbook-ref:
+        description: Deprecated alias for source-ref
+        type: string
+        default: ''
+      komizo-ref:
+        type: string
+        required: true
+      validation:
+        type: string
+        required: true
+      publication:
+        type: string
+        required: true
+      deployment:
+        type: string
+        required: true
+      deployment-url:
+        type: string
+        required: true
+      revision:
+        type: string
+        default: ''
+      environment:
+        type: string
+        default: production
+      notify-runner:
+        type: string
+        default: ubuntu-slim
+      notify-timeout:
+        type: number
+        default: 2
+      notify-step-timeouts:
+        type: string
+        default: '{"checkout":2,"notify":1}'
+    secrets:
+      DISCORD_WEBHOOK_URL:
+        required: false
+permissions: {}
+jobs:
+  notify:
+    name: Notify
+    if: inputs.deployment == 'success' || inputs.validation == 'failure' || inputs.publication == 'failure'
+      || inputs.deployment == 'failure'
+    runs-on: ${{ inputs.notify-runner }}
+    timeout-minutes: ${{ inputs.notify-timeout }}
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+    - name: Validate source identity metadata
+      env:
+        SOURCE_REF: ${{ inputs.source-ref }}
+        LEGACY_SOURCE_REF: ${{ inputs.cookbook-ref }}
+      run: |
+        if [[ -n "$SOURCE_REF" && -n "$LEGACY_SOURCE_REF" && "$SOURCE_REF" != "$LEGACY_SOURCE_REF" ]]; then
+          printf 'Specify one source identity or pass the same value to both inputs.\n' >&2
+          exit 64
+        fi
+    - name: Check out deployment actions
+      uses: actions/checkout@v7
+      timeout-minutes: ${{ fromJSON(inputs.notify-step-timeouts).checkout }}
+      with:
+        repository: nicodes/komizo
+        ref: ${{ inputs.komizo-ref }}
+        path: _komizo
+        persist-credentials: false
+    - name: Notify
+      uses: ./_komizo/actions/notify-discord
+      continue-on-error: true
+      timeout-minutes: ${{ fromJSON(inputs.notify-step-timeouts).notify }}
+      with:
+        webhook-url: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        deployment-url: ${{ inputs.deployment-url }}
+        environment: ${{ inputs.environment }}
+        status: ${{ inputs.deployment == 'success' && 'success' || 'failure' }}
+        revision: ${{ inputs.revision || github.sha }}
