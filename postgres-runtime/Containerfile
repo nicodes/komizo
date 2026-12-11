@@ -7,7 +7,7 @@ COPY postgres-runtime/ /inputs/
 COPY --from=launcher /out/ /build/launcher/
 RUN /inputs/prepare-build.sh
 
-FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:e6b0f82595aa1edde72c8054de7a9dca30f0f8f54820c37a167c0ddfc21c5c67
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
 COPY --from=runtime-builder /out/rootfs/ /
 ENV PG_MAJOR=18 PG_VERSION=18.6 PGDATA=/var/lib/postgresql/18/docker LANG=en_US.utf8
 WORKDIR /
