@@ -1,0 +1,150 @@
+name: Preview packet effects
+on:
+  workflow_call:
+    inputs:
+      komizo-ref:
+        description: Immutable nicodes/komizo revision used by the caller
+        required: true
+        type: string
+      plan:
+        description: Typed preview selector output from the trusted main definition
+        required: true
+        type: string
+      publication-artifact-id:
+        description: Same-attempt publication artifact ID for an activation
+        type: string
+        default: ''
+      environment:
+        description: Existing preview GitHub environment
+        required: true
+        type: string
+      domain:
+        description: Owner-admitted preview hostname suffix
+        required: true
+        type: string
+      api-mode:
+        description: none, same-origin, or dedicated
+        type: string
+        default: none
+      registry-paths:
+        description: Comma-delimited exact native preview registry repositories
+        type: string
+        default: ''
+      ttl-seconds:
+        description: Preview lifetime within the owner policy
+        required: true
+        type: number
+      timeout-minutes:
+        description: Protected preview runner deadline
+        type: number
+        default: 35
+      app-health-path:
+        description: Asset health path under the admitted app origin
+        type: string
+        default: '/'
+      api-health-path:
+        description: API health path reporting the source revision
+        type: string
+        default: '/healthz'
+    secrets:
+      KOMIZO_DEPLOY_KEY:
+        description: Fixed-role native Komizo preview submission key
+        required: true
+    outputs:
+      app-url:
+        description: Authenticated preview app URL
+        value: ${{ jobs.apply.outputs.app-url }}
+      api-url:
+        description: Authenticated preview API URL when configured
+        value: ${{ jobs.apply.outputs.api-url }}
+
+permissions: {}
+
+jobs:
+  apply:
+    name: Apply preview packet
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'issue_comment' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    environment: ${{ inputs.environment }}
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      pull-requests: read
+      id-token: write
+    outputs:
+      app-url: ${{ steps.effects.outputs.app-url }}
+      api-url: ${{ steps.effects.outputs.api-url }}
+    env:
+      PREVIEW_PLAN: ${{ inputs.plan }}
+      KOMIZO_REF: ${{ inputs.komizo-ref }}
+      PREVIEW_DOMAIN: ${{ inputs.domain }}
+      PREVIEW_API_MODE: ${{ inputs.api-mode }}
+      PREVIEW_TTL: ${{ inputs.ttl-seconds }}
+      PREVIEW_TIMEOUT: ${{ inputs.timeout-minutes }}
+    steps:
+      - name: Confirm accepted immutable preview effect adapter
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$KOMIZO_REF" =~ ^[a-f0-9]{40}$ && "$PREVIEW_TIMEOUT" =~ ^[1-9][0-9]{0,2}$ ]]
+          (( PREVIEW_TIMEOUT <= 180 ))
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/preview.yml@refs/heads/main"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          expected="nicodes/komizo/.github/workflows/preview-packet-effects.yml@$KOMIZO_REF"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" |
+            jq -e --arg expected "$expected" --arg commit "$KOMIZO_REF" --arg source "$GITHUB_SHA"               '.head_sha == $source and ([.referenced_workflows[] | select(.path == $expected and .sha == $commit)] | length == 1)' >/dev/null
+          relation=$(gh api "repos/nicodes/komizo/compare/$KOMIZO_REF...main" --jq .status)
+          [[ "$relation" == ahead || "$relation" == identical ]]
+      - name: Check out the exact preview effect adapter
+        uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: ${{ inputs.komizo-ref }}
+          persist-credentials: false
+          path: _packet_actions
+      - name: Recheck the authorized preview before opening the connection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: >-
+          python3 -I -B _packet_actions/actions/scripts/packet_preview_effects.py "$KOMIZO_REF" .artifacts/preview-effects
+          --domain "$PREVIEW_DOMAIN" --api-mode "$PREVIEW_API_MODE" --ttl "$PREVIEW_TTL" --authorize-only
+      - name: Bind the original protected preview deadline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: >-
+          python3 -I -B _packet_actions/actions/scripts/operation_budget.py --job packet-preview
+          --total-minutes "$PREVIEW_TIMEOUT"
+      - name: Prepare the fixed-role protected preview connection
+        uses: ./_packet_actions/actions/connect
+        with:
+          host: ${{ vars.KOMIZO_SERVER_URL }}
+          key: ${{ secrets.KOMIZO_DEPLOY_KEY }}
+      - name: Apply the exact selected packet or remove its isolated instance
+        id: effects
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KOMIZO_REGISTRY_USER: ${{ github.repository_owner }}
+          KOMIZO_REGISTRY_TOKEN: ${{ github.token }}
+          PREVIEW_PUBLICATION_ID: ${{ inputs.publication-artifact-id }}
+          PREVIEW_REGISTRY_PATHS: ${{ inputs.registry-paths }}
+          APP_HEALTH: ${{ inputs.app-health-path }}
+          API_HEALTH: ${{ inputs.api-health-path }}
+        shell: bash
+        run: >-
+          python3 -I -B _packet_actions/actions/scripts/packet_preview_effects.py "$KOMIZO_REF" .artifacts/preview-effects
+          --domain "$PREVIEW_DOMAIN" --api-mode "$PREVIEW_API_MODE" --ttl "$PREVIEW_TTL"
+          --artifact-id "$PREVIEW_PUBLICATION_ID" --registry-paths "$PREVIEW_REGISTRY_PATHS"
+          --app-health-path "$APP_HEALTH" --api-health-path "$API_HEALTH"
+      - name: Retain the authenticated preview result
+        uses: actions/upload-artifact@v7
+        with:
+          name: preview-effects-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .artifacts/preview-effects/preview.json
+          if-no-files-found: error
+          retention-days: 7

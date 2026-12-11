@@ -1,0 +1,129 @@
+name: Publish packet
+'on':
+  workflow_call:
+    inputs:
+      komizo-ref:
+        description: Immutable nicodes/komizo revision used by the caller
+        type: string
+        required: true
+      packet-artifact-id:
+        description: Current-attempt artifact ID for the tested and attested packet
+        type: string
+        required: true
+      proof-artifact-id:
+        description: Current-attempt OIDC proof for a private repository
+        type: string
+        default: ''
+      timeout-minutes:
+        description: Original publication runner deadline
+        type: number
+        default: 30
+      application:
+        description: Native application identity in the release document
+        type: string
+        required: true
+    outputs:
+      publication-artifact-id:
+        description: Evidence for the exact publication performed by this run attempt
+        value: ${{ jobs.publish.outputs.artifact-id }}
+permissions: {}
+jobs:
+  publish:
+    name: Publish packet
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      packages: write
+    outputs:
+      artifact-id: ${{ steps.evidence.outputs.artifact-id }}
+    steps:
+    - name: Confirm immutable publisher and input artifact
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KOMIZO_REF: ${{ inputs.komizo-ref }}
+        PACKET_ARTIFACT_ID: ${{ inputs.packet-artifact-id }}
+        PROOF_ARTIFACT_ID: ${{ inputs.proof-artifact-id }}
+        PRIVATE: ${{ github.event.repository.private }}
+        TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$TIMEOUT_MINUTES" =~ ^[1-9][0-9]{0,2}$ ]]
+        (( TIMEOUT_MINUTES <= 180 ))
+        [[ "$KOMIZO_REF" =~ ^[a-f0-9]{40}$ && "$PACKET_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+        expected_workflow="$GITHUB_REPOSITORY/.github/workflows/deploy.yml@refs/heads/main"
+        test "$GITHUB_WORKFLOW_REF" = "$expected_workflow"
+        test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+        publisher="nicodes/komizo/.github/workflows/publish-packet.yml@$KOMIZO_REF"
+        run_api="repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+        attester="nicodes/komizo/.github/workflows/attest-packet-private.yml@$KOMIZO_REF"
+        gh api "$run_api" |
+          jq -e --arg publisher "$publisher" --arg attester "$attester" --arg commit "$KOMIZO_REF" \
+            --arg source "$GITHUB_SHA" --arg private "$PRIVATE" '
+            def pin($path): ([.referenced_workflows[] | select(.path == $path and .sha == $commit)] | length == 1);
+            .head_sha == $source and pin($publisher) and ($private != "true" or pin($attester))' >/dev/null
+        jobs=$(gh api "$run_api/jobs?per_page=100")
+        jq -e --arg source "$GITHUB_SHA" '
+            def job: .name | split(" / ") | last;
+            .total_count == (.jobs | length) and
+            ([.jobs[] | select(job == "Build and test delivery" or job == "Attest packet")] | length == 2) and
+            ([.jobs[] | select(job == "Build and test delivery" or job == "Attest packet") |
+              select(.head_sha == $source and .conclusion == "success") | job] |
+             sort == ["Attest packet", "Build and test delivery"])' <<< "$jobs" >/dev/null
+        if [[ "$PRIVATE" == true ]]; then
+          [[ "$PROOF_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+          check_run=$(jq -er '.jobs[] | select((.name | split(" / ") | last) == "Attest packet") | .check_run_url | split("/") | last' <<< "$jobs")
+          [[ "$check_run" =~ ^[1-9][0-9]{0,19}$ ]]
+          printf 'PACKET_ATTESTER_CHECK_RUN=%s\n' "$check_run" >> "$GITHUB_ENV"
+        else
+          test -z "$PROOF_ARTIFACT_ID"
+        fi
+        relation=$(gh api "repos/nicodes/komizo/compare/$KOMIZO_REF...main" --jq .status)
+        [[ "$relation" == ahead || "$relation" == identical ]]
+        artifact_name="komizo-packet-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$PACKET_ARTIFACT_ID" |
+          jq -e --arg name "$artifact_name" --arg run "$GITHUB_RUN_ID" --arg sha "$GITHUB_SHA" \
+            '.name == $name and (.workflow_run.id | tostring) == $run and .workflow_run.head_sha == $sha and .expired == false' >/dev/null
+    - name: Check out the exact publication adapter
+      uses: actions/checkout@v7
+      with:
+        repository: nicodes/komizo
+        ref: ${{ inputs.komizo-ref }}
+        persist-credentials: false
+        path: _packet_actions
+    - name: Download the exact current-attempt packet
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ inputs.packet-artifact-id }}
+        path: packet
+    - name: Publish the verified original payloads
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KOMIZO_REGISTRY_USER: ${{ github.repository_owner }}
+        KOMIZO_REGISTRY_TOKEN: ${{ github.token }}
+        APPLICATION: ${{ inputs.application }}
+        KOMIZO_REF: ${{ inputs.komizo-ref }}
+        PROOF_ARTIFACT_ID: ${{ inputs.proof-artifact-id }}
+        PRIVATE: ${{ github.event.repository.private }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir publication
+        proof=()
+        if [[ "$PRIVATE" == true ]]; then
+          proof=(--private-proof "$PROOF_ARTIFACT_ID" --provider "$KOMIZO_REF" --check-run "$PACKET_ATTESTER_CHECK_RUN")
+        fi
+        python3 -I -B _packet_actions/actions/scripts/packet_publication.py packet "$APPLICATION" publication/publication.json "${proof[@]}"
+        cp packet/release.json packet/inventory.json publication/
+    - name: Retain publication and release identity
+      id: evidence
+      uses: actions/upload-artifact@v7
+      with:
+        name: komizo-publication-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: publication/
+        if-no-files-found: error
+        retention-days: 30

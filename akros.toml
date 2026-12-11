@@ -8,3 +8,9 @@ validate_stale = true
 required_checks = ["Build and test (Linux-x86_64)", "Build and test (Linux-arm64)", "Build and test (Darwin-x86_64)", "Build and test (Darwin-arm64)", "Build and test (integration)"]
 sensitive = ["*argon2*", "*bcrypt*", "*clerk*", "*crypto*", "*drizzle*", "*jose*", "*jsonwebtoken*", "*migrate*", "*oauth*", "*openid*", "*passport*", "*pocketbase*", "*prisma*", "@noble/*", "github.com/go-sql-driver/mysql", "github.com/jackc/pgx/*", "github.com/nicodes/ghenv", "go.mongodb.org/mongo-driver/*", "modernc.org/sqlite"]
 managed = ["nicodes/komizo-actions/*", "aviorstudio/gdam-actions/*"]
+
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/notify.yml"
+job = "notify"
+reason = "Reusable delivery workflow. The caller selects the notification runner through a workflow_call input."

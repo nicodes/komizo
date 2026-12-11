@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 6f6209f1a9f79b7be42e07b5bc40046b6e186729554f40ceb92f5f3a192d6815 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 0614037cbf309e8960af009b121a0baf555146ab44178c6e5d7ca87b91aff394 -->
 
 # komizo
 
@@ -74,9 +74,46 @@ komizo-box policy validate policy.json release.json --instance production
 
 Policy validation reads only the explicitly supplied local documents. It checks the workload against host grants and limits without reading secret files or changing the host.
 
-Applications build and test with their own tools. [Akros](https://github.com/nicodes/akros) verifies contributor workflows and builds immutable release packets. [komizo-actions](https://github.com/nicodes/komizo-actions) submits bounded requests and fresh audience-bound GitHub proofs. The host independently checks the approved repository, workflow, source, action and artifact family before accepting effects. Owner-authorized applications use the separately authenticated local owner authority.
+Applications build and test with their own tools. [Akros](https://github.com/nicodes/akros) verifies contributor workflows and builds immutable release packets. The [delivery workflows and actions](#delivery-workflows-and-actions) in this repository submit bounded requests and fresh audience-bound GitHub proofs. The host independently checks the approved repository, workflow, source, action and artifact family before accepting effects. Owner-authorized applications use the separately authenticated local owner authority.
 
 The release packet contains its exact descriptor and inventory, explicitly inventoried metadata, image archives where required and static archives where required. There is no configuration image. Podman imports the accepted image configuration IDs without retagging unrelated images or pulling a mutable execution target.
+
+## Delivery workflows and actions
+
+This repository publishes the reusable GitHub workflows and composite actions that carry an application's tested release packet to a Komizo host. Reference each one from the application's own workflow with a full commit SHA, and pass the same SHA as `komizo-ref`. The host independently checks the approved repository, protected environment, source and action before accepting effects.
+
+| Reference | Purpose |
+| --- | --- |
+| `nicodes/komizo/.github/workflows/attest-packet-private.yml@SHA` | Sign a private repository's packet inventory with a GitHub OIDC proof. Public repositories attest with GitHub build provenance instead. |
+| `nicodes/komizo/.github/workflows/publish-packet.yml@SHA` | Admit the tested packet and upload its verified OCI payloads. Inputs: the packet artifact ID, `komizo-ref` and the application name. |
+| `nicodes/komizo/.github/workflows/deploy-packet.yml@SHA` | Check the current protected source, take an optional encrypted backup, submit the release and check the declared health URLs. Needs the protected environment and the `KOMIZO_DEPLOY_KEY` secret. |
+| `nicodes/komizo/.github/workflows/operations-packet.yml@SHA` | Run an authorized backup from the application's `ops.yml`. Optional object storage uses explicitly named credentials. |
+| `nicodes/komizo/.github/workflows/dispatch-packet-preview.yml@SHA` | Dispatch a recorded Preview request from its signal to the application's protected `preview.yml`. |
+| `nicodes/komizo/.github/workflows/publish-preview-packet.yml@SHA` | Admit and publish a Preview packet for the exact selected pull request source. |
+| `nicodes/komizo/.github/workflows/preview-packet-effects.yml@SHA` | Submit the Preview host operation, check its HTTPS routes and report the live URLs. |
+| `nicodes/komizo/.github/workflows/notify.yml@SHA` | Send the Discord delivery notification. |
+| `nicodes/komizo/actions/connect@SHA` | Prepare a verified SSH connection to the host. |
+| `nicodes/komizo/actions/deploy@SHA` | Submit one authorized release and wait for its readiness receipt. |
+| `nicodes/komizo/actions/run-task@SHA` | Submit one scoped operation such as start, stop or restart. |
+| `nicodes/komizo/actions/health-check@SHA` | Run caller-owned HTTPS health assertions. |
+| `nicodes/komizo/actions/notify-discord@SHA` | Send a Discord notification whatever the deployment outcome. |
+
+```yaml
+jobs:
+  deploy:
+    uses: nicodes/komizo/.github/workflows/deploy-packet.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      komizo-ref: 0123456789abcdef0123456789abcdef01234567
+      environment: Production
+      application: mailroom
+      publication-artifact-id: ${{ needs.publish.outputs.publication-artifact-id }}
+    secrets:
+      KOMIZO_DEPLOY_KEY: ${{ secrets.KOMIZO_DEPLOY_KEY }}
+```
+
+Clone the repository and run `mise run setup` and `mise run test` to exercise the workflows' scripts and actions under `actions/`. Their unit tests run with the rest of the `test:unit` task.
+
+The same workflows and actions remain available from `nicodes/komizo-actions` while applications move. Use the location your host operator has admitted.
 
 ## State, secrets and recovery
 
@@ -117,6 +154,6 @@ mise run build
 mise run test
 ```
 
-Setup prepares declared SDKs and fixtures. Build produces the UI, local API, owner clients, separate host executors and audited Caddy companions. Test verifies current-source outputs; it does not install tools or build missing shipping artifacts. Verification evidence stays in `.artifacts/verification`.
+Setup prepares declared SDKs, fixtures and the pinned Python tools for the delivery actions. Build produces the UI, local API, owner clients, separate host executors and audited Caddy companions. Test verifies current-source outputs; it does not install tools or build missing shipping artifacts. Verification evidence stays in `.artifacts/verification`.
 
 The matrix covers Linux and macOS owner clients on both architectures. Disposable Alpine hosts verify actual boot, Podman lifecycle, data capture/restore, deliberately stopped state, network isolation and kernel limits. Release acceptance separately measures the reviewed one-CPU/one-GiB host profile and cold owner operations. Source, package, installed and application acceptance remain separate evidence.

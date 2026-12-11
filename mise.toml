@@ -9,7 +9,7 @@
 "bun" = "1.4.1"
 "actionlint" = "1.7.12"
 
-"github:nicodes/akros" = "0.0.16"
+"github:nicodes/akros" = "0.0.32"
 gh = "2.83.0"
 gitleaks = "8.30.1"
 
@@ -38,6 +38,8 @@ run = [
   'mise exec -- cargo fetch --locked --manifest-path Cargo.toml',
   'mise exec -- cargo fetch --locked --manifest-path crates/api/Cargo.toml',
   "mise exec -- npm --prefix app ci --no-fund --no-audit",
+  "mise exec -- python3 -m venv .artifacts/venv",
+  ".artifacts/venv/bin/python -m pip install --disable-pip-version-check --require-hashes -r .github/workflow-contract-requirements.txt",
 ]
 
 [tasks.build]
@@ -60,18 +62,25 @@ run = [
   "cargo clippy --locked --offline --all-targets -- -D warnings",
   "cargo clippy --locked --offline --manifest-path crates/api/Cargo.toml --all-targets -- -D warnings",
   "npm --prefix app run typecheck",
-  "shellcheck install.sh tests/acceptance/cold-client.sh tests/support/build-native-cli.sh",
+  "shellcheck install.sh tests/acceptance/cold-client.sh tests/support/build-native-cli.sh actions/tests/action-descriptions.test.sh",
+  "node --check actions/connect/connect.cjs",
+  "node --check actions/connect/cleanup.cjs",
+  "node --check actions/connect/host-keys.cjs",
+  ".artifacts/venv/bin/python actions/lint/shell.py",
   "actionlint",
   "akros check",
 ]
 
 [tasks."test:unit"]
-description = "Validate both Rust projects, UI, and native acceptance helpers"
+description = "Validate both Rust projects, UI, native acceptance helpers, and the delivery actions"
 run = [
   "cargo test --locked --offline",
   "cargo test --locked --offline --manifest-path crates/api/Cargo.toml",
   "npm --prefix app test",
   "python3 -I -B -m unittest discover -s tests/acceptance -p 'test_*.py'",
+  'if [ "$(uname -s)" = Linux ]; then .artifacts/venv/bin/python -I -B -m unittest discover -s actions/tests; fi',
+  'if [ "$(uname -s)" = Linux ]; then node --test actions/tests/connect.test.cjs; fi',
+  "PATH=\"$PWD/.artifacts/venv/bin:$PATH\" bash actions/tests/action-descriptions.test.sh",
 ]
 
 [tasks."test:integration"]

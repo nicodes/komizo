@@ -1,0 +1,88 @@
+name: Attest packet private
+'on':
+  workflow_call:
+    inputs:
+      komizo-ref:
+        description: Immutable nicodes/komizo revision used by the caller
+        type: string
+        required: true
+      packet-artifact-id:
+        description: Current-attempt artifact ID for the tested packet
+        type: string
+        required: true
+      preview:
+        description: Attest the preview controller instead of the production deploy controller
+        type: boolean
+        default: false
+    outputs:
+      proof-artifact-id:
+        description: Current-attempt private packet proof artifact ID
+        value: ${{ jobs.attest.outputs.artifact-id }}
+permissions: {}
+jobs:
+  attest:
+    name: Attest packet
+    if: github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || (!inputs.preview && github.event_name == 'push') || (inputs.preview && github.event_name == 'issue_comment'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    outputs:
+      artifact-id: ${{ steps.proof.outputs.artifact-id }}
+    steps:
+    - name: Confirm exact trusted source and packet artifact
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KOMIZO_REF: ${{ inputs.komizo-ref }}
+        PACKET_ARTIFACT_ID: ${{ inputs.packet-artifact-id }}
+        PREVIEW: ${{ inputs.preview }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        [[ "$KOMIZO_REF" =~ ^[a-f0-9]{40}$ && "$PACKET_ARTIFACT_ID" =~ ^[1-9][0-9]{0,19}$ ]]
+        controller=deploy
+        if [[ "$PREVIEW" == true ]]; then controller=preview; fi
+        expected_workflow="$GITHUB_REPOSITORY/.github/workflows/$controller.yml@refs/heads/main"
+        test "$GITHUB_WORKFLOW_REF" = "$expected_workflow"
+        test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+        attester="nicodes/komizo/.github/workflows/attest-packet-private.yml@$KOMIZO_REF"
+        gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" |
+          jq -e --arg attester "$attester" --arg commit "$KOMIZO_REF" --arg source "$GITHUB_SHA" \
+            '.head_sha == $source and ([.referenced_workflows[] | select(.path == $attester and .sha == $commit)] | length == 1)' >/dev/null
+        relation=$(gh api "repos/nicodes/komizo/compare/$KOMIZO_REF...main" --jq .status)
+        [[ "$relation" == ahead || "$relation" == identical ]]
+        artifact_name="komizo-packet-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+        gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$PACKET_ARTIFACT_ID" |
+          jq -e --arg name "$artifact_name" --arg run "$GITHUB_RUN_ID" --arg sha "$GITHUB_SHA" \
+            '.name == $name and (.workflow_run.id | tostring) == $run and .workflow_run.head_sha == $sha and .expired == false' >/dev/null
+    - name: Check out the exact attestation adapter
+      uses: actions/checkout@v7
+      with:
+        repository: nicodes/komizo
+        ref: ${{ inputs.komizo-ref }}
+        persist-credentials: false
+        path: _packet_actions
+    - name: Download the exact current-attempt packet
+      uses: actions/download-artifact@v8
+      with:
+        artifact-ids: ${{ inputs.packet-artifact-id }}
+        path: packet
+    - name: Obtain the GitHub-signed inventory proof
+      shell: bash
+      env:
+        PREVIEW: ${{ inputs.preview }}
+      run: |
+        set -euo pipefail
+        flags=()
+        if [[ "$PREVIEW" == true ]]; then flags=(--preview); fi
+        python3 -I -B _packet_actions/actions/scripts/packet_oidc.py packet/inventory.json packet-proof.jwt "${flags[@]}"
+    - name: Retain the audience-bound proof in this private run
+      id: proof
+      uses: actions/upload-artifact@v7
+      with:
+        name: komizo-packet-proof-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: packet-proof.jwt
+        if-no-files-found: error
+        retention-days: 1
