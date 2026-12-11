@@ -19,10 +19,21 @@ import urllib.parse
 binary = str(Path(sys.argv[1]).resolve())
 assets = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else Path(__file__).resolve().parents[2] / '.artifacts/ui'
 assert (assets / 'index.html').is_file()
+# Hosted macOS Intel runners are several times slower than the local baseline; scale every
+# wait by one factor so a loaded runner is tolerated while a real hang still fails.
+SCALE = 6 if os.environ.get('CI') else 1
 probe_python = '/usr/bin/python3'
 if sys.platform == 'darwin':
-    # Resolve Apple's launcher as the CI user before running the probe under nobody.
-    probe_python = subprocess.check_output(['/usr/bin/xcrun', '--find', 'python3'], text=True, timeout=10).strip()
+    # Apple's /usr/bin/python3 is a launcher that nobody cannot run; use the real interpreter.
+    # Prefer the known toolchain paths and only ask xcrun (slow on cold runners) as a fallback.
+    for candidate in ('/Library/Developer/CommandLineTools/usr/bin/python3',
+                      '/Applications/Xcode.app/Contents/Developer/usr/bin/python3'):
+        if os.access(candidate, os.X_OK):
+            probe_python = candidate
+            break
+    else:
+        probe_python = subprocess.check_output(['/usr/bin/xcrun', '--find', 'python3'], text=True,
+                                               timeout=10 * SCALE).strip()
 
 
 def children(parent):
@@ -65,12 +76,12 @@ with tempfile.TemporaryDirectory(prefix='komizo-api-smoke-', dir=Path(tempfile.g
         owned = []
         launcher = None
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 10 * SCALE
             while True:
                 if process.poll() is not None:
                     raise AssertionError(process.stderr.read().decode())
                 try:
-                    with urllib.request.urlopen(base + '/healthz', timeout=1) as response:
+                    with urllib.request.urlopen(base + '/healthz', timeout=1 * SCALE) as response:
                         assert response.status == 200
                     owned = children(process.pid)
                     assert len(owned) == 1, owned
@@ -108,12 +119,12 @@ opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 for path in ("/api/status","/api/history","/api/logs","/api/operation","/api/actions"):
  data=json.dumps({"application":"mailroom","instance":"production","action":"stop","release_digest":"sha256:"+"a"*64,"nonce":"b"*32}).encode() if path.endswith("actions") else None
  request=urllib.request.Request(base+path,headers=headers,data=data)
- try:opener.open(request,timeout=3)
+ try:opener.open(request,timeout=float(sys.argv[4]))
  except urllib.error.HTTPError as error:assert error.code==403
  else:raise AssertionError("foreign UID invoked owner API")
 print("foreign UID bootstrap and forged owner requests refused")
 '''
-            command = [probe_python, '-I', '-B', '-c', probe, str(launcher), base, str(os.geteuid())]
+            command = [probe_python, '-I', '-B', '-c', probe, str(launcher), base, str(os.geteuid()), str(3 * SCALE)]
             drop = None
             if os.geteuid() == 0:
                 nobody = pwd.getpwnam('nobody')
@@ -122,11 +133,11 @@ print("foreign UID bootstrap and forged owner requests refused")
             else:
                 command = ['sudo', '-n', '-u', 'nobody', *command]
             checked = subprocess.run(command, env={'PATH': '/usr/bin:/bin', 'HOME': '/nonexistent'},
-                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, preexec_fn=drop)
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30 * SCALE, preexec_fn=drop)
             assert checked.returncode == 0, 'actual foreign-UID owner boundary failed: ' + checked.stderr[-1024:]
             assert not (root / 'calls').exists(), 'foreign UID reached owner transport'
             try:
-                with urllib.request.urlopen(urllib.request.Request(base + '/api/status', headers={'Authorization': 'Bearer ' + capability}), timeout=2) as response:
+                with urllib.request.urlopen(urllib.request.Request(base + '/api/status', headers={'Authorization': 'Bearer ' + capability}), timeout=2 * SCALE) as response:
                     status = json.load(response)
             except OSError as error:
                 raise AssertionError({'status_error':type(error).__name__,'fake_ssh_entered':(root/'calls').exists(),
@@ -143,23 +154,23 @@ print("foreign UID bootstrap and forged owner requests refused")
                 path = '/' + source.relative_to(assets).as_posix()
                 raw = source.read_bytes()
                 assert capability.encode() not in raw
-                with urllib.request.urlopen(base + path, timeout=2) as response:
+                with urllib.request.urlopen(base + path, timeout=2 * SCALE) as response:
                     assert response.status == 200 and response.read() == raw, path
                     assert response.headers['ETag'] == '"' + hashlib.sha256(raw).hexdigest() + '"'
                     assert response.headers['X-Frame-Options'] == 'DENY'
                     assert response.headers['Cache-Control'] == ('public, max-age=31536000, immutable' if path.startswith('/assets/') else 'no-cache')
-                with urllib.request.urlopen(urllib.request.Request(base + path, headers={'Range': 'bytes=0-7'}), timeout=2) as response:
+                with urllib.request.urlopen(urllib.request.Request(base + path, headers={'Range': 'bytes=0-7'}), timeout=2 * SCALE) as response:
                     assert response.status == 206 and response.read() == raw[:8]
-                with urllib.request.urlopen(urllib.request.Request(base + path, headers={'Accept-Encoding': 'gzip'}), timeout=2) as response:
+                with urllib.request.urlopen(urllib.request.Request(base + path, headers={'Accept-Encoding': 'gzip'}), timeout=2 * SCALE) as response:
                     body = response.read()
                     assert (gzip.decompress(body) if response.headers.get('Content-Encoding') == 'gzip' else body) == raw
-            with urllib.request.urlopen(base + '/app/mailroom/production', timeout=2) as response:
+            with urllib.request.urlopen(base + '/app/mailroom/production', timeout=2 * SCALE) as response:
                 assert response.read() == (assets / 'index.html').read_bytes()
             for path, headers in [('/api/status', {'Origin': 'https://attacker.example'}),
                                   ('/api/status', {'Host': 'attacker.example'})]:
                 headers['Authorization'] = 'Bearer ' + capability
                 try:
-                    urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=2)
+                    urllib.request.urlopen(urllib.request.Request(base + path, headers=headers), timeout=2 * SCALE)
                     raise AssertionError('cross-origin owner access admitted')
                 except urllib.error.HTTPError as error:
                     assert error.code == 403
@@ -167,12 +178,12 @@ print("foreign UID bootstrap and forged owner requests refused")
         finally:
             process.send_signal(signal.SIGKILL if abrupt else signal.SIGTERM)
             try:
-                code = process.wait(timeout=12)
+                code = process.wait(timeout=12 * SCALE)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
                 raise
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + 5 * SCALE
             while any(alive(pid) for pid in owned) and time.monotonic() < deadline:
                 time.sleep(.05)
             assert not any(alive(pid) for pid in owned), 'embedded API outlived its owner launcher'
