@@ -350,24 +350,49 @@ fn packet_preflight_ignores_stat_only_changes_without_running_a_git_filter() {
     // The bytes still match HEAD after replacement. The generated input directory is untracked.
     fs::remove_file(root.join("packet.toml")).unwrap();
     fs::write(root.join("packet.toml"), MANIFEST).unwrap();
+    fs::File::open(root.join("packet.toml"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let marker = root.join("filter-called");
     let index = fs::read(root.join(".git/index")).unwrap();
+    // Prove that ordinary Git status would run the sentinel for this fixture.
+    git(
+        root,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ],
+    );
+    fs::remove_file(&marker).unwrap();
+
     let args = ["packet", "plan", "packet.toml", "out"];
+    assert!(!marker.exists());
     let result = packet_report(komizo(root, &args), true);
     assert_eq!(result["result"]["state"], "inputs_present");
     assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
-    assert!(!root.join("filter-called").exists());
+    assert!(!marker.exists());
 
     fs::write(
         root.join("application.toml"),
         format!("{APPLICATION}\n# changed\n"),
     )
     .unwrap();
+    assert!(!marker.exists());
     let result = packet_report(komizo(root, &args), false);
     assert_eq!(result["error"]["code"], "invalid_checkout");
-    git(root, &["add", "application.toml"]);
+    assert!(!marker.exists());
+    // Fixture staging may refresh unrelated entries, so keep its clean filter inert.
+    git(
+        root,
+        &["-c", "filter.sentinel.clean=", "add", "application.toml"],
+    );
+    assert!(!marker.exists());
     let result = packet_report(komizo(root, &args), false);
     assert_eq!(result["error"]["code"], "invalid_checkout");
-    assert!(!root.join("filter-called").exists());
+    assert!(!marker.exists());
 }
 
 #[test]
