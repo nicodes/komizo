@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 0614037cbf309e8960af009b121a0baf555146ab44178c6e5d7ca87b91aff394 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 7df4c76aa81c9a4f528a04a197cceac70a6bfd0d336859ffd1f0a3a28c104ec4 -->
 
 # komizo
 
@@ -74,7 +74,26 @@ komizo-box policy validate policy.json release.json --instance production
 
 Policy validation reads only the explicitly supplied local documents. It checks the workload against host grants and limits without reading secret files or changing the host.
 
-Applications build and test with their own tools. [Akros](https://github.com/nicodes/akros) verifies contributor workflows and builds immutable release packets. The [delivery workflows and actions](#delivery-workflows-and-actions) in this repository submit bounded requests and fresh audience-bound GitHub proofs. The host independently checks the approved repository, workflow, source, action and artifact family before accepting effects. Owner-authorized applications use the separately authenticated local owner authority.
+### Build and verify a packet
+
+Use any build system. Run from a clean GitHub checkout on Linux x86_64 or arm64 with Git and an authenticated GitHub CLI that supports attestation verification. For a preview, append `--preview-instance pr-123` to the build command.
+
+Build the application's outputs first. `komizo packet build` takes a committed TOML manifest and a fresh output directory. Set `version = 1`, `application` to the committed native Komizo declaration, and `renderer` to a released `tag`, `source` commit, and `sha256` table keyed by `x86_64` or `arm64`. Komizo verifies the renderer's checksum and release attestation on Linux.
+
+In `files`, map `static/<name>.tar.gz` to an exported directory and `images/<name>.oci.tar` to an OCI archive. Map each name to its registry path in `repositories`. Give each static member a `static_limits` entry with `max_bytes`, `max_file_bytes`, and `max_files`. The packet carries the native release descriptor and an inventory covering every payload and the renderer identity.
+
+For stateful delivery, set `stateful_contract_source` to a committed TOML declaration. Each migration includes its repository-relative `source_path` and SHA-256. Komizo checks the declaration and migration bytes against the exact commit and adds that commit to the packet contract. When the packet also names an existing generated `stateful_contract` JSON file, both representations must produce the same contract.
+
+Serving metadata may point to a committed file. If the build emits the serving JSON, Komizo requires a tracked CSP template containing `__APP_SCRIPT_HASHES__`. It expands that placeholder from the packaged HTML and compares the entire generated serving policy with the result.
+
+```sh
+komizo packet build deploy/packet.toml .artifacts/delivery
+komizo packet verify .artifacts/delivery "$(git rev-parse HEAD)"
+```
+
+`verify` checks packet contents and source binding locally. The deployment workflow verifies the inventory's attestation before publication.
+
+The [delivery workflows and actions](#delivery-workflows-and-actions) in this repository submit bounded requests and fresh audience-bound GitHub proofs. The host independently checks the approved repository, workflow, source, action and artifact family before accepting effects. Owner-authorized applications use the separately authenticated local owner authority.
 
 The release packet contains its exact descriptor and inventory, explicitly inventoried metadata, image archives where required and static archives where required. There is no configuration image. Podman imports the accepted image configuration IDs without retagging unrelated images or pulling a mutable execution target.
 
