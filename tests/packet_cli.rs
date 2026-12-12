@@ -293,6 +293,13 @@ fn packet_preflight_reports_inputs_without_building_or_using_github() {
     assert_eq!(result["result"]["state"], "inputs_present");
     assert_eq!(result["result"]["intent"]["kind"], "unscoped");
     assert_eq!(
+        result["result"]["prerequisites"],
+        json!({
+            "repository_id_lookup": {"command": "gh", "network": "github_api"},
+            "deferred_validation": ["payload_contents", "release_descriptor", "submodule_worktrees"]
+        })
+    );
+    assert_eq!(
         result["result"]["members"][0]["state"],
         "present_unverified"
     );
@@ -316,7 +323,30 @@ fn packet_preflight_reports_inputs_without_building_or_using_github() {
     let result = packet_report(komizo(root, &args), true);
     assert_eq!(result["result"]["state"], "missing_inputs");
     assert_eq!(result["result"]["missing_inputs"], json!(["site"]));
+    assert!(result["result"]["prerequisites"]["repository_id_lookup"].is_null());
     assert!(result["result"]["next_argv"].is_null());
+}
+
+#[test]
+fn packet_preflight_reports_deferred_serving_policy_validation() {
+    let checkout = checkout(&format!("{MANIFEST}\n[serving]\nweb = \"serving.json\"\n"));
+    let result = packet_report(
+        komizo(
+            checkout.path(),
+            &["packet", "plan", "packet.toml", "packets/out"],
+        ),
+        true,
+    );
+    assert_eq!(result["result"]["missing_inputs"], json!(["serving.json"]));
+    assert_eq!(
+        result["result"]["prerequisites"]["deferred_validation"],
+        json!([
+            "payload_contents",
+            "release_descriptor",
+            "submodule_worktrees",
+            "serving_policy"
+        ])
+    );
 }
 
 #[test]

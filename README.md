@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 562210095aaa2791e184f00c272e921ab8ea4a1d68203410974b56547469653e -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 13b1ee95fe7fea37b955f36cf4a092163d587b06232bb741b945d63c05922ad9 -->
 
 # komizo
 
@@ -89,13 +89,56 @@ For stateful delivery, set `stateful_contract_source` to a committed TOML declar
 
 Serving metadata may point to a committed file. If the build emits the serving JSON, Komizo requires a tracked CSP template containing `__APP_SCRIPT_HASHES__`. It expands that placeholder from the packaged HTML and compares the entire generated serving policy with the result.
 
-```sh
-komizo packet plan deploy/packet.toml .artifacts/delivery
-komizo packet build deploy/packet.toml .artifacts/delivery
-komizo packet verify .artifacts/delivery "$(git rev-parse HEAD)"
+#### Minimal static application
+
+In a clean checkout of a GitHub repository you own, create `deploy/packet.toml`. Replace `example/fixture` with the lowercase owner and repository from `origin`.
+
+```toml
+version = 1
+application = "deploy/application.toml"
+
+[files]
+"static/web.tar.gz" = "site"
+
+[repositories]
+web = "ghcr.io/example/fixture"
+
+[static_limits."static/web.tar.gz"]
+max_bytes = 4096
+max_file_bytes = 4096
+max_files = 4
 ```
 
-The read-only plan emits versioned JSON with the checkout revision, manifest digest, source identity, delivery intent, declared artifacts and destination. It reports `inputs_present` or `missing_inputs`. When the inputs are present, `next_argv` contains the build arguments. The repository ID can be unresolved outside GitHub Actions. Build and verify accept `--format json` to report the packet directory, source revision, release digest and inventory digest.
+Create `deploy/application.toml` with one static asset and one route. The example hostname can stay as written for local packet verification. Use your own hostname for deployment.
+
+```toml
+kind = "komizo.application"
+version = 1
+application = "fixture"
+
+[workload.assets.web]
+artifact = "web"
+serving = {}
+
+[[workload.routes]]
+host = "fixture.example"
+path = "/"
+target = { kind = "asset", name = "web" }
+```
+
+Commit the declarations, create the site output, and verify the packet against that commit.
+
+```sh
+git add deploy/packet.toml deploy/application.toml
+git commit -m "Declare static application"
+mkdir -p site
+printf '<!doctype html><title>Komizo</title><h1>Hello from Komizo</h1>\n' > site/index.html
+komizo packet plan deploy/packet.toml .artifacts/delivery
+komizo packet build deploy/packet.toml .artifacts/delivery --format json
+komizo packet verify .artifacts/delivery "$(git rev-parse HEAD)" --format json
+```
+
+The read-only plan emits versioned JSON with the checkout revision, manifest digest, source identity, delivery intent, declared artifacts and destination. It reports `inputs_present` or `missing_inputs`. When the inputs are present, `next_argv` contains the build arguments. Check `prerequisites.repository_id_lookup` before running them. An unresolved ID requires `gh` and access to the GitHub API at build time. A resolved ID yields `null`. The `prerequisites.deferred_validation` array identifies checks left to the build, including payload contents, the release descriptor, submodule worktrees and serving policy when supplied separately. Build and verify accept `--format json` to report the packet directory, source revision, release digest and inventory digest.
 
 The client uses the host release validator to build and verify packets locally. The packet records the Komizo client version and canonical release digest in `metadata/validation.json`. Use the pinned tools from the original build when verifying a retained packet from an earlier format. The deployment workflow verifies the inventory's attestation before publication.
 
