@@ -116,7 +116,9 @@ pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
         serde_json::to_writer(
             &mut *output,
             &json!({"kind":"komizo.capabilities","version":1,"host":{"os":"alpine","version":"3.24","engine":"podman","rootful":true},"commands":{"status":"read","inspect":"read","logs":"read","ui":"local","request":"typed","start":"effect","stop":"effect","restart":"effect","backup":"effect"},
-                "packet":{"result_version":1,"plan":{"default_format":"json","local_only":true},"build":{"default_format":"text","formats":["text","json"]},"verify":{"default_format":"text","formats":["text","json"]}}}),
+                "packet":{"result_version":1,"plan":{"default_format":"json","local_only":true,"reports_prerequisites":true},"build":{"default_format":"text","formats":["text","json"]},"verify":{"default_format":"text","formats":["text","json"]}},
+                "application":{"validate":{"local_only":true}},
+                "release":{"validate":{"local_only":true},"render":{"local_only":true}}}),
         )?;
         output.write_all(b"\n")?;
         return Ok(());
@@ -579,6 +581,10 @@ mod tests {
         let value = bounded_value(&output, 16384).unwrap();
         assert_eq!(value["kind"], "komizo.capabilities");
         assert_eq!(value["commands"]["ui"], "local");
+        assert_eq!(value["packet"]["plan"]["reports_prerequisites"], true);
+        assert_eq!(value["application"]["validate"]["local_only"], true);
+        assert_eq!(value["release"]["validate"]["local_only"], true);
+        assert_eq!(value["release"]["render"]["local_only"], true);
         assert!(value.get("ready").is_none());
     }
 }

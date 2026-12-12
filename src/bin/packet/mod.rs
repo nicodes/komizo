@@ -380,6 +380,15 @@ fn plan(
         next.extend(["--preview-instance", value]);
     }
     next.extend(["--format", "json"]);
+    let repository_lookup_required = inputs.repository_id.is_none();
+    let mut deferred_validation = vec![
+        "payload_contents",
+        "release_descriptor",
+        "submodule_worktrees",
+    ];
+    if !inputs.manifest.serving.is_empty() {
+        deferred_validation.push("serving_policy");
+    }
     Ok(json!({
         "state": if missing.is_empty() { "inputs_present" } else { "missing_inputs" },
         "source": {"repository": inputs.repository, "revision": inputs.revision,
@@ -391,6 +400,14 @@ fn plan(
         "intent": {"kind": if instance.is_some() { "preview" } else { "unscoped" }, "preview_instance": instance},
         "output": output, "members": members, "repositories": inputs.artifacts, "missing_inputs": missing,
         "submodule_worktrees": "not_checked",
+        "prerequisites": {
+            "repository_id_lookup": if repository_lookup_required {
+                json!({"command": "gh", "network": "github_api"})
+            } else {
+                Value::Null
+            },
+            "deferred_validation": deferred_validation,
+        },
         "next_argv": missing.is_empty().then_some(next),
     }))
 }
