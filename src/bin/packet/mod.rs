@@ -2,10 +2,13 @@
 mod oci;
 mod process_output;
 mod regular_file;
-mod renderer;
 mod serving;
 mod static_files;
 
+use komizo::deployment::{
+    Artifact, VERSION, Workload, canonical as canonical_bytes, document_digest, read_release,
+    validation::name as native_name,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -17,15 +20,10 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn parse_toml(path: &str, input: &str) -> Result<toml::Value> {
     toml::from_str(input).map_err(|err| format!("{path}: {err}").into())
-}
-
-fn canonical_bytes(value: &Value) -> Result<Vec<u8>> {
-    let mut sorted = value.clone();
-    sorted.sort_all_objects();
-    Ok(serde_json::to_vec(&sorted)?)
 }
 
 fn checkout_path(root: &Path, name: &str) -> Result<PathBuf> {
@@ -62,7 +60,9 @@ const DOCUMENT_BYTES: u64 = 4 << 20;
 const STATIC_BYTES: u64 = 8 << 30;
 const IMAGE_BYTES: u64 = 2 << 30;
 const MEMBERS: usize = 96;
-const RENDERER_RECEIPT: &str = "metadata/renderer.json";
+const VALIDATION_RECEIPT: &str = "metadata/validation.json";
+const LEGACY_RENDERER_RECEIPT: &str = "metadata/renderer.json";
+const KOMIZO_REPOSITORY: &str = "nicodes/komizo";
 const RELEASE: &str = "release.json";
 const INVENTORY: &str = "inventory.json";
 
@@ -71,7 +71,6 @@ const INVENTORY: &str = "inventory.json";
 struct Manifest {
     version: u32,
     application: String,
-    renderer: renderer::Pin,
     files: BTreeMap<String, String>,
     repositories: BTreeMap<String, String>,
     #[serde(default)]
@@ -80,6 +79,14 @@ struct Manifest {
     serving: BTreeMap<String, String>,
     stateful_contract: Option<String>,
     stateful_contract_source: Option<String>,
+}
+
+fn read_manifest(path: &str, bytes: &[u8]) -> Result<Manifest> {
+    let document = parse_toml(path, std::str::from_utf8(bytes)?)?;
+    if document.get("renderer").is_some() {
+        return Err("Remove the [renderer] pin from the packet manifest. Komizo validates releases with its integrated renderer.".into());
+    }
+    Ok(document.try_into()?)
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -107,53 +114,314 @@ struct Inventory {
     version: u32,
 }
 
+#[derive(Debug)]
+struct PacketFailure {
+    code: &'static str,
+    message: &'static str,
+    reason: Box<dyn std::error::Error>,
+}
+
+impl std::fmt::Display for PacketFailure {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.reason.fmt(output)
+    }
+}
+
+impl std::error::Error for PacketFailure {}
+
+fn stage<T>(
+    result: Result<T>,
+    code: &'static str,
+    message: &'static str,
+) -> std::result::Result<T, PacketFailure> {
+    result.map_err(|reason| PacketFailure {
+        code,
+        message,
+        reason,
+    })
+}
+
+type Outcome<T> = std::result::Result<T, PacketFailure>;
+
+const USAGE: &str = "Usage: komizo packet plan|build MANIFEST OUTPUT [--preview-instance pr-N] [--format json] | verify DIRECTORY SOURCE [--format json]";
+
 pub(super) fn run(args: &[OsString]) -> Result<()> {
-    match args {
-        [command, manifest, destination, preview @ ..] if command == "build" => {
-            let root = env::current_dir()?.canonicalize()?;
-            let manifest = manifest.to_str().ok_or("Expected a UTF-8 manifest path")?;
-            let destination = destination.to_str().ok_or("Expected a UTF-8 destination")?;
-            let instance = match preview {
-                [] => None,
-                [flag, value] if flag == "--preview-instance" => {
-                    let value = value.to_str().ok_or("Expected a UTF-8 preview instance")?;
-                    if !Regex::new(r"^pr-[1-9][0-9]{0,9}$")?.is_match(value) {
-                        return Err("Expected a preview instance like pr-123".into());
-                    }
-                    Some(value)
-                }
-                _ => return Err("Expected --preview-instance pr-N after the packet output".into()),
-            };
-            build(&root, manifest, destination, instance)?;
-        }
-        [command, directory, source] if command == "verify" => {
-            let source = source.to_str().ok_or("Expected an exact source SHA")?;
-            println!("{}", verify(Path::new(directory), source)?);
-        }
-        _ => {
-            return Err(
-                "Usage: komizo packet build MANIFEST OUTPUT [--preview-instance pr-N] | verify DIRECTORY SOURCE".into(),
+    let operation = match args.first().and_then(|value| value.to_str()) {
+        Some("plan") => "plan",
+        Some("build") => "build",
+        Some("verify") => "verify",
+        _ => return Err(USAGE.into()),
+    };
+    let formatted = args.ends_with(&[OsString::from("--format"), OsString::from("json")]);
+    let json_output = operation == "plan" || formatted;
+    let args = if formatted {
+        &args[1..args.len() - 2]
+    } else {
+        &args[1..]
+    };
+    let result = execute(operation, args);
+    match result {
+        Ok(value) if json_output => {
+            println!(
+                "{}",
+                json!({"kind": "komizo.packet", "version": 1, "operation": operation, "ok": true, "result": value})
             );
         }
+        Ok(value) => {
+            let key = if operation == "build" {
+                "directory"
+            } else {
+                "release_digest"
+            };
+            println!("{}", value[key].as_str().ok_or("Missing packet result")?);
+        }
+        Err(error) if json_output => {
+            println!(
+                "{}",
+                json!({"kind": "komizo.packet", "version": 1, "operation": operation, "ok": false,
+                "error": {"code": error.code, "message": error.message}})
+            );
+            std::process::exit(1);
+        }
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
 
-fn build(
+fn execute(operation: &str, args: &[OsString]) -> Outcome<Value> {
+    let parse = || -> Result<(&str, &str, Option<&str>)> {
+        let [first, second, rest @ ..] = args else {
+            return Err(USAGE.into());
+        };
+        let first = first.to_str().ok_or(USAGE)?;
+        let second = second.to_str().ok_or(USAGE)?;
+        let instance = match rest {
+            [] => None,
+            [flag, value] if operation != "verify" && flag == "--preview-instance" => {
+                let value = value.to_str().ok_or(USAGE)?;
+                if !Regex::new(r"^pr-[1-9][0-9]{0,9}$")?.is_match(value) {
+                    return Err("Expected a preview instance like pr-123".into());
+                }
+                Some(value)
+            }
+            _ => return Err(USAGE.into()),
+        };
+        Ok((first, second, instance))
+    };
+    let (first, second, instance) = stage(parse(), "invalid_arguments", USAGE)?;
+    if operation == "verify" {
+        return stage(
+            verification(Path::new(first), second),
+            "verification_failed",
+            "The packet did not verify against the requested source.",
+        );
+    }
+    let root = stage(
+        env::current_dir()
+            .and_then(|directory| directory.canonicalize())
+            .map_err(Into::into),
+        "invalid_checkout",
+        "The current checkout is unavailable.",
+    )?;
+    let inputs = prepare(&root, first, second, instance, operation == "plan")?;
+    if operation == "plan" {
+        return plan(&root, first, second, instance, &inputs);
+    }
+    let mut result = stage(
+        build(&root, &inputs),
+        "build_failed",
+        "Packet assembly or verification failed. Run without JSON for local diagnostics.",
+    )?;
+    result["directory"] = json!(inputs.destination.to_string_lossy());
+    Ok(result)
+}
+
+struct PacketInputs {
+    manifest: Manifest,
+    manifest_digest: String,
+    destination: PathBuf,
+    revision: String,
+    repository: String,
+    repository_id: Option<String>,
+    application: String,
+    workload: Value,
+    contract: Option<Value>,
+    artifacts: BTreeMap<String, String>,
+}
+
+fn prepare(
     root: &Path,
     manifest_path: &str,
     destination: &str,
     instance: Option<&str>,
-) -> Result<()> {
-    let revision = git(root, &["rev-parse", "HEAD"])?;
-    let manifest_bytes = tracked_bytes(root, &revision, manifest_path, DOCUMENT_BYTES)?;
-    let manifest: Manifest =
-        parse_toml(manifest_path, std::str::from_utf8(&manifest_bytes)?)?.try_into()?;
-    if manifest.version != 1 || manifest.files.len() > MEMBERS - 2 {
-        return Err("Expected a version 1 manifest with a bounded file list".into());
+    preflight: bool,
+) -> Outcome<PacketInputs> {
+    let checkout = || -> Result<String> {
+        let revision = git(root, &["rev-parse", "HEAD"])?;
+        require_clean_checkout(root, &revision, preflight)?;
+        Ok(revision)
+    };
+    let revision = stage(
+        checkout(),
+        "invalid_checkout",
+        "Use an unchanged, committed checkout with local Git objects.",
+    )?;
+    let read = || -> Result<(Manifest, String)> {
+        let bytes = tracked_bytes(root, &revision, manifest_path, DOCUMENT_BYTES)?;
+        let manifest = read_manifest(manifest_path, &bytes)?;
+        if manifest.version != 1 || manifest.files.len() > MEMBERS - 2 {
+            return Err("Expected a version 1 manifest with a bounded file list".into());
+        }
+        Ok((manifest, document_digest(&bytes)))
+    };
+    let (manifest, manifest_digest) = stage(
+        read(),
+        "invalid_manifest",
+        "Use a committed version 1 packet manifest without a renderer pin.",
+    )?;
+    let repo = || -> Result<(String, Option<String>)> {
+        let repository = source_repository(root)?;
+        let id = context_repository_id(&repository)?;
+        Ok((repository, id))
+    };
+    let (repository, repository_id) = stage(
+        repo(),
+        "invalid_source",
+        "Check the GitHub origin and workflow repository identity.",
+    )?;
+    let artifacts = stage(
+        select_artifacts(&manifest, &repository),
+        "invalid_manifest",
+        "Check the declared packet members, static limits and source-owned registries.",
+    )?;
+    let dest = || -> Result<PathBuf> {
+        let output = checkout_path(root, destination)?;
+        match output.symlink_metadata() {
+            Ok(_) => Err("Packet output already exists".into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(output),
+            Err(error) => Err(error.into()),
+        }
+    };
+    let destination = stage(
+        dest(),
+        "invalid_output",
+        "Choose a fresh output path inside the checkout.",
+    )?;
+    let application = || -> Result<(String, Value, Option<Value>)> {
+        let (name, workload) = load_application(root, &revision, &manifest, instance)?;
+        let contract = manifest
+            .stateful_contract_source
+            .as_deref()
+            .map(|path| stateful_contract(root, &revision, path))
+            .transpose()?;
+        Ok((name, workload, contract))
+    };
+    let (application, workload, contract) = stage(
+        application(),
+        "invalid_application",
+        "Check the committed application, preview selection and tracked stateful contract.",
+    )?;
+    Ok(PacketInputs {
+        manifest,
+        manifest_digest,
+        destination,
+        revision,
+        repository,
+        repository_id,
+        application,
+        workload,
+        contract,
+        artifacts,
+    })
+}
+
+fn plan(
+    root: &Path,
+    manifest_path: &str,
+    output: &str,
+    instance: Option<&str>,
+    inputs: &PacketInputs,
+) -> Outcome<Value> {
+    let inspect = || -> Result<(Vec<Value>, Vec<String>)> {
+        let manifest = &inputs.manifest;
+        let mut members = Vec::new();
+        let mut missing = BTreeSet::new();
+        for (name, path) in &manifest.files {
+            let kind = member_kind(name)?;
+            let state = input_state(root, path, kind == Kind::Static, kind.limit())?;
+            if state == "missing" {
+                missing.insert(path.clone());
+            }
+            members.push(json!({"member": name, "path": path, "kind": kind, "state": state}));
+        }
+        for path in manifest
+            .serving
+            .values()
+            .chain(manifest.stateful_contract.iter())
+        {
+            if input_state(root, path, false, DOCUMENT_BYTES)? == "missing" {
+                missing.insert(path.clone());
+            }
+        }
+        Ok((members, missing.into_iter().collect()))
+    };
+    let (members, missing) = stage(
+        inspect(),
+        "invalid_input",
+        "Use bounded ordinary files and static directories inside the checkout.",
+    )?;
+    stage(
+        require_clean_checkout(root, &inputs.revision, true),
+        "invalid_checkout",
+        "The checkout changed during packet preflight.",
+    )?;
+    let mut next = vec!["komizo", "packet", "build", manifest_path, output];
+    if let Some(value) = instance {
+        next.extend(["--preview-instance", value]);
     }
-    let source = source(root, &revision)?;
-    let destination = checkout_path(root, destination)?;
+    next.extend(["--format", "json"]);
+    Ok(json!({
+        "state": if missing.is_empty() { "inputs_present" } else { "missing_inputs" },
+        "source": {"repository": inputs.repository, "revision": inputs.revision,
+            "repository_id": inputs.repository_id,
+            "repository_id_state": if inputs.repository_id.is_some() { "github_actions_context" } else { "unresolved" }},
+        "manifest": {"path": manifest_path, "digest": inputs.manifest_digest},
+        "application": {"name": inputs.application, "declaration": inputs.manifest.application,
+            "validation": if inputs.manifest.serving.is_empty() { "workload_validated" } else { "serving_validation_deferred" }},
+        "intent": {"kind": if instance.is_some() { "preview" } else { "unscoped" }, "preview_instance": instance},
+        "output": output, "members": members, "repositories": inputs.artifacts, "missing_inputs": missing,
+        "submodule_worktrees": "not_checked",
+        "next_argv": missing.is_empty().then_some(next),
+    }))
+}
+
+fn input_state(root: &Path, input: &str, directory: bool, limit: u64) -> Result<&'static str> {
+    match checkout_path(root, input)?.symlink_metadata() {
+        Ok(metadata)
+            if (directory && metadata.is_dir())
+                || (!directory && metadata.is_file() && metadata.len() <= limit) =>
+        {
+            Ok("present_unverified")
+        }
+        Ok(_) => Err("Expected an ordinary file or static directory".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok("missing"),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn build(root: &Path, inputs: &PacketInputs) -> Result<Value> {
+    let PacketInputs {
+        manifest,
+        revision,
+        destination,
+        ..
+    } = inputs;
+    let id = match &inputs.repository_id {
+        Some(id) => id.clone(),
+        None => github_repository_id(&inputs.repository)?,
+    };
+    let source =
+        json!({"repository": inputs.repository, "repository_id": id, "revision": revision});
     let parent = destination.parent().ok_or("Packet output needs a parent")?;
     if destination.symlink_metadata().is_ok() {
         return Err("Packet output already exists".into());
@@ -163,7 +431,10 @@ fn build(
     let path = directory.path();
     let mut files = BTreeMap::new();
     for (name, input) in &manifest.files {
-        if matches!(name.as_str(), RELEASE | RENDERER_RECEIPT) {
+        if matches!(
+            name.as_str(),
+            RELEASE | VALIDATION_RECEIPT | LEGACY_RENDERER_RECEIPT
+        ) {
             return Err("Packet files cannot override generated records".into());
         }
         let kind = member_kind(name)?;
@@ -181,39 +452,36 @@ fn build(
         }
         files.insert(name.clone(), record(&target, kind)?);
     }
-    let release = descriptor(root, path, &manifest, &source, &files, instance)?;
-    let binary = renderer::fetch(&manifest.renderer)?;
+    let descriptor = descriptor(root, path, inputs, &source, &files)?;
+    let release = read_release(&canonical_bytes(&descriptor)?)?;
     let release_path = path.join(RELEASE);
     // Keep the exact descriptor accepted by the host and the publication adapter.
-    let canonical = canonical_bytes(&release)?;
-    fs::write(&release_path, &canonical)?;
-    let digest = document_digest(&canonical);
-    renderer::validate(binary.path(), &release_path, &digest)?;
+    fs::write(&release_path, &release.canonical)?;
     fs::create_dir_all(path.join("metadata"))?;
     fs::write(
-        path.join(RENDERER_RECEIPT),
-        canonical_bytes(
-            &json!({"version": 1, "renderer": binary.receipt, "release_digest": digest,
-            "komizo": {"version": option_env!("KOMIZO_VERSION")}}),
-        )?,
+        path.join(VALIDATION_RECEIPT),
+        canonical_bytes(&json!({
+            "version": 1,
+            "release_digest": release.digest,
+            "komizo": {"repository": KOMIZO_REPOSITORY, "version": VERSION},
+        }))?,
     )?;
     files.insert(RELEASE.to_owned(), record(&release_path, Kind::Release)?);
     files.insert(
-        RENDERER_RECEIPT.to_owned(),
-        record(&path.join(RENDERER_RECEIPT), Kind::Metadata)?,
+        VALIDATION_RECEIPT.to_owned(),
+        record(&path.join(VALIDATION_RECEIPT), Kind::Metadata)?,
     );
     fs::write(
         path.join(INVENTORY),
         serde_json::to_vec(&Inventory { files, version: 1 })?,
     )?;
-    verify(path, &revision)?;
-    require_clean_checkout(root, &revision)?;
-    fs::rename(path, &destination)?;
-    println!("{}", destination.display());
-    Ok(())
+    let result = verification(path, revision)?;
+    require_clean_checkout(root, revision, false)?;
+    fs::rename(path, destination)?;
+    Ok(result)
 }
 
-fn verify(path: &Path, source: &str) -> Result<String> {
+fn verification(path: &Path, source: &str) -> Result<Value> {
     if !hex(source, 40) || !path.symlink_metadata()?.is_dir() {
         return Err(
             "Packet verification requires an ordinary directory and exact source SHA".into(),
@@ -221,9 +489,12 @@ fn verify(path: &Path, source: &str) -> Result<String> {
     }
     let inventory_raw = read(&path.join(INVENTORY), DOCUMENT_BYTES)?;
     let inventory: Inventory = serde_json::from_slice(&inventory_raw)?;
+    if inventory.files.contains_key(LEGACY_RENDERER_RECEIPT) {
+        return Err("Legacy renderer receipts require the packet's original Komizo tools".into());
+    }
     if inventory.version != 1
         || !(2..=MEMBERS).contains(&inventory.files.len())
-        || ![RELEASE, RENDERER_RECEIPT]
+        || ![RELEASE, VALIDATION_RECEIPT]
             .iter()
             .all(|name| inventory.files.contains_key(*name))
         || serde_json::to_vec(&inventory)? != inventory_raw
@@ -247,30 +518,23 @@ fn verify(path: &Path, source: &str) -> Result<String> {
             return Err(format!("Packet file differs from its inventory: {name}").into());
         }
     }
-    let release_raw = read(&path.join(RELEASE), DOCUMENT_BYTES)?;
-    let release = komizo::strict::value(&release_raw, komizo::strict::RELEASE_MAX_BYTES)?;
-    if release["kind"] != "komizo.release"
-        || release["version"] != 1
-        || release["source"]["revision"] != source
-        || canonical_bytes(&release)? != release_raw
-    {
+    let release_raw = read(
+        &path.join(RELEASE),
+        komizo::strict::RELEASE_MAX_BYTES as u64,
+    )?;
+    let document = read_release(&release_raw)?;
+    let release = document.release;
+    if release.source.revision != source || document.canonical != release_raw {
         return Err("Packet release has the wrong source or is not canonical".into());
     }
-    let digest = document_digest(&release_raw);
-    let renderer_raw = read(&path.join(RENDERER_RECEIPT), DOCUMENT_BYTES)?;
-    let receipt: Value = serde_json::from_slice(&renderer_raw)?;
-    if receipt["version"] != 1 || receipt["release_digest"] != digest {
-        return Err("Renderer receipt differs from the packet release".into());
-    }
-    let artifacts = release["artifacts"]
-        .as_object()
-        .ok_or("Missing release artifacts")?;
+    verify_validation_receipt(path, &document.digest)?;
+
+    let release_source = serde_json::to_value(&release.source)?;
     let mut expected_payloads = BTreeSet::new();
-    for (name, artifact) in artifacts {
-        let (member, kind) = match artifact["kind"].as_str() {
-            Some("image") => (format!("images/{name}.oci.tar"), Kind::Image),
-            Some("archive") => (format!("static/{name}.tar.gz"), Kind::Static),
-            _ => return Err("Unknown Komizo artifact kind".into()),
+    for (name, artifact) in &release.artifacts {
+        let (member, kind) = match artifact {
+            Artifact::Image { .. } => (format!("images/{name}.oci.tar"), Kind::Image),
+            Artifact::Archive { .. } => (format!("static/{name}.tar.gz"), Kind::Static),
         };
         if member_kind(&member)? != kind {
             return Err("Unexpected artifact member".into());
@@ -279,20 +543,22 @@ fn verify(path: &Path, source: &str) -> Result<String> {
             .files
             .get(&member)
             .ok_or("Missing release artifact")?;
-        if kind == Kind::Static
-            && (artifact["digest"] != format!("sha256:{}", entry.sha256)
-                || artifact["size_bytes"] != entry.size)
-        {
-            return Err("Static archive differs from its release descriptor".into());
-        }
-        if kind == Kind::Image {
-            let repository = artifact["reference"]
-                .as_str()
-                .and_then(|reference| reference.split_once('@'))
-                .map(|(repository, _)| repository)
-                .ok_or("Image artifact needs a registry repository")?;
-            if oci::descriptor(&path.join(&member), repository, &release["source"])? != *artifact {
-                return Err("OCI image differs from its release descriptor".into());
+        match artifact {
+            Artifact::Archive {
+                digest, size_bytes, ..
+            } => {
+                if *digest != format!("sha256:{}", entry.sha256) || *size_bytes != entry.size {
+                    return Err("Static archive differs from its release descriptor".into());
+                }
+            }
+            Artifact::Image { reference, .. } => {
+                let (repository, _) = reference
+                    .split_once('@')
+                    .ok_or("Image artifact needs a registry repository")?;
+                let observed = oci::descriptor(&path.join(&member), repository, &release_source)?;
+                if observed != serde_json::to_value(artifact)? {
+                    return Err("OCI image differs from its release descriptor".into());
+                }
             }
         }
         expected_payloads.insert(member);
@@ -307,51 +573,155 @@ fn verify(path: &Path, source: &str) -> Result<String> {
     if expected_payloads != payloads {
         return Err("Packet payloads differ from the release artifact closure".into());
     }
-    Ok(digest)
+    Ok(
+        json!({"directory": path.to_string_lossy(), "source_revision": source,
+        "release_digest": document.digest, "inventory_digest": document_digest(&inventory_raw)}),
+    )
 }
 
-fn source(root: &Path, revision: &str) -> Result<Value> {
-    require_clean_checkout(root, revision)?;
-    let origin = git(root, &["remote", "get-url", "origin"])?;
+fn verify_validation_receipt(path: &Path, release_digest: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Validator {
+        repository: String,
+        version: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Validation {
+        version: u32,
+        release_digest: String,
+        komizo: Validator,
+    }
+
+    let raw = read(&path.join(VALIDATION_RECEIPT), DOCUMENT_BYTES)?;
+    let receipt: Validation = komizo::strict::decode(&raw, DOCUMENT_BYTES as usize)
+        .map_err(|_| "Invalid Komizo validation receipt")?;
+    if receipt.version != 1
+        || receipt.release_digest != release_digest
+        || receipt.komizo.repository != KOMIZO_REPOSITORY
+        || receipt.komizo.version.trim().is_empty()
+    {
+        return Err(
+            "Komizo validation receipt differs from the packet release or validator identity"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn source_repository(root: &Path) -> Result<String> {
+    let origin = git(root, &["config", "--local", "--get", "remote.origin.url"])?;
     let repository = origin
         .strip_prefix("https://github.com/")
         .or_else(|| origin.strip_prefix("git@github.com:"))
         .ok_or("Expected the GitHub origin repository")?;
     let repository = repository.strip_suffix(".git").unwrap_or(repository);
-    if !Regex::new(r"^[A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*$")?.is_match(repository) {
+    if repository.len() > 140
+        || !Regex::new(r"^[A-Za-z0-9-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*$")?.is_match(repository)
+    {
         return Err("Invalid GitHub origin repository".into());
     }
-    let id = if env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
-        if env::var("GITHUB_REPOSITORY")? != repository {
-            return Err("GitHub workflow repository differs from the checkout".into());
-        }
-        env::var("GITHUB_REPOSITORY_ID")?
-    } else {
-        renderer::command(Command::new("gh").args([
-            "api",
-            &format!("repos/{repository}"),
-            "--jq",
-            ".id",
-        ]))?
-    };
+    Ok(repository.to_owned())
+}
+
+fn checked_repository_id(id: String) -> Result<String> {
     if !Regex::new(r"^[1-9][0-9]{0,19}$")?.is_match(&id) {
         return Err("Expected a bounded numeric GitHub repository ID".into());
     }
-    Ok(json!({"repository": repository, "repository_id": id, "revision": revision}))
+    Ok(id)
 }
 
-fn require_clean_checkout(root: &Path, revision: &str) -> Result<()> {
-    if !hex(revision, 40)
-        || git(root, &["rev-parse", "HEAD"])? != revision
-        || !git(root, &["status", "--porcelain", "--untracked-files=no"])?.is_empty()
-    {
+fn context_repository_id(repository: &str) -> Result<Option<String>> {
+    if env::var("GITHUB_ACTIONS").as_deref() != Ok("true") {
+        return Ok(None);
+    }
+    if env::var("GITHUB_REPOSITORY")? != repository {
+        return Err("GitHub workflow repository differs from the checkout".into());
+    }
+    Ok(Some(checked_repository_id(env::var(
+        "GITHUB_REPOSITORY_ID",
+    )?)?))
+}
+
+fn github_repository_id(repository: &str) -> Result<String> {
+    checked_repository_id(process_output::command(Command::new("gh").args([
+        "api",
+        &format!("repos/{repository}"),
+        "--jq",
+        ".id",
+    ]))?)
+}
+
+fn require_clean_checkout(root: &Path, revision: &str, preflight: bool) -> Result<()> {
+    let args = ["status", "--porcelain", "--untracked-files=no"];
+    let status = if preflight {
+        // Git may invoke clean filters to compare a file whose stat data changed.
+        // Mask checkout-defined drivers and do not recurse into submodule configs.
+        let settings = git(root, &["config", "--name-only", "--list"])?;
+        let mut command = git_command(root)?;
+        for key in settings.lines().filter(|key| key.starts_with("filter.")) {
+            if key.ends_with(".clean") || key.ends_with(".process") {
+                command.arg("-c").arg(format!("{key}="));
+            } else if key.ends_with(".required") {
+                command.arg("-c").arg(format!("{key}=false"));
+            }
+        }
+        command.args(args).arg("--ignore-submodules=dirty");
+        !capture_git(&mut command, 1 << 20)?.is_empty()
+    } else {
+        !git(root, &args)?.is_empty()
+    };
+    if status || !hex(revision, 40) || git(root, &["rev-parse", "HEAD"])? != revision {
         return Err("Packet assembly requires an unchanged tracked source checkout".into());
     }
     Ok(())
 }
 
+fn git_command(root: &Path) -> Result<Command> {
+    let mut command = Command::new("git");
+    command
+        .env_clear()
+        .env("PATH", env::var_os("PATH").ok_or("Git requires PATH")?)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("LC_ALL", "C")
+        .current_dir(root)
+        .args([
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
+    Ok(command)
+}
+
+fn git_bytes(root: &Path, args: &[&str], maximum: usize) -> Result<Vec<u8>> {
+    capture_git(git_command(root)?.args(args), maximum)
+}
+
+fn capture_git(command: &mut Command, maximum: usize) -> Result<Vec<u8>> {
+    let output = komizo::process::capture(
+        command,
+        None,
+        maximum,
+        Instant::now() + Duration::from_secs(15),
+        || false,
+    )?;
+    if !output.status.success() {
+        return Err("Could not read local Git checkout data".into());
+    }
+    Ok(output.stdout)
+}
+
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    renderer::command(Command::new("git").current_dir(root).args(args))
+    Ok(String::from_utf8(git_bytes(root, args, 1 << 20)?)?
+        .trim()
+        .to_owned())
 }
 
 fn member_kind(name: &str) -> Result<Kind> {
@@ -473,26 +843,21 @@ fn hex(value: &str, size: usize) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn document_digest(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
-}
-
-fn descriptor(
+fn load_application(
     root: &Path,
-    packet: &Path,
+    revision: &str,
     manifest: &Manifest,
-    source: &Value,
-    files: &BTreeMap<String, Entry>,
     instance: Option<&str>,
-) -> Result<Value> {
-    let revision = source["revision"]
-        .as_str()
-        .ok_or("Missing source revision")?;
+) -> Result<(String, Value)> {
     let bytes = tracked_bytes(root, revision, &manifest.application, DOCUMENT_BYTES)?;
     let application = serde_json::to_value(parse_toml(
         &manifest.application,
         std::str::from_utf8(&bytes)?,
     )?)?;
+    let name = application["application"]
+        .as_str()
+        .filter(|name| native_name(name))
+        .ok_or("Expected a bounded application name")?;
     if application["kind"] != "komizo.application"
         || application["version"] != 1
         || application
@@ -507,6 +872,81 @@ fn descriptor(
     if let Some(instance) = instance {
         instantiate_preview(&mut workload, instance)?;
     }
+    if let Some(assertions) = workload.get_mut("readiness").and_then(Value::as_array_mut) {
+        for assertion in assertions {
+            if let Some(contains) = assertion.get("contains").and_then(Value::as_str) {
+                assertion["contains"] = Value::String(contains.replace("{revision}", revision));
+            }
+        }
+    }
+    if manifest.serving.is_empty() {
+        serde_json::from_value::<Workload>(workload.clone())?.validate()?;
+    }
+    Ok((name.to_owned(), workload))
+}
+
+fn select_artifacts(
+    manifest: &Manifest,
+    source_repository: &str,
+) -> Result<BTreeMap<String, String>> {
+    let owner = source_repository
+        .split_once('/')
+        .ok_or("Missing GitHub repository owner")?
+        .0
+        .to_ascii_lowercase();
+    let prefix = format!("ghcr.io/{owner}/");
+    let pattern =
+        Regex::new(r"^ghcr\.io/[a-z0-9-]+/[a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*)*$")?;
+    let mut artifacts = BTreeMap::new();
+    for file in manifest.files.keys() {
+        if matches!(
+            file.as_str(),
+            RELEASE | VALIDATION_RECEIPT | LEGACY_RENDERER_RECEIPT
+        ) {
+            return Err("Packet files cannot override generated records".into());
+        }
+        let name = match member_kind(file)? {
+            Kind::Static if manifest.static_limits.contains_key(file) => &file[7..file.len() - 7],
+            Kind::Static => return Err("Missing static asset limits".into()),
+            Kind::Image => &file[7..file.len() - 8],
+            _ => continue,
+        };
+        let repository = manifest
+            .repositories
+            .get(name)
+            .ok_or("Missing artifact registry repository")?;
+        if !pattern.is_match(repository) || !repository.starts_with(&prefix) {
+            return Err("Artifact registry repository is outside the source owner".into());
+        }
+        if artifacts
+            .insert(name.to_owned(), repository.clone())
+            .is_some()
+        {
+            return Err("Duplicate release artifact name".into());
+        }
+    }
+    if artifacts.len() != manifest.repositories.len()
+        || manifest
+            .static_limits
+            .keys()
+            .any(|name| !name.starts_with("static/") || !manifest.files.contains_key(name))
+    {
+        return Err("Registry repositories or limits differ from the packet artifacts".into());
+    }
+    Ok(artifacts)
+}
+
+fn descriptor(
+    root: &Path,
+    packet: &Path,
+    inputs: &PacketInputs,
+    source: &Value,
+    files: &BTreeMap<String, Entry>,
+) -> Result<Value> {
+    let PacketInputs {
+        manifest, revision, ..
+    } = inputs;
+    let mut workload = inputs.workload.clone();
     let mut assets = BTreeSet::new();
     if let Some(records) = workload.get_mut("assets").and_then(Value::as_object_mut) {
         for record in records.values_mut() {
@@ -556,60 +996,23 @@ fn descriptor(
     if manifest.serving.keys().any(|name| !assets.contains(name)) {
         return Err("Serving metadata refers to an undeclared asset".into());
     }
-    if let Some(assertions) = workload.get_mut("readiness").and_then(Value::as_array_mut) {
-        for assertion in assertions {
-            if let Some(contains) = assertion.get("contains").and_then(Value::as_str) {
-                assertion["contains"] = Value::String(contains.replace("{revision}", revision));
-            }
-        }
-    }
-    let owner = source["repository"]
-        .as_str()
-        .and_then(|value| value.split_once('/'))
-        .ok_or("Missing GitHub repository owner")?
-        .0
-        .to_ascii_lowercase();
-    let owner_prefix = format!("ghcr.io/{owner}/");
-    let repository_pattern =
-        Regex::new(r"^ghcr\.io/[a-z0-9-]+/[a-z0-9][a-z0-9_.-]*(?:/[a-z0-9][a-z0-9_.-]*)*$")?;
     let mut artifacts = BTreeMap::new();
-    for (file, entry) in files {
-        let name = match entry.kind {
-            Kind::Image => &file[7..file.len() - 8],
-            Kind::Static => &file[7..file.len() - 7],
-            _ => continue,
-        };
-        let repository = manifest
-            .repositories
-            .get(name)
-            .ok_or("Missing artifact registry repository")?;
-        if !repository_pattern.is_match(repository) || !repository.starts_with(&owner_prefix) {
-            return Err("Artifact registry repository is outside the source owner".into());
-        }
-        let artifact = if entry.kind == Kind::Static {
+    for (name, repository) in &inputs.artifacts {
+        let static_name = format!("static/{name}.tar.gz");
+        let artifact = if let Some(entry) = files.get(&static_name) {
             static_descriptor(repository, entry)?
         } else {
-            oci::descriptor(&packet.join(file), repository, source)?
+            oci::descriptor(
+                &packet.join(format!("images/{name}.oci.tar")),
+                repository,
+                source,
+            )?
         };
-        if artifacts.insert(name, artifact).is_some() {
-            return Err("Duplicate release artifact name".into());
-        }
+        artifacts.insert(name, artifact);
     }
-    if artifacts.len() != manifest.repositories.len()
-        || manifest.static_limits.keys().any(|name| {
-            !files
-                .get(name)
-                .is_some_and(|entry| entry.kind == Kind::Static)
-        })
-    {
-        return Err("Registry repositories or limits differ from the packet artifacts".into());
-    }
-    let mut release = json!({"kind": "komizo.release", "version": 1, "application": application["application"], "workload": workload, "source": source, "artifacts": artifacts});
-    let declared_contract = manifest
-        .stateful_contract_source
-        .as_deref()
-        .map(|path| stateful_contract(root, revision, path))
-        .transpose()?;
+    let mut release = json!({"kind": "komizo.release", "version": 1, "application": inputs.application,
+        "workload": workload, "source": source, "artifacts": artifacts});
+    let declared_contract = &inputs.contract;
     let generated_contract = manifest
         .stateful_contract
         .as_deref()
@@ -631,8 +1034,8 @@ fn descriptor(
             return Err("Generated stateful contract differs from its tracked declaration".into());
         }
     }
-    if let Some(contract) = declared_contract.or(generated_contract) {
-        release["stateful_contract"] = contract;
+    if let Some(contract) = declared_contract.as_ref().or(generated_contract.as_ref()) {
+        release["stateful_contract"] = contract.clone();
     }
     Ok(release)
 }
@@ -685,14 +1088,11 @@ fn tracked_bytes(root: &Path, revision: &str, path: &str, limit: u64) -> Result<
     if size > limit {
         return Err("Tracked packet input exceeds its byte limit".into());
     }
-    let output = Command::new("git")
-        .current_dir(root)
-        .args(["cat-file", "blob", &object])
-        .output()?;
-    if !output.status.success() || output.stdout != read(&checkout_file, limit)? {
+    let output = git_bytes(root, &["cat-file", "blob", &object], limit as usize)?;
+    if output != read(&checkout_file, limit)? {
         return Err(format!("Packet input differs from its tracked source: {path}").into());
     }
-    Ok(output.stdout)
+    Ok(output)
 }
 
 fn instantiate_preview(workload: &mut Value, instance: &str) -> Result<()> {
@@ -924,13 +1324,20 @@ mod tests {
         let archive = static_descriptor("ghcr.io/example/test-web", &payload).unwrap();
         let release = json!({"kind":"komizo.release", "version":1,
             "source":{"repository":"example/test", "repository_id":"123", "revision":revision},
-            "application":"test", "workload":{}, "artifacts":{"web":archive}});
+            "application":"test", "workload":{"assets":{"web":{"artifact":"web","serving":{}}},
+                "routes":[{"host":"fixture.example","path":"/","target":{"kind":"asset","name":"web"}}]},
+            "artifacts":{"web":archive}});
         let raw = canonical_bytes(&release).unwrap();
         let digest = document_digest(&raw);
         fs::write(path.join(RELEASE), raw).unwrap();
         fs::write(
-            path.join(RENDERER_RECEIPT),
-            serde_json::to_vec(&json!({"version":1,"release_digest":digest})).unwrap(),
+            path.join(VALIDATION_RECEIPT),
+            canonical_bytes(&json!({
+                "version": 1,
+                "release_digest": digest,
+                "komizo": {"repository": KOMIZO_REPOSITORY, "version": VERSION},
+            }))
+            .unwrap(),
         )
         .unwrap();
         let inventory = Inventory {
@@ -941,8 +1348,8 @@ mod tests {
                     record(&path.join(RELEASE), Kind::Release).unwrap(),
                 ),
                 (
-                    RENDERER_RECEIPT.to_owned(),
-                    record(&path.join(RENDERER_RECEIPT), Kind::Metadata).unwrap(),
+                    VALIDATION_RECEIPT.to_owned(),
+                    record(&path.join(VALIDATION_RECEIPT), Kind::Metadata).unwrap(),
                 ),
                 ("static/web.tar.gz".to_owned(), payload),
             ]),
@@ -952,16 +1359,19 @@ mod tests {
             serde_json::to_vec(&inventory).unwrap(),
         )
         .unwrap();
-        assert_eq!(verify(path, &revision).unwrap(), digest);
+        assert_eq!(
+            verification(path, &revision).unwrap()["release_digest"],
+            digest
+        );
         assert!(
-            verify(path, &"b".repeat(40))
+            verification(path, &"b".repeat(40))
                 .unwrap_err()
                 .to_string()
                 .contains("wrong source")
         );
         fs::write(path.join("metadata/extra.json"), "{}").unwrap();
         assert!(
-            verify(path, &revision)
+            verification(path, &revision)
                 .unwrap_err()
                 .to_string()
                 .contains("undeclared")
@@ -969,7 +1379,7 @@ mod tests {
         fs::remove_file(path.join("metadata/extra.json")).unwrap();
         fs::write(path.join("static/web.tar.gz"), b"edited artifact bytes").unwrap();
         assert!(
-            verify(path, &revision)
+            verification(path, &revision)
                 .unwrap_err()
                 .to_string()
                 .contains("differs from its inventory")

@@ -31,7 +31,7 @@ def write(path, value):
     path.write_bytes(oci_registry.canonical(value))
 
 
-def packet(path):
+def packet(path, *, legacy=False, validation_fields=None):
     payload = b'test static payload'
     (path / 'metadata').mkdir()
     (path / 'static').mkdir()
@@ -45,10 +45,17 @@ def packet(path):
                   'workload': {'assets': {'web': {'artifact': 'web'}}}}
     write(path / 'release.json', descriptor)
     release_digest = oci_registry.digest((path / 'release.json').read_bytes())
-    write(path / 'metadata/renderer.json', {'version': 1, 'release_digest': release_digest,
-                                            'renderer': {'repository': 'nicodes/komizo'}})
+    if legacy:
+        receipt = 'metadata/renderer.json'
+        write(path / receipt, {'version': 1, 'release_digest': release_digest,
+                               'renderer': {'repository': 'nicodes/komizo'}})
+    else:
+        receipt = 'metadata/validation.json'
+        write(path / receipt, {'version': 1, 'release_digest': release_digest,
+                               'komizo': {'repository': 'nicodes/komizo', 'version': '0.7.0'},
+                               **(validation_fields or {})})
     files = {}
-    for name, kind in [('release.json', 'release'), ('static/web.tar.gz', 'static'), ('metadata/renderer.json', 'metadata')]:
+    for name, kind in [('release.json', 'release'), ('static/web.tar.gz', 'static'), (receipt, 'metadata')]:
         data = (path / name).read_bytes()
         files[name] = {'sha256': oci_registry.digest(data)[7:], 'size': len(data), 'type': kind}
     write(path / 'inventory.json', {'version': 1, 'files': files})
@@ -80,6 +87,22 @@ class PacketPublicationTest(unittest.TestCase):
                 admit(path, 'fixture', ENVIRONMENT, capture)
             self.assertEqual(len(commands), 1)
 
+    def test_admit_rejects_legacy_or_invalid_validation_receipts(self):
+        broken = (
+            {'legacy': True},
+            {'validation_fields': {'version': True}},
+            {'validation_fields': {'release_digest': 'sha256:' + '0' * 64}},
+            {'validation_fields': {'komizo': {'repository': 'example/other', 'version': '1.0.0'}}},
+            {'validation_fields': {'komizo': {'repository': 'nicodes/komizo', 'version': ''}}},
+            {'validation_fields': {'renderer': {}}},
+        )
+        for options in broken:
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as raw:
+                path = Path(raw)
+                packet(path, **options)
+                with self.assertRaisesRegex(ValueError, 'validation receipt'):
+                    admit(path, 'fixture', ENVIRONMENT, self.fail)
+
     def test_deploy_receipt_must_name_all_published_artifacts(self):
         with tempfile.TemporaryDirectory() as raw:
             path = Path(raw)
@@ -94,21 +117,28 @@ class PacketPublicationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'exact accepted packet'):
                 admit_publication(path, 'fixture', ENVIRONMENT)
 
-    def test_activation_history_reads_the_adapter_from_either_repository(self):
+    def test_activation_history_requires_the_current_pinned_adapter(self):
         import packet_activation
 
         sha = 'a' * 40
-        old = 'nicodes/komizo-actions/.github/workflows/deploy-packet.yml@' + sha
+        unapproved = 'example/elsewhere/.github/workflows/deploy-packet.yml@' + sha
         new = 'nicodes/komizo/.github/workflows/deploy-packet.yml@' + sha
-        for path in (old, new):
-            self.assertEqual(packet_activation.adapter({'referenced_workflows': [{'path': path, 'sha': sha}]}), sha)
+        self.assertEqual(packet_activation.adapter({'referenced_workflows': [{'path': new, 'sha': sha}]}), sha)
         self.assertIsNone(packet_activation.adapter({'referenced_workflows': []}))
         self.assertIsNone(packet_activation.adapter({'referenced_workflows': [
-            {'path': 'example/elsewhere/.github/workflows/deploy-packet.yml@' + sha, 'sha': sha}]}))
-        for rows in ([{'path': old, 'sha': sha}, {'path': new, 'sha': sha}],
-                     [{'path': old, 'sha': 'b' * 40}], [{'path': new, 'sha': 'not-a-commit'}]):
+            {'path': 'example/elsewhere/.github/workflows/other.yml@' + sha, 'sha': sha}]}))
+        for rows in ([{'path': new, 'sha': sha}, {'path': new, 'sha': sha}],
+                     [{'path': new, 'sha': 'b' * 40}], [{'path': new, 'sha': 'not-a-commit'}],
+                     [{'path': packet_activation.PROVIDER, 'sha': sha}]):
             with self.assertRaisesRegex(ValueError, 'one exact immutable delivery adapter'):
                 packet_activation.adapter({'referenced_workflows': rows})
+        for rows in ([{'path': unapproved, 'sha': sha}],
+                     [{'path': unapproved, 'sha': sha}, {'path': new, 'sha': sha}],
+                     [{'path': 'example/elsewhere/.github/workflows/publish-packet.yml@' + sha, 'sha': sha}]):
+            run = {'referenced_workflows': rows}
+            with self.assertRaisesRegex(ValueError, 'unapproved packet workflow provider'):
+                packet_activation.resolve({'repository': 'example/fixture'}, {'run_id': 1}, {}, self.fail,
+                                          lambda _: run)
 
     def test_packet_history_requires_the_exact_ready_deploy_receipt(self):
         from shutil import copyfile
