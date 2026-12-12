@@ -252,3 +252,233 @@ fn a_resealed_packet_still_needs_a_valid_native_release() {
         "workload requires services or static assets",
     );
 }
+
+fn packet_report(output: Output, ok: bool) -> Value {
+    assert_eq!(output.status.success(), ok);
+    assert!(output.stderr.is_empty());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["kind"], "komizo.packet");
+    assert_eq!(value["version"], 1);
+    assert_eq!(value["ok"], ok);
+    value
+}
+
+#[test]
+fn packet_preflight_reports_inputs_without_building_or_using_github() {
+    let checkout = checkout(MANIFEST);
+    let root = checkout.path();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let args = ["packet", "plan", "packet.toml", "packets/out"];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_komizo"));
+    let path = std::env::join_paths(
+        std::iter::once(root.to_owned())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let result = packet_report(
+        command
+            .current_dir(root)
+            .env("PATH", path)
+            .env_remove("GITHUB_ACTIONS")
+            .args(args)
+            .output()
+            .unwrap(),
+        true,
+    );
+    assert_eq!(
+        result["result"]["source"]["repository_id_state"],
+        "unresolved"
+    );
+    assert!(result["result"]["source"]["repository_id"].is_null());
+    assert_eq!(result["result"]["state"], "inputs_present");
+    assert_eq!(result["result"]["intent"]["kind"], "unscoped");
+    assert_eq!(
+        result["result"]["members"][0]["state"],
+        "present_unverified"
+    );
+    assert_eq!(
+        result["result"]["next_argv"],
+        json!([
+            "komizo",
+            "packet",
+            "build",
+            "packet.toml",
+            "packets/out",
+            "--format",
+            "json"
+        ])
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(!root.join("packets").exists());
+    assert!(!root.join("external-tool-called").exists());
+
+    fs::remove_dir_all(root.join("site")).unwrap();
+    let result = packet_report(komizo(root, &args), true);
+    assert_eq!(result["result"]["state"], "missing_inputs");
+    assert_eq!(result["result"]["missing_inputs"], json!(["site"]));
+    assert!(result["result"]["next_argv"].is_null());
+}
+
+#[test]
+fn packet_preflight_ignores_stat_only_changes_without_running_a_git_filter() {
+    let checkout = checkout(MANIFEST);
+    let root = checkout.path();
+    fs::write(root.join(".gitattributes"), "packet.toml filter=sentinel\n").unwrap();
+    git(root, &["add", ".gitattributes"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Record fixture attributes",
+        ],
+    );
+    git(
+        root,
+        &[
+            "config",
+            "filter.sentinel.clean",
+            "touch filter-called; cat",
+        ],
+    );
+    // The bytes still match HEAD after replacement. The generated input directory is untracked.
+    fs::remove_file(root.join("packet.toml")).unwrap();
+    fs::write(root.join("packet.toml"), MANIFEST).unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let args = ["packet", "plan", "packet.toml", "out"];
+    let result = packet_report(komizo(root, &args), true);
+    assert_eq!(result["result"]["state"], "inputs_present");
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(!root.join("filter-called").exists());
+
+    fs::write(
+        root.join("application.toml"),
+        format!("{APPLICATION}\n# changed\n"),
+    )
+    .unwrap();
+    let result = packet_report(komizo(root, &args), false);
+    assert_eq!(result["error"]["code"], "invalid_checkout");
+    git(root, &["add", "application.toml"]);
+    let result = packet_report(komizo(root, &args), false);
+    assert_eq!(result["error"]["code"], "invalid_checkout");
+    assert!(!root.join("filter-called").exists());
+}
+
+#[test]
+fn packet_preflight_refuses_unsafe_paths_and_reports_the_preview_instance() {
+    let checkout = checkout(MANIFEST);
+    let root = checkout.path();
+    let result = packet_report(
+        komizo(root, &["packet", "plan", "packet.toml", "../out"]),
+        false,
+    );
+    assert_eq!(result["error"]["code"], "invalid_output");
+    std::os::unix::fs::symlink("/outside", root.join("alias")).unwrap();
+    let result = packet_report(
+        komizo(root, &["packet", "plan", "packet.toml", "alias/out"]),
+        false,
+    );
+    assert_eq!(result["error"]["code"], "invalid_output");
+
+    fs::write(
+        root.join("application.toml"),
+        APPLICATION.replace("fixture.example", "{instance}.preview.example"),
+    )
+    .unwrap();
+    git(root, &["add", "application.toml"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Record preview declaration",
+        ],
+    );
+    let result = packet_report(
+        komizo(
+            root,
+            &[
+                "packet",
+                "plan",
+                "packet.toml",
+                "out",
+                "--preview-instance",
+                "pr-42",
+            ],
+        ),
+        true,
+    );
+    assert_eq!(
+        result["result"]["intent"],
+        json!({"kind": "preview", "preview_instance": "pr-42"})
+    );
+    assert!(
+        result["result"]["next_argv"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("pr-42"))
+    );
+    assert!(!root.join("out").exists());
+}
+
+#[test]
+fn packet_json_build_and_verify_report_exact_digests_and_safe_errors() {
+    let checkout = checkout(MANIFEST);
+    let root = checkout.path();
+    let build = packet_report(
+        komizo(
+            root,
+            &["packet", "build", "packet.toml", "out", "--format", "json"],
+        ),
+        true,
+    );
+    let revision = git(root, &["rev-parse", "HEAD"]);
+    let args = [
+        "packet",
+        "verify",
+        "out",
+        revision.trim(),
+        "--format",
+        "json",
+    ];
+    let verify = packet_report(komizo(root, &args), true);
+    for (field, file) in [
+        ("release_digest", "release.json"),
+        ("inventory_digest", "inventory.json"),
+    ] {
+        let digest = document_digest(&fs::read(root.join("out").join(file)).unwrap());
+        assert_eq!(build["result"][field], digest);
+        assert_eq!(verify["result"][field], digest);
+    }
+    assert_eq!(verify["result"]["source_revision"], revision.trim());
+    fs::write(
+        root.join("out/inventory.json"),
+        "private diagnostic fixture",
+    )
+    .unwrap();
+    let result = packet_report(komizo(root, &args), false);
+    assert_eq!(result["error"]["code"], "verification_failed");
+    assert!(!result.to_string().contains("private diagnostic fixture"));
+    let result = packet_report(
+        komizo(
+            root,
+            &["packet", "build", "packet.toml", "out", "--format", "json"],
+        ),
+        false,
+    );
+    assert_eq!(result["error"]["code"], "invalid_output");
+    let result: Value = serde_json::from_str(&success(komizo(root, &["capabilities"]))).unwrap();
+    assert_eq!(result["packet"]["plan"]["local_only"], true);
+}

@@ -10,7 +10,11 @@ from release_packet import COMMIT, document, read
 
 
 WORKFLOW = 'deploy-packet.yml'
-PROVIDER = 'nicodes/komizo/.github/workflows/' + WORKFLOW
+PROVIDER_ROOT = 'nicodes/komizo/.github/workflows/'
+PROVIDER = PROVIDER_ROOT + WORKFLOW
+PACKET_WORKFLOWS = frozenset({WORKFLOW, 'attest-packet-private.yml', 'publish-packet.yml',
+                             'dispatch-packet-preview.yml', 'operations-packet.yml',
+                             'preview-packet-effects.yml', 'publish-preview-packet.yml'})
 
 
 def adapter(metadata):
@@ -18,8 +22,11 @@ def adapter(metadata):
     if not isinstance(workflows, list):
         raise ValueError('activation has an invalid reusable workflow list')
     workflow_records = [row for row in workflows if isinstance(row, dict) and isinstance(row.get('path'), str)]
-    if any(row['path'].startswith('nicodes/komizo-actions/') for row in workflow_records):
-        raise ValueError('activation references a retired Komizo workflow provider')
+    for row in workflow_records:
+        path = row['path'].partition('@')[0]
+        if any(path.endswith('/.github/workflows/' + name) and path != PROVIDER_ROOT + name
+               for name in PACKET_WORKFLOWS):
+            raise ValueError('activation references an unapproved packet workflow provider')
     references = [row for row in workflow_records
                   if row['path'].partition('@')[0].endswith('/.github/workflows/' + WORKFLOW)]
     if not references:

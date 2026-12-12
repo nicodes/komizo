@@ -121,7 +121,7 @@ class PacketPublicationTest(unittest.TestCase):
         import packet_activation
 
         sha = 'a' * 40
-        old = 'nicodes/komizo-actions/.github/workflows/deploy-packet.yml@' + sha
+        unapproved = 'example/elsewhere/.github/workflows/deploy-packet.yml@' + sha
         new = 'nicodes/komizo/.github/workflows/deploy-packet.yml@' + sha
         self.assertEqual(packet_activation.adapter({'referenced_workflows': [{'path': new, 'sha': sha}]}), sha)
         self.assertIsNone(packet_activation.adapter({'referenced_workflows': []}))
@@ -129,14 +129,14 @@ class PacketPublicationTest(unittest.TestCase):
             {'path': 'example/elsewhere/.github/workflows/other.yml@' + sha, 'sha': sha}]}))
         for rows in ([{'path': new, 'sha': sha}, {'path': new, 'sha': sha}],
                      [{'path': new, 'sha': 'b' * 40}], [{'path': new, 'sha': 'not-a-commit'}],
-                     [{'path': 'example/elsewhere/.github/workflows/deploy-packet.yml@' + sha, 'sha': sha}],
                      [{'path': packet_activation.PROVIDER, 'sha': sha}]):
             with self.assertRaisesRegex(ValueError, 'one exact immutable delivery adapter'):
                 packet_activation.adapter({'referenced_workflows': rows})
-        for rows in ([{'path': old, 'sha': sha}], [{'path': old, 'sha': sha}, {'path': new, 'sha': sha}],
-                     [{'path': 'nicodes/komizo-actions/.github/workflows/publish-packet.yml@' + sha, 'sha': sha}]):
+        for rows in ([{'path': unapproved, 'sha': sha}],
+                     [{'path': unapproved, 'sha': sha}, {'path': new, 'sha': sha}],
+                     [{'path': 'example/elsewhere/.github/workflows/publish-packet.yml@' + sha, 'sha': sha}]):
             run = {'referenced_workflows': rows}
-            with self.assertRaisesRegex(ValueError, 'retired Komizo workflow provider'):
+            with self.assertRaisesRegex(ValueError, 'unapproved packet workflow provider'):
                 packet_activation.resolve({'repository': 'example/fixture'}, {'run_id': 1}, {}, self.fail,
                                           lambda _: run)
 
