@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: caa5ab10ebf7ac973497fe07b50905a030e3dda89ced1e94cad2c4b2d78bb088 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 562210095aaa2791e184f00c272e921ab8ea4a1d68203410974b56547469653e -->
 
 # komizo
 
@@ -83,7 +83,7 @@ Use any build system. Run from a clean GitHub checkout with Git. GitHub Actions 
 
 Set `version = 1` and `application` to the committed native Komizo declaration. Remove the `[renderer]` table from existing manifests when upgrading to integrated release validation. The build takes this committed manifest and a fresh output directory after the application outputs are ready.
 
-In `files`, map `static/<name>.tar.gz` to an exported directory and `images/<name>.oci.tar` to an OCI archive. Map each name to its registry path in `repositories`. Give each static member a `static_limits` entry with `max_bytes`, `max_file_bytes`, and `max_files`. The packet carries the native release descriptor and an inventory covering every payload and the renderer identity.
+In `files`, map `static/<name>.tar.gz` to an exported directory and `images/<name>.oci.tar` to an OCI archive. Map each name to its registry path in `repositories`. Give each static member a `static_limits` entry with `max_bytes`, `max_file_bytes`, and `max_files`. The packet carries the native release descriptor and an inventory covering every payload and the validation receipt.
 
 For stateful delivery, set `stateful_contract_source` to a committed TOML declaration. Each migration includes its repository-relative `source_path` and SHA-256. Komizo checks the declaration and migration bytes against the exact commit and adds that commit to the packet contract. When the packet also names an existing generated `stateful_contract` JSON file, both representations must produce the same contract.
 
