@@ -5,10 +5,14 @@ use std::time::{Duration, Instant};
 
 const LIMIT: u64 = 1 << 20;
 
-pub(super) fn bounded(
-    command: &mut Command,
-    timeout: Duration,
-) -> Result<String, Box<dyn std::error::Error>> {
+pub(super) fn command(command: &mut Command) -> Result<String, Box<dyn std::error::Error>> {
+    bounded(
+        command.env("GH_PROMPT_DISABLED", "1"),
+        Duration::from_secs(90),
+    )
+}
+
+fn bounded(command: &mut Command, timeout: Duration) -> Result<String, Box<dyn std::error::Error>> {
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
     let mut child = command

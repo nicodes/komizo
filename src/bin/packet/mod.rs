@@ -2,10 +2,12 @@
 mod oci;
 mod process_output;
 mod regular_file;
-mod renderer;
 mod serving;
 mod static_files;
 
+use komizo::deployment::{
+    Artifact, VERSION, canonical as canonical_bytes, document_digest, read_release,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,12 +22,6 @@ use std::process::Command;
 
 fn parse_toml(path: &str, input: &str) -> Result<toml::Value> {
     toml::from_str(input).map_err(|err| format!("{path}: {err}").into())
-}
-
-fn canonical_bytes(value: &Value) -> Result<Vec<u8>> {
-    let mut sorted = value.clone();
-    sorted.sort_all_objects();
-    Ok(serde_json::to_vec(&sorted)?)
 }
 
 fn checkout_path(root: &Path, name: &str) -> Result<PathBuf> {
@@ -62,7 +58,9 @@ const DOCUMENT_BYTES: u64 = 4 << 20;
 const STATIC_BYTES: u64 = 8 << 30;
 const IMAGE_BYTES: u64 = 2 << 30;
 const MEMBERS: usize = 96;
-const RENDERER_RECEIPT: &str = "metadata/renderer.json";
+const VALIDATION_RECEIPT: &str = "metadata/validation.json";
+const LEGACY_RENDERER_RECEIPT: &str = "metadata/renderer.json";
+const KOMIZO_REPOSITORY: &str = "nicodes/komizo";
 const RELEASE: &str = "release.json";
 const INVENTORY: &str = "inventory.json";
 
@@ -71,7 +69,6 @@ const INVENTORY: &str = "inventory.json";
 struct Manifest {
     version: u32,
     application: String,
-    renderer: renderer::Pin,
     files: BTreeMap<String, String>,
     repositories: BTreeMap<String, String>,
     #[serde(default)]
@@ -80,6 +77,14 @@ struct Manifest {
     serving: BTreeMap<String, String>,
     stateful_contract: Option<String>,
     stateful_contract_source: Option<String>,
+}
+
+fn read_manifest(path: &str, bytes: &[u8]) -> Result<Manifest> {
+    let document = parse_toml(path, std::str::from_utf8(bytes)?)?;
+    if document.get("renderer").is_some() {
+        return Err("Remove the [renderer] pin from the packet manifest. Komizo validates releases with its integrated renderer.".into());
+    }
+    Ok(document.try_into()?)
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -147,8 +152,7 @@ fn build(
 ) -> Result<()> {
     let revision = git(root, &["rev-parse", "HEAD"])?;
     let manifest_bytes = tracked_bytes(root, &revision, manifest_path, DOCUMENT_BYTES)?;
-    let manifest: Manifest =
-        parse_toml(manifest_path, std::str::from_utf8(&manifest_bytes)?)?.try_into()?;
+    let manifest = read_manifest(manifest_path, &manifest_bytes)?;
     if manifest.version != 1 || manifest.files.len() > MEMBERS - 2 {
         return Err("Expected a version 1 manifest with a bounded file list".into());
     }
@@ -163,7 +167,10 @@ fn build(
     let path = directory.path();
     let mut files = BTreeMap::new();
     for (name, input) in &manifest.files {
-        if matches!(name.as_str(), RELEASE | RENDERER_RECEIPT) {
+        if matches!(
+            name.as_str(),
+            RELEASE | VALIDATION_RECEIPT | LEGACY_RENDERER_RECEIPT
+        ) {
             return Err("Packet files cannot override generated records".into());
         }
         let kind = member_kind(name)?;
@@ -181,26 +188,24 @@ fn build(
         }
         files.insert(name.clone(), record(&target, kind)?);
     }
-    let release = descriptor(root, path, &manifest, &source, &files, instance)?;
-    let binary = renderer::fetch(&manifest.renderer)?;
+    let descriptor = descriptor(root, path, &manifest, &source, &files, instance)?;
+    let release = read_release(&canonical_bytes(&descriptor)?)?;
     let release_path = path.join(RELEASE);
     // Keep the exact descriptor accepted by the host and the publication adapter.
-    let canonical = canonical_bytes(&release)?;
-    fs::write(&release_path, &canonical)?;
-    let digest = document_digest(&canonical);
-    renderer::validate(binary.path(), &release_path, &digest)?;
+    fs::write(&release_path, &release.canonical)?;
     fs::create_dir_all(path.join("metadata"))?;
     fs::write(
-        path.join(RENDERER_RECEIPT),
-        canonical_bytes(
-            &json!({"version": 1, "renderer": binary.receipt, "release_digest": digest,
-            "komizo": {"version": option_env!("KOMIZO_VERSION")}}),
-        )?,
+        path.join(VALIDATION_RECEIPT),
+        canonical_bytes(&json!({
+            "version": 1,
+            "release_digest": release.digest,
+            "komizo": {"repository": KOMIZO_REPOSITORY, "version": VERSION},
+        }))?,
     )?;
     files.insert(RELEASE.to_owned(), record(&release_path, Kind::Release)?);
     files.insert(
-        RENDERER_RECEIPT.to_owned(),
-        record(&path.join(RENDERER_RECEIPT), Kind::Metadata)?,
+        VALIDATION_RECEIPT.to_owned(),
+        record(&path.join(VALIDATION_RECEIPT), Kind::Metadata)?,
     );
     fs::write(
         path.join(INVENTORY),
@@ -221,9 +226,12 @@ fn verify(path: &Path, source: &str) -> Result<String> {
     }
     let inventory_raw = read(&path.join(INVENTORY), DOCUMENT_BYTES)?;
     let inventory: Inventory = serde_json::from_slice(&inventory_raw)?;
+    if inventory.files.contains_key(LEGACY_RENDERER_RECEIPT) {
+        return Err("Legacy renderer receipts require the packet's original Komizo tools".into());
+    }
     if inventory.version != 1
         || !(2..=MEMBERS).contains(&inventory.files.len())
-        || ![RELEASE, RENDERER_RECEIPT]
+        || ![RELEASE, VALIDATION_RECEIPT]
             .iter()
             .all(|name| inventory.files.contains_key(*name))
         || serde_json::to_vec(&inventory)? != inventory_raw
@@ -247,30 +255,23 @@ fn verify(path: &Path, source: &str) -> Result<String> {
             return Err(format!("Packet file differs from its inventory: {name}").into());
         }
     }
-    let release_raw = read(&path.join(RELEASE), DOCUMENT_BYTES)?;
-    let release = komizo::strict::value(&release_raw, komizo::strict::RELEASE_MAX_BYTES)?;
-    if release["kind"] != "komizo.release"
-        || release["version"] != 1
-        || release["source"]["revision"] != source
-        || canonical_bytes(&release)? != release_raw
-    {
+    let release_raw = read(
+        &path.join(RELEASE),
+        komizo::strict::RELEASE_MAX_BYTES as u64,
+    )?;
+    let document = read_release(&release_raw)?;
+    let release = document.release;
+    if release.source.revision != source || document.canonical != release_raw {
         return Err("Packet release has the wrong source or is not canonical".into());
     }
-    let digest = document_digest(&release_raw);
-    let renderer_raw = read(&path.join(RENDERER_RECEIPT), DOCUMENT_BYTES)?;
-    let receipt: Value = serde_json::from_slice(&renderer_raw)?;
-    if receipt["version"] != 1 || receipt["release_digest"] != digest {
-        return Err("Renderer receipt differs from the packet release".into());
-    }
-    let artifacts = release["artifacts"]
-        .as_object()
-        .ok_or("Missing release artifacts")?;
+    verify_validation_receipt(path, &document.digest)?;
+
+    let release_source = serde_json::to_value(&release.source)?;
     let mut expected_payloads = BTreeSet::new();
-    for (name, artifact) in artifacts {
-        let (member, kind) = match artifact["kind"].as_str() {
-            Some("image") => (format!("images/{name}.oci.tar"), Kind::Image),
-            Some("archive") => (format!("static/{name}.tar.gz"), Kind::Static),
-            _ => return Err("Unknown Komizo artifact kind".into()),
+    for (name, artifact) in &release.artifacts {
+        let (member, kind) = match artifact {
+            Artifact::Image { .. } => (format!("images/{name}.oci.tar"), Kind::Image),
+            Artifact::Archive { .. } => (format!("static/{name}.tar.gz"), Kind::Static),
         };
         if member_kind(&member)? != kind {
             return Err("Unexpected artifact member".into());
@@ -279,20 +280,22 @@ fn verify(path: &Path, source: &str) -> Result<String> {
             .files
             .get(&member)
             .ok_or("Missing release artifact")?;
-        if kind == Kind::Static
-            && (artifact["digest"] != format!("sha256:{}", entry.sha256)
-                || artifact["size_bytes"] != entry.size)
-        {
-            return Err("Static archive differs from its release descriptor".into());
-        }
-        if kind == Kind::Image {
-            let repository = artifact["reference"]
-                .as_str()
-                .and_then(|reference| reference.split_once('@'))
-                .map(|(repository, _)| repository)
-                .ok_or("Image artifact needs a registry repository")?;
-            if oci::descriptor(&path.join(&member), repository, &release["source"])? != *artifact {
-                return Err("OCI image differs from its release descriptor".into());
+        match artifact {
+            Artifact::Archive {
+                digest, size_bytes, ..
+            } => {
+                if *digest != format!("sha256:{}", entry.sha256) || *size_bytes != entry.size {
+                    return Err("Static archive differs from its release descriptor".into());
+                }
+            }
+            Artifact::Image { reference, .. } => {
+                let (repository, _) = reference
+                    .split_once('@')
+                    .ok_or("Image artifact needs a registry repository")?;
+                let observed = oci::descriptor(&path.join(&member), repository, &release_source)?;
+                if observed != serde_json::to_value(artifact)? {
+                    return Err("OCI image differs from its release descriptor".into());
+                }
             }
         }
         expected_payloads.insert(member);
@@ -307,7 +310,39 @@ fn verify(path: &Path, source: &str) -> Result<String> {
     if expected_payloads != payloads {
         return Err("Packet payloads differ from the release artifact closure".into());
     }
-    Ok(digest)
+    Ok(document.digest)
+}
+
+fn verify_validation_receipt(path: &Path, release_digest: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Validator {
+        repository: String,
+        version: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Validation {
+        version: u32,
+        release_digest: String,
+        komizo: Validator,
+    }
+
+    let raw = read(&path.join(VALIDATION_RECEIPT), DOCUMENT_BYTES)?;
+    let receipt: Validation = komizo::strict::decode(&raw, DOCUMENT_BYTES as usize)
+        .map_err(|_| "Invalid Komizo validation receipt")?;
+    if receipt.version != 1
+        || receipt.release_digest != release_digest
+        || receipt.komizo.repository != KOMIZO_REPOSITORY
+        || receipt.komizo.version.trim().is_empty()
+    {
+        return Err(
+            "Komizo validation receipt differs from the packet release or validator identity"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn source(root: &Path, revision: &str) -> Result<Value> {
@@ -327,7 +362,7 @@ fn source(root: &Path, revision: &str) -> Result<Value> {
         }
         env::var("GITHUB_REPOSITORY_ID")?
     } else {
-        renderer::command(Command::new("gh").args([
+        process_output::command(Command::new("gh").args([
             "api",
             &format!("repos/{repository}"),
             "--jq",
@@ -351,7 +386,7 @@ fn require_clean_checkout(root: &Path, revision: &str) -> Result<()> {
 }
 
 fn git(root: &Path, args: &[&str]) -> Result<String> {
-    renderer::command(Command::new("git").current_dir(root).args(args))
+    process_output::command(Command::new("git").current_dir(root).args(args))
 }
 
 fn member_kind(name: &str) -> Result<Kind> {
@@ -471,10 +506,6 @@ fn hex(value: &str, size: usize) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn document_digest(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
 fn descriptor(
@@ -924,13 +955,20 @@ mod tests {
         let archive = static_descriptor("ghcr.io/example/test-web", &payload).unwrap();
         let release = json!({"kind":"komizo.release", "version":1,
             "source":{"repository":"example/test", "repository_id":"123", "revision":revision},
-            "application":"test", "workload":{}, "artifacts":{"web":archive}});
+            "application":"test", "workload":{"assets":{"web":{"artifact":"web","serving":{}}},
+                "routes":[{"host":"fixture.example","path":"/","target":{"kind":"asset","name":"web"}}]},
+            "artifacts":{"web":archive}});
         let raw = canonical_bytes(&release).unwrap();
         let digest = document_digest(&raw);
         fs::write(path.join(RELEASE), raw).unwrap();
         fs::write(
-            path.join(RENDERER_RECEIPT),
-            serde_json::to_vec(&json!({"version":1,"release_digest":digest})).unwrap(),
+            path.join(VALIDATION_RECEIPT),
+            canonical_bytes(&json!({
+                "version": 1,
+                "release_digest": digest,
+                "komizo": {"repository": KOMIZO_REPOSITORY, "version": VERSION},
+            }))
+            .unwrap(),
         )
         .unwrap();
         let inventory = Inventory {
@@ -941,8 +979,8 @@ mod tests {
                     record(&path.join(RELEASE), Kind::Release).unwrap(),
                 ),
                 (
-                    RENDERER_RECEIPT.to_owned(),
-                    record(&path.join(RENDERER_RECEIPT), Kind::Metadata).unwrap(),
+                    VALIDATION_RECEIPT.to_owned(),
+                    record(&path.join(VALIDATION_RECEIPT), Kind::Metadata).unwrap(),
                 ),
                 ("static/web.tar.gz".to_owned(), payload),
             ]),

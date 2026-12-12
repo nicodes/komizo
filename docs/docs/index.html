@@ -83,7 +83,7 @@ komizo logs --host server.example --application mailroom --service migrate</code
       application: mailroom
       publication-artifact-id: ${{ needs.publish.outputs.publication-artifact-id }}
     secrets:
-      KOMIZO_DEPLOY_KEY: ${{ secrets.KOMIZO_DEPLOY_KEY }}</code></pre></div><p>Production uses <code>attest-packet-private.yml</code> (private repositories), <code>publish-packet.yml</code>, <code>deploy-packet.yml</code> and <code>operations-packet.yml</code>. Previews use <code>dispatch-packet-preview.yml</code>, <code>publish-preview-packet.yml</code> and <code>preview-packet-effects.yml</code>. <code>notify.yml</code> sends the Discord notification. The standalone actions <code>actions/connect</code>, <code>actions/deploy</code>, <code>actions/run-task</code>, <code>actions/health-check</code> and <code>actions/notify-discord</code> cover single steps.</p><p>The same workflows remain available from <code>nicodes/komizo-actions</code> while applications move. Use the location your host operator has admitted.</p>
+      KOMIZO_DEPLOY_KEY: ${{ secrets.KOMIZO_DEPLOY_KEY }}</code></pre></div><p>Production uses <code>attest-packet-private.yml</code> (private repositories), <code>publish-packet.yml</code>, <code>deploy-packet.yml</code> and <code>operations-packet.yml</code>. Previews use <code>dispatch-packet-preview.yml</code>, <code>publish-preview-packet.yml</code> and <code>preview-packet-effects.yml</code>. <code>notify.yml</code> sends the Discord notification. The standalone actions <code>actions/connect</code>, <code>actions/deploy</code>, <code>actions/run-task</code>, <code>actions/health-check</code> and <code>actions/notify-discord</code> cover single steps.</p>
 </section>
 </div>
 </section>

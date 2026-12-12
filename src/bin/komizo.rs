@@ -14,7 +14,13 @@ fn main() {
         print!("{}", komizo::deployment::operator::USAGE);
         return;
     }
-    if let Err(error) = komizo::deployment::operator::run(&args, &mut std::io::stdout()) {
+    let mut output = std::io::stdout();
+    let result = if matches!(args[0].as_str(), "release" | "application") {
+        komizo::deployment::commands::offline(&args, &mut output)
+    } else {
+        komizo::deployment::operator::run(&args, &mut output)
+    };
+    if let Err(error) = result {
         eprintln!("komizo: {error}");
         std::process::exit(1);
     }

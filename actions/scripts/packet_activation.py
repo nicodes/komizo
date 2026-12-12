@@ -11,20 +11,22 @@ from release_packet import COMMIT, document, read
 
 WORKFLOW = 'deploy-packet.yml'
 PROVIDER = 'nicodes/komizo/.github/workflows/' + WORKFLOW
-# Earlier deliveries ran this adapter from its previous repository; keep them readable.
-PROVIDERS = ('nicodes/komizo-actions/.github/workflows/' + WORKFLOW, PROVIDER)
 
 
 def adapter(metadata):
     workflows = metadata.get('referenced_workflows', [])
     if not isinstance(workflows, list):
         raise ValueError('activation has an invalid reusable workflow list')
-    references = [row for row in workflows if isinstance(row, dict) and isinstance(row.get('path'), str)
-                  and any(row['path'].startswith(provider + '@') for provider in PROVIDERS)]
+    workflow_records = [row for row in workflows if isinstance(row, dict) and isinstance(row.get('path'), str)]
+    if any(row['path'].startswith('nicodes/komizo-actions/') for row in workflow_records):
+        raise ValueError('activation references a retired Komizo workflow provider')
+    references = [row for row in workflow_records
+                  if row['path'].partition('@')[0].endswith('/.github/workflows/' + WORKFLOW)]
     if not references:
         return None
-    if (len(references) != 1 or not COMMIT.fullmatch(references[0].get('sha', ''))
-            or references[0]['path'] not in {provider + '@' + references[0]['sha'] for provider in PROVIDERS}):
+    if (len(references) != 1 or not isinstance(references[0].get('sha'), str)
+            or not COMMIT.fullmatch(references[0]['sha'])
+            or references[0]['path'] != PROVIDER + '@' + references[0]['sha']):
         raise ValueError('packet activation requires one exact immutable delivery adapter')
     return references[0]['sha']
 

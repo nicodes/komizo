@@ -67,18 +67,21 @@ Policy types and finite constraints are defined in [the deployment model](src/de
 A canonical `komizo.release` descriptor binds the source repository and revision, immutable artifact inventory, workload and optional stateful compatibility contract. Its SHA256 is the release identity. Source revision, release digest, application instance and operation ID are separate facts.
 
 ```sh
-komizo-box application validate deploy/application.toml
-komizo-box release validate release.json
+komizo application validate deploy/application.toml
+komizo release validate release.json
+komizo release render release.json --assets-root /var/lib/komizo-assets
 komizo-box policy validate policy.json release.json --instance production
 ```
+
+Rendering prints the native Caddy configuration. Use `--http` for a local HTTP fixture, and `--upstreams FILE` to supply the service upstream map when rendering proxy routes.
 
 Policy validation reads only the explicitly supplied local documents. It checks the workload against host grants and limits without reading secret files or changing the host.
 
 ### Build and verify a packet
 
-Use any build system. Run from a clean GitHub checkout on Linux x86_64 or arm64 with Git and an authenticated GitHub CLI that supports attestation verification. For a preview, append `--preview-instance pr-123` to the build command.
+Use any build system. Run from a clean GitHub checkout with Git. GitHub Actions supplies the source repository ID. Outside Actions, the GitHub CLI looks it up from the checkout’s `origin`. For a preview, append `--preview-instance pr-123` to the build command.
 
-Build the application's outputs first. `komizo packet build` takes a committed TOML manifest and a fresh output directory. Set `version = 1`, `application` to the committed native Komizo declaration, and `renderer` to a released `tag`, `source` commit, and `sha256` table keyed by `x86_64` or `arm64`. Komizo verifies the renderer's checksum and release attestation on Linux.
+Build the application's outputs first. `komizo packet build` takes a committed TOML manifest and a fresh output directory. Set `version = 1` and `application` to the committed native Komizo declaration. Remove the `[renderer]` table from existing manifests when upgrading to integrated release validation.
 
 In `files`, map `static/<name>.tar.gz` to an exported directory and `images/<name>.oci.tar` to an OCI archive. Map each name to its registry path in `repositories`. Give each static member a `static_limits` entry with `max_bytes`, `max_file_bytes`, and `max_files`. The packet carries the native release descriptor and an inventory covering every payload and the renderer identity.
 
@@ -91,7 +94,7 @@ komizo packet build deploy/packet.toml .artifacts/delivery
 komizo packet verify .artifacts/delivery "$(git rev-parse HEAD)"
 ```
 
-`verify` checks packet contents and source binding locally. The deployment workflow verifies the inventory's attestation before publication.
+The client uses the host release validator to build and verify packets locally. The packet records the Komizo client version and canonical release digest in `metadata/validation.json`. Use the pinned tools from the original build when verifying a retained packet from an earlier format. The deployment workflow verifies the inventory's attestation before publication.
 
 The [delivery workflows and actions](#delivery-workflows-and-actions) in this repository submit bounded requests and fresh audience-bound GitHub proofs. The host independently checks the approved repository, workflow, source, action and artifact family before accepting effects. Owner-authorized applications use the separately authenticated local owner authority.
 
@@ -132,7 +135,6 @@ jobs:
 
 Clone the repository and run `mise run setup` and `mise run test` to exercise the workflows' scripts and actions under `actions/`. Their unit tests run with the rest of the `test:unit` task.
 
-The same workflows and actions remain available from `nicodes/komizo-actions` while applications move. Use the location your host operator has admitted.
 
 ## State, secrets and recovery
 

@@ -22,6 +22,7 @@ CONFIG = 'application/vnd.oci.image.config.v1+json'
 LAYER_TYPES = {'application/vnd.oci.image.layer.v1.tar', 'application/vnd.oci.image.layer.v1.tar+gzip'}
 MAX_METADATA = 1 << 20
 MAX_IMAGE = 2 << 30
+VALIDATION_RECEIPT = 'metadata/validation.json'
 
 
 def require_context(environment, *, preview=False):
@@ -66,10 +67,18 @@ def admit(path, application, environment, capture=subprocess.check_output, priva
     packet = Packet(path, application=application, environment=packet_environment)
     if preview is not None:
         packet_preview.require_registry(packet.descriptor, registry_paths)
-    renderer = document(packet.root / 'metadata/renderer.json')
-    if (renderer.get('version') != 1 or renderer.get('release_digest') != packet.release_digest
-            or renderer.get('renderer', {}).get('repository') != 'nicodes/komizo'):
-        raise ValueError('packet lacks its approved native renderer receipt')
+    if VALIDATION_RECEIPT not in packet.files or 'metadata/renderer.json' in packet.files:
+        raise ValueError('packet requires its inventoried Komizo validation receipt')
+    validation = document(packet.root / VALIDATION_RECEIPT)
+    if (not isinstance(validation, dict) or set(validation) != {'version', 'release_digest', 'komizo'}
+            or type(validation['version']) is not int or validation['version'] != 1
+            or validation['release_digest'] != packet.release_digest):
+        raise ValueError('Komizo validation receipt differs from the packet release')
+    validator = validation['komizo']
+    if (not isinstance(validator, dict) or set(validator) != {'repository', 'version'}
+            or validator['repository'] != 'nicodes/komizo'
+            or not isinstance(validator['version'], str) or not validator['version'].strip()):
+        raise ValueError('Komizo validation receipt has an invalid validator identity')
     if private_proof is not None:
         admit_private(packet, environment, *private_proof)
     else:
