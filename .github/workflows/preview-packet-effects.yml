@@ -2,6 +2,10 @@ name: Preview packet effects
 on:
   workflow_call:
     inputs:
+      runner:
+        description: Trusted runner label selected by the caller
+        type: string
+        default: ubuntu-24.04
       komizo-ref:
         description: Immutable nicodes/komizo revision used by the caller
         required: true
@@ -64,7 +68,7 @@ jobs:
   apply:
     name: Apply preview packet
     if: github.ref == 'refs/heads/main' && (github.event_name == 'issue_comment' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     environment: ${{ inputs.environment }}
     permissions:

@@ -15,6 +15,42 @@ path = ".github/workflows/notify.yml"
 job = "notify"
 reason = "Reusable delivery workflow. The caller selects the notification runner through a workflow_call input."
 
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/deploy-packet.yml"
+job = "deliver"
+reason = "Reusable delivery workflow. The caller selects a trusted runner through a workflow_call input."
+
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/dispatch-packet-preview.yml"
+job = "dispatch"
+reason = "Reusable delivery workflow. The caller selects a trusted runner through a workflow_call input."
+
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/operations-packet.yml"
+job = "backup"
+reason = "Reusable delivery workflow. The caller selects a trusted runner through a workflow_call input."
+
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/preview-packet-effects.yml"
+job = "apply"
+reason = "Reusable delivery workflow. The caller selects a trusted runner through a workflow_call input."
+
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/publish-packet.yml"
+job = "publish"
+reason = "Reusable delivery workflow. The caller selects a trusted runner through a workflow_call input."
+
+[[check.allow]]
+rule = "C-RUNNERS"
+path = ".github/workflows/publish-preview-packet.yml"
+job = "publish"
+reason = "Reusable delivery workflow. The caller selects a trusted runner through a workflow_call input."
+
 [project]
 name = "Komizo"
 kind = "foundation"
