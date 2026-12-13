@@ -152,7 +152,7 @@ def validate_manifest(value, expected_project=None, expected_revision=None):
         raise ValueError('PostgreSQL recovery requires an immutable engine reference')
     if not isinstance(engine['image_id'], str) or not re.fullmatch(r'sha256:[a-f0-9]{64}', engine['image_id']):
         raise ValueError('invalid PostgreSQL engine image identity')
-    if type(engine['major']) is not int or engine['major'] != 18:
+    if type(engine['major']) is not int or engine['major'] not in {17, 18}:
         raise ValueError('unsupported PostgreSQL recovery major version')
     # A renamed application may retain its database roles. The authenticated
     # manifest declares that namespace explicitly; omission preserves the
@@ -282,7 +282,7 @@ def package_capture(capture, destination, metadata):
     manifest = validate_manifest({**metadata, 'format': FORMAT, 'database': report['database'],
                                   'capture': {key: report[key] for key in ['snapshot_id', 'reclamation_fenced', 'completed_at']},
                                   'files': report['files']})
-    if manifest['engine']['major'] != report['major']:
+    if type(report['major']) is not int or manifest['engine']['major'] != report['major']:
         raise ValueError('capture and recovery engine major differ')
     source = capture.resolve(strict=True)
     target = destination.parent.resolve(strict=True)/destination.name
