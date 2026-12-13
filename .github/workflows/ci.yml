@@ -38,12 +38,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - id: 1-Linux-x86_64
-            runner: ubuntu-24.04
-            platform: Linux
-            arch: x86_64
-            target: x86_64-unknown-linux-musl
-            timeout_minutes: 60
           - id: 1-Linux-arm64
             runner: ubuntu-24.04-arm
             platform: Linux
@@ -66,7 +60,7 @@ jobs:
     timeout-minutes: ${{ matrix.timeout_minutes }}
     permissions:
       contents: read
-    steps:
+    steps: &native-steps
       - uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
@@ -97,6 +91,7 @@ jobs:
           printf 'tree=%s\n' "$(git show -s --format=%T HEAD)" >> "$GITHUB_OUTPUT"
       - uses: ./.akros
       - uses: ./.github/actions/build-native
+        id: native
         with:
           target: ${{ matrix.target }}
           platform: ${{ matrix.platform }}
@@ -109,10 +104,34 @@ jobs:
           set -euo pipefail
           test "$(git show -s --format=%T HEAD)" = "$AKROS_TREE"
           git diff --quiet HEAD --
+      - name: Record the successful native attempt
+        id: native-attempt
+        run: printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+  build-test-linux-x86-64:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Build and test (Linux-x86_64)
+    if: github.event.pull_request.draft != true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: 1-Linux-x86_64
+            runner: ubuntu-24.04
+            platform: Linux
+            arch: x86_64
+            target: x86_64-unknown-linux-musl
+            timeout_minutes: 60
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    permissions:
+      contents: read
+    outputs:
+      artifact-id: ${{ steps.native.outputs.artifact-id }}
+      attempt: ${{ steps.native-attempt.outputs.attempt }}
+    steps: *native-steps
   build-test-host:
     name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Build and test (integration)
     if: github.event.pull_request.draft != true
-    needs: build-test
+    needs: build-test-linux-x86-64
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     permissions:
@@ -122,6 +141,14 @@ jobs:
         with:
           fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
           persist-credentials: false
+      - name: Confirm the native handoff belongs to this attempt
+        env:
+          NATIVE_ATTEMPT: ${{ needs.build-test-linux-x86-64.outputs.attempt }}
+          NATIVE_ARTIFACT_ID: ${{ needs.build-test-linux-x86-64.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          test "$NATIVE_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          [[ "$NATIVE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
       - name: Confirm dispatched source
         if: github.event_name == 'workflow_dispatch' && inputs.source != ''
         env:
@@ -150,7 +177,7 @@ jobs:
       - uses: ./.github/actions/host-tools
       - uses: actions/download-artifact@v8
         with:
-          name: native-Linux_x86_64
+          artifact-ids: ${{ needs.build-test-linux-x86-64.outputs.artifact-id }}
           path: .artifacts/incoming-native
       - name: Verify the exact tested native handoff
         run: python3 -I -B tests/support/native_handoff.py restore-host dev .artifacts/incoming-native
