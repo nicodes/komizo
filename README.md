@@ -166,6 +166,8 @@ This repository publishes the reusable GitHub workflows and composite actions th
 | `nicodes/komizo/actions/health-check@SHA` | Run caller-owned HTTPS health assertions. |
 | `nicodes/komizo/actions/notify-discord@SHA` | Send a Discord notification whatever the deployment outcome. |
 
+The packet publication, deployment, backup, preview dispatch, preview publication and preview effects workflows accept an optional `runner` string. The default is `ubuntu-24.04`. Set the label as a literal in the reviewed caller workflow, under `with`. Choose a runner trusted with the job's credentials, package permissions and protected environment access. The private packet attestation workflow always uses a GitHub-hosted runner.
+
 ```yaml
 jobs:
   deploy:
