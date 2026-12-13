@@ -129,7 +129,9 @@ jobs:
       attempt: ${{ steps.native-attempt.outputs.attempt }}
     steps: *native-steps
   build-test-host:
-    name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Build and test (integration)
+    name: >-
+      ${{ github.event_name == 'workflow_dispatch' && inputs.head != '' && 'Validate dependency merge'
+          || (github.event.pull_request.draft == true && 'Draft - Build and test (integration)' || 'Build and test (integration)') }}
     if: github.event.pull_request.draft != true
     needs: build-test-linux-x86-64
     runs-on: ubuntu-24.04
