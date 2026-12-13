@@ -1,0 +1,33 @@
+name: source checks
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+
+concurrency:
+  group: source-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  source-checks:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Source checks
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+        with:
+          task: binary-only
+      - name: Check project configuration
+        run: akros check
+      - name: Test native acceptance helpers
+        run: |
+          python3 -I -B -m unittest discover -s tests/acceptance -p 'test_acceptance.py'
+          python3 -I -B -m unittest discover -s tests/acceptance -p 'test_native_job_preparation.py'
+          python3 -I -B -m unittest discover -s tests/acceptance -p 'test_native_root.py'
