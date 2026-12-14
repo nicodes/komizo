@@ -24,13 +24,7 @@ fn encoding(bytes: bytes::Bytes) -> Encoding {
     let digest = Sha256::digest(&bytes);
     Encoding {
         data: bytes,
-        etag: format!(
-            "\"{}\"",
-            digest
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        ),
+        etag: format!("\"{}\"", hex::encode(digest)),
     }
 }
 fn mime(name: &str) -> &'static str {

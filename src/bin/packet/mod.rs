@@ -843,14 +843,14 @@ fn record(path: &Path, kind: Kind) -> Result<Entry> {
 }
 
 fn hash(path: &Path, limit: u64) -> Result<(String, u64)> {
-    let mut digest = Sha256::new();
+    let mut digest = digest_io::IoWrapper(Sha256::new());
     let file = regular(path, limit)?;
     let expected = file.metadata()?.len();
     let size = io::copy(&mut file.take(limit + 1), &mut digest)?;
     if size != expected || size > limit {
         return Err("Packet input changed while hashing".into());
     }
-    Ok((format!("{:x}", digest.finalize()), size))
+    Ok((hex::encode(digest.0.finalize()), size))
 }
 
 fn hex(value: &str, size: usize) -> bool {
@@ -1077,7 +1077,7 @@ fn stateful_contract(root: &Path, revision: &str, path: &str) -> Result<Value> {
             .ok_or("Missing tracked migration source")?;
         let path = path.as_str().ok_or("Expected a migration path")?;
         let content = tracked_bytes(root, revision, path, DOCUMENT_BYTES)?;
-        let digest = format!("{:x}", Sha256::digest(content));
+        let digest = hex::encode(Sha256::digest(content));
         if fields.get("sha256").and_then(Value::as_str) != Some(digest.as_str()) {
             return Err(
                 format!("Migration source differs from its declared digest: {path}").into(),
@@ -1221,6 +1221,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packet_streaming_digest_preserves_full_width_and_length_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("input");
+        let body = vec![b'x'; 65539];
+        std::fs::write(&path, &body).unwrap();
+        let size = body.len() as u64;
+        let (digest, observed) = hash(&path, size).unwrap();
+        assert_eq!(observed, size);
+        assert_eq!(
+            digest,
+            "0626d65104ad461351336410544800d99a0ff0f345b8cb45bd76baffa18efdf2"
+        );
+        assert_eq!(document_digest(&body), format!("sha256:{digest}"));
+        assert!(hash(&path, size - 1).is_err());
+    }
+
+    #[test]
     fn packet_objects_have_stable_nested_key_order() {
         let input = json!({"z": [{"y":1,"a":2}], "a":3});
         assert_eq!(
@@ -1236,7 +1253,7 @@ mod tests {
         git(root, &["init", "--quiet"]).unwrap();
         let sql = b"SELECT 1;\n";
         fs::write(root.join("initial.sql"), sql).unwrap();
-        let expected = format!("{:x}", Sha256::digest(sql));
+        let expected = hex::encode(Sha256::digest(sql));
         fs::write(
             root.join("stateful.toml"),
             format!(

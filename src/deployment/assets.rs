@@ -32,7 +32,7 @@ pub fn verify_file(path: &Path, expected: &str, size: u64) -> Result<()> {
         hash.update(&buffer[..n]);
     }
     ensure!(
-        seen == size && format!("sha256:{:x}", hash.finalize()) == expected,
+        seen == size && finish_digest(hash) == expected,
         "artifact bytes differ from admitted digest"
     );
     Ok(())

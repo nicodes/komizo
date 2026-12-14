@@ -24,7 +24,11 @@ pub fn canonical(value: &Value) -> Result<Vec<u8>> {
 }
 
 pub fn document_digest(body: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(body))
+    finish_digest(Sha256::new_with_prefix(body))
+}
+
+pub(super) fn finish_digest(hash: Sha256) -> String {
+    format!("sha256:{}", hex::encode(hash.finalize()))
 }
 
 pub fn bounded_value(body: &[u8], limit: usize) -> Result<Value> {

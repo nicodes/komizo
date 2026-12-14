@@ -4,7 +4,7 @@ use super::{
     engine::Engine,
     store::{self, Store},
     system::{self, System},
-    validation::document_digest,
+    validation::{document_digest, finish_digest},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -437,7 +437,7 @@ pub fn proxy_guard() -> Result<()> {
             && before.mtime_nsec() == after.mtime_nsec()
             && before.ctime() == after.ctime()
             && before.ctime_nsec() == after.ctime_nsec()
-            && format!("sha256:{:x}", hash.finalize()) == expected,
+            && finish_digest(hash) == expected,
         "installed proxy binary differs from its protected source receipt"
     );
     Ok(())
