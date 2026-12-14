@@ -9,7 +9,7 @@
 "bun" = "1.4.1"
 "actionlint" = "1.7.12"
 
-"github:nicodes/akros" = "0.7.0"
+"github:nicodes/akros" = "0.8.0"
 gh = "2.83.0"
 gitleaks = "8.30.1"
 
@@ -61,7 +61,7 @@ run = [
   "cargo fmt --manifest-path crates/api/Cargo.toml --all --check",
   "cargo clippy --locked --offline --all-targets -- -D warnings",
   "cargo clippy --locked --offline --manifest-path crates/api/Cargo.toml --all-targets -- -D warnings",
-  "npm --prefix app run typecheck",
+  { task = "recipe:app:test:lint" },
   "shellcheck install.sh tests/acceptance/cold-client.sh tests/support/build-native-cli.sh actions/tests/action-descriptions.test.sh",
   "node --check actions/connect/connect.cjs",
   "node --check actions/connect/cleanup.cjs",
@@ -74,9 +74,9 @@ run = [
 [tasks."test:unit"]
 description = "Validate both Rust projects, UI, native acceptance helpers, and the delivery actions"
 run = [
-  "cargo test --locked --offline",
-  "cargo test --locked --offline --manifest-path crates/api/Cargo.toml",
-  "npm --prefix app test",
+  { task = "recipe:rust-cli:test" },
+  { task = "recipe:crates.api:test" },
+  { task = "recipe:app:test:unit" },
   "python3 -I -B -m unittest discover -s tests/acceptance -p 'test_*.py'",
   'if [ "$(uname -s)" = Linux ]; then .artifacts/venv/bin/python -I -B -m unittest discover -s actions/tests; fi',
   'if [ "$(uname -s)" = Linux ]; then node --test actions/tests/connect.test.cjs; fi',
@@ -98,7 +98,7 @@ run = [
 [tasks."test:security"]
 description = "Scan source, both Rust inventories, and the locked UI"
 run = [
-  "gitleaks dir --redact --no-banner --max-target-megabytes=4 .",
+  "akros recipe security",
   "trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --skip-dirs .artifacts --skip-dirs app/node_modules .",
   "cargo audit --file Cargo.lock",
   "cargo audit --file crates/api/Cargo.lock",
@@ -108,3 +108,33 @@ run = [
 [tasks.clean]
 description = "Remove generated native outputs"
 run = "akros clean dist target .artifacts/build .artifacts/rust-target .artifacts/native-package .artifacts/native-api .artifacts/native-host .artifacts/native-cli .artifacts/native-archives .artifacts/native-proxy .artifacts/advisory-db .artifacts/security .artifacts/ui .artifacts/independent-deployment app/node_modules"
+
+[tasks."recipe:app:test:lint"]
+description = "Check the application source"
+run = "npm --prefix app run typecheck"
+
+[tasks."recipe:app:test:unit"]
+description = "Run the application unit tests"
+run = "npm --prefix app test"
+
+[tasks."recipe:app:test"]
+description = "Check the application independently"
+run = [
+  { task = "recipe:app:test:lint" },
+  { task = "recipe:app:test:unit" },
+]
+
+[tasks."recipe:app:build"]
+description = "Build and verify the frontend bundle"
+run = [
+  "npm --prefix app run build",
+  "test -s .artifacts/ui/index.html",
+]
+
+[tasks."recipe:crates.api:test"]
+description = "Run the API unit and integration tests"
+run = "cargo test --locked --offline --manifest-path crates/api/Cargo.toml"
+
+[tasks."recipe:rust-cli:test"]
+description = "Run the CLI Rust tests"
+run = "cargo test --locked --offline"
