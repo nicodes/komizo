@@ -1,4 +1,5 @@
 use super::{store::*, validation::*};
+use crate::process::{CaptureFailure, Captured};
 use anyhow::{Result, anyhow, ensure};
 use serde_json::Value;
 use std::{
@@ -20,7 +21,7 @@ pub(super) enum HealthProbe {
 /// nothing about the workload, so observers treat it as "no reading" and never
 /// as evidence of an unhealthy or missing service.
 #[derive(Debug)]
-pub(super) struct NoReading(String);
+pub(super) struct NoReading(String, EngineFailure);
 impl std::fmt::Display for NoReading {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
@@ -30,14 +31,95 @@ impl std::error::Error for NoReading {}
 #[cfg(test)]
 impl NoReading {
     pub(super) fn for_test(message: &str) -> Self {
-        NoReading(message.into())
+        NoReading(message.into(), EngineFailure::NoReading)
     }
 }
 pub(super) fn no_reading(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<NoReading>())
 }
 fn unavailable(message: &str) -> anyhow::Error {
-    anyhow::Error::new(NoReading(message.into()))
+    NoReading(message.into(), EngineFailure::NoReading).into()
+}
+fn deadline_expired() -> anyhow::Error {
+    NoReading(
+        "native engine deadline expired".into(),
+        EngineFailure::Deadline,
+    )
+    .into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EngineFailure {
+    Deadline,
+    Spawn,
+    OutputLimit,
+    Capture,
+    Exit,
+    Signal,
+    NoReading,
+}
+impl EngineFailure {
+    fn category(self) -> &'static str {
+        match self {
+            Self::Deadline => "deadline-exceeded",
+            Self::Spawn => "spawn-failed",
+            Self::OutputLimit => "output-limit",
+            Self::Capture => "capture-failed",
+            Self::Exit => "command-exit",
+            Self::Signal => "command-signal",
+            Self::NoReading => "no-reading",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Refused(EngineFailure, String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "native engine operation refused: {}", self.1)
+    }
+}
+impl std::error::Error for Refused {}
+
+pub(super) fn failure_category(error: &anyhow::Error) -> Option<&'static str> {
+    if let Some(reading) = error.downcast_ref::<NoReading>() {
+        return Some(reading.1.category());
+    }
+    error
+        .downcast_ref::<Refused>()
+        .map(|refused| refused.0.category())
+}
+
+fn capture_failed(error: anyhow::Error) -> anyhow::Error {
+    let failure = match error.downcast_ref::<CaptureFailure>() {
+        Some(CaptureFailure::Deadline) => EngineFailure::Deadline,
+        Some(CaptureFailure::Spawn) => EngineFailure::Spawn,
+        Some(CaptureFailure::OutputLimit) => EngineFailure::OutputLimit,
+        None => EngineFailure::Capture,
+    };
+    NoReading(
+        "native engine process failed or exceeded its deadline".into(),
+        failure,
+    )
+    .into()
+}
+
+fn checked_output(output: Captured) -> Result<Captured> {
+    if output.status.success() {
+        return Ok(output);
+    }
+    let failure = if output.status.code().is_some() {
+        EngineFailure::Exit
+    } else {
+        EngineFailure::Signal
+    };
+    Err(anyhow::Error::new(Refused(
+        failure,
+        String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(2048)
+            .collect(),
+    )))
 }
 
 fn existence(code: Option<i32>) -> Result<bool> {
@@ -333,7 +415,7 @@ impl Engine {
     fn command(&self, arguments: &[&str]) -> Result<Command> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(unavailable("native engine deadline expired"));
+            return Err(deadline_expired());
         }
         // The independent watchdog also survives controller death. Otherwise
         // an interrupted import could outlive the worker's userspace deadline.
@@ -357,7 +439,7 @@ impl Engine {
     fn capture(&self, arguments: &[&str]) -> Result<crate::process::Captured> {
         let mut command = self.command(arguments)?;
         crate::process::capture(&mut command, None, 4 << 20, self.deadline, || false)
-            .map_err(|_| unavailable("native engine process failed or exceeded its deadline"))
+            .map_err(capture_failed)
     }
     /// Bind this owned child and every forked monitor before either timeout or
     /// Podman executes. No existing process is selected or moved by PID.
@@ -380,7 +462,7 @@ impl Engine {
                 });
             }
             crate::process::capture(&mut command, None, 4 << 20, self.deadline, || false)
-                .map_err(|_| unavailable("native engine process failed or exceeded its deadline"))
+                .map_err(capture_failed)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -395,15 +477,7 @@ impl Engine {
             hex(id, 64),
             "native start requires an exact owned container ID"
         );
-        let output = self.capture_in_group(&["start", id], monitor)?;
-        ensure!(
-            output.status.success(),
-            "native engine operation refused: {}",
-            String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(2048)
-                .collect::<String>()
-        );
+        checked_output(self.capture_in_group(&["start", id], monitor)?)?;
         Ok(())
     }
     pub fn logs(&self, id: &str, maximum: usize) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -470,16 +544,7 @@ impl Engine {
         Ok((output, errors))
     }
     pub fn run(&self, arguments: &[&str]) -> Result<Vec<u8>> {
-        let output = self.capture(arguments)?;
-        ensure!(
-            output.status.success(),
-            "native engine operation refused: {}",
-            String::from_utf8_lossy(&output.stderr)
-                .chars()
-                .take(2048)
-                .collect::<String>()
-        );
-        Ok(output.stdout)
+        Ok(checked_output(self.capture(arguments)?)?.stdout)
     }
     pub fn health(&self, id: &str) -> Result<()> {
         ensure!(
@@ -835,11 +900,11 @@ fn container_metadata_from(
     exists: impl FnOnce() -> Result<bool>,
 ) -> Result<Option<Value>> {
     if Instant::now() >= deadline {
-        return Err(unavailable("native engine deadline expired"));
+        return Err(deadline_expired());
     }
     let inspected = inspect();
     if Instant::now() >= deadline {
-        return Err(unavailable("native engine deadline expired"));
+        return Err(deadline_expired());
     }
     let value = match inspected {
         Ok(value) => value,
@@ -848,7 +913,7 @@ fn container_metadata_from(
             // observations need one CLI; only an error needs classification.
             let present = exists()?;
             if Instant::now() >= deadline {
-                return Err(unavailable("native engine deadline expired"));
+                return Err(deadline_expired());
             }
             if !present {
                 return Ok(None);
@@ -941,6 +1006,66 @@ mod host_tests {
             health_probe_status(Some(125)).unwrap(),
             HealthProbe::Unavailable125
         );
+    }
+
+    #[test]
+    fn bounded_command_capture_classifies_spawn_deadline_and_output_failures() {
+        let run = |command: &mut Command, maximum, deadline| {
+            let Err(error) = crate::process::capture(command, None, maximum, deadline, || false)
+            else {
+                panic!("fixture unexpectedly finished within its capture bounds");
+            };
+            let error = capture_failed(error);
+            assert!(no_reading(&error));
+            error
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let missing = tempfile::tempdir().unwrap().path().join("absent");
+        assert_eq!(
+            failure_category(&run(&mut Command::new(missing), 32, deadline)),
+            Some("spawn-failed")
+        );
+        assert_eq!(
+            failure_category(&run(
+                Command::new("/bin/sh").args(["-c", "while :; do :; done"]),
+                32,
+                Instant::now() + Duration::from_millis(30)
+            )),
+            Some("deadline-exceeded")
+        );
+        assert_eq!(
+            failure_category(&run(
+                Command::new("/bin/sh").args(["-c", "printf private-output"]),
+                4,
+                deadline
+            )),
+            Some("output-limit")
+        );
+        assert_eq!(
+            failure_category(&capture_failed(anyhow!("diagnostic contains private data"))),
+            Some("capture-failed")
+        );
+    }
+
+    #[test]
+    fn command_exit_and_signal_have_categories_independent_of_output() {
+        use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+        let output = |status| Captured {
+            status: ExitStatus::from_raw(status),
+            stdout: b"PRIVATE_STDOUT".to_vec(),
+            stderr: b"PRIVATE_STDERR\nprocess deadline exceeded".to_vec(),
+        };
+        assert!(checked_output(output(0)).is_ok());
+        for (status, category) in [
+            (125 << 8, "command-exit"),
+            (libc::SIGKILL, "command-signal"),
+        ] {
+            let Err(error) = checked_output(output(status)) else {
+                panic!("invalid command status succeeded");
+            };
+            assert_eq!(failure_category(&error), Some(category));
+            assert!(!no_reading(&error));
+        }
     }
     fn metadata_fixture() -> (ContainerRecord, Value) {
         use serde_json::json;

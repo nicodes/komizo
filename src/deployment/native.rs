@@ -2266,6 +2266,115 @@ fn unstarted_service(value: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum StartupStage {
+    Configure,
+    Prepare,
+    Create,
+    Register,
+    Inspect,
+    Guard,
+    PrepareMonitor,
+    Start,
+    Readiness,
+    HealthProbe,
+}
+impl StartupStage {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Configure => "configure",
+            Self::Prepare => "prepare",
+            Self::Create => "create",
+            Self::Register => "register",
+            Self::Inspect => "inspect",
+            Self::Guard => "guard",
+            Self::PrepareMonitor => "prepare-monitor",
+            Self::Start => "start",
+            Self::Readiness => "readiness",
+            Self::HealthProbe => "health-probe",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StartupCondition {
+    Deadline,
+    MissingContainer,
+    NotRunning,
+    Unhealthy,
+}
+impl StartupCondition {
+    fn category(self) -> &'static str {
+        match self {
+            Self::Deadline => "deadline-exceeded",
+            Self::MissingContainer => "container-missing",
+            Self::NotRunning => "container-not-running",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+impl std::fmt::Display for StartupCondition {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.category())
+    }
+}
+impl std::error::Error for StartupCondition {}
+
+/// Safe context for the protected operation journal. Never retain the source
+/// error, which may contain native output, credentials or sensitive paths.
+#[derive(Debug)]
+pub(super) struct StartupFailure {
+    service: String,
+    stage: StartupStage,
+    category: &'static str,
+    cleanup_unproven: bool,
+}
+impl StartupFailure {
+    fn new(
+        service: &str,
+        stage: StartupStage,
+        error: &anyhow::Error,
+        cleanup_unproven: bool,
+    ) -> Self {
+        let category = error
+            .downcast_ref::<StartupCondition>()
+            .map(|condition| condition.category())
+            .or_else(|| super::engine::failure_category(error))
+            .or_else(|| {
+                use std::io::ErrorKind;
+                match error.downcast_ref::<std::io::Error>()?.kind() {
+                    ErrorKind::NotFound => Some("missing-file"),
+                    ErrorKind::PermissionDenied => Some("permission-denied"),
+                    ErrorKind::TimedOut => Some("deadline-exceeded"),
+                    _ => None,
+                }
+            })
+            .unwrap_or("check-failed");
+        Self {
+            service: if name(service) { service } else { "<invalid>" }.into(),
+            stage,
+            category,
+            cleanup_unproven,
+        }
+    }
+}
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "service={} stage={} category={}",
+            self.service,
+            self.stage.key(),
+            self.category
+        )?;
+        if self.cleanup_unproven {
+            formatter.write_str(" cleanup=unproven")?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for StartupFailure {}
+
 fn start_service(
     store: &Store,
     policy: &Policy,
@@ -2275,131 +2384,140 @@ fn start_service(
     engine: &Engine,
     system: &System,
 ) -> Result<()> {
-    let config = verified_service_configuration(store, installed, document, name)?;
-    ensure!(
-        config.wanted && installed.desired_running,
-        "service start is not desired by its protected state"
-    );
-    let limits = if installed.instance == "production" {
-        &policy.limits
-    } else {
-        &policy
-            .previews
-            .as_ref()
-            .ok_or_else(|| anyhow!("preview allocation missing"))?
-            .limits
-    };
-    let group = service_group(installed, name, &config.ownership)?;
-    system.prepare_group(&group, limits, &Default::default())?;
-    let mut record = installed.resources.containers[name].clone();
-    if record.id.is_empty() {
+    let mut stage = StartupStage::Configure;
+    let mut cleanup_unproven = false;
+    let result = (|| -> Result<()> {
+        let config = verified_service_configuration(store, installed, document, name)?;
         ensure!(
-            !engine.exists("container", &record.name)?,
-            "unrecorded service requires explicit metadata reconciliation"
+            config.wanted && installed.desired_running,
+            "service start is not desired by its protected state"
         );
-        ensure!(
-            system.group_empty(&group)?,
-            "missing service retains live owned processes"
-        );
-        let mut arguments = vec![
-            "create".to_owned(),
-            "--name".into(),
-            config.container_name.clone(),
-        ];
-        arguments.extend(config.options.clone());
-        arguments.push(config.image_id.clone());
-        arguments.extend(config.command.clone());
-        let raw = engine.run(&arguments.iter().map(String::as_str).collect::<Vec<_>>())?;
-        let created = std::str::from_utf8(&raw)?.trim();
-        ensure!(
-            hex(created, 64),
-            "native service create did not return its exact container identity"
-        );
-        record.id = created.into();
-        let before = engine
-            .container_metadata(&record, &installed.application, &installed.instance, name)?
-            .ok_or_else(|| anyhow!("created service disappeared before durable registration"))?;
-        unstarted_service(&before)?;
-        super::engine::service_mounts(&before, &record, &document.release.workload.services[name])?;
-        installed
-            .resources
-            .containers
-            .insert(name.to_owned(), record.clone());
-        store.save_installed(installed)?;
-    }
-    // A missing recorded CID is not authority to replace it or adopt its name.
-    let before = engine
-        .container_metadata(&record, &installed.application, &installed.instance, name)?
-        .ok_or_else(|| {
-            anyhow!("recorded service container is missing; owner reconciliation required")
-        })?;
-    super::engine::service_mounts(&before, &record, &document.release.workload.services[name])?;
-    let mut start_attempted = before["State"]["Running"] == true;
-    let effect = (|| -> Result<()> {
-        if before["State"]["Running"] != true {
-            stopped_service(&before)?;
-            // Preserve the former pre-start authority, retained data, exact
-            // image/snapshot and completed/healthy dependency fences.
-            observation::guard(&installed.application, &installed.instance, name)?;
-            let monitor = super::cgroups::workload_monitor_group(
-                &installed.application,
-                &installed.instance,
-                super::cgroups::WorkloadKind::Service,
-                name,
-                &record.ownership,
-            )?;
-            system.prepare_group(&monitor, limits, &Default::default())?;
-            start_attempted = true;
-            engine.start_in_group(&record.id, &monitor)?;
-        }
-        loop {
+        let limits = if installed.instance == "production" {
+            &policy.limits
+        } else {
+            &policy
+                .previews
+                .as_ref()
+                .ok_or_else(|| anyhow!("preview allocation missing"))?
+                .limits
+        };
+        stage = StartupStage::Prepare;
+        let group = service_group(installed, name, &config.ownership)?;
+        system.prepare_group(&group, limits, &Default::default())?;
+        let mut record = installed.resources.containers[name].clone();
+        if record.id.is_empty() {
+            stage = StartupStage::Create;
             ensure!(
-                Instant::now() < engine.deadline,
-                "native service readiness deadline exceeded"
+                !engine.exists("container", &record.name)?,
+                "unrecorded service requires explicit metadata reconciliation"
             );
-            let value = engine
-                .owned_container(&record, &installed.application, &installed.instance, name)?
-                .ok_or_else(|| anyhow!("native service disappeared before readiness"))?;
+            ensure!(
+                system.group_empty(&group)?,
+                "missing service retains live owned processes"
+            );
+            let mut arguments = vec![
+                "create".to_owned(),
+                "--name".into(),
+                config.container_name.clone(),
+            ];
+            arguments.extend(config.options.clone());
+            arguments.push(config.image_id.clone());
+            arguments.extend(config.command.clone());
+            let raw = engine.run(&arguments.iter().map(String::as_str).collect::<Vec<_>>())?;
+            let created = std::str::from_utf8(&raw)?.trim();
+            ensure!(
+                hex(created, 64),
+                "native service create did not return its exact container identity"
+            );
+            record.id = created.into();
+            stage = StartupStage::Register;
+            let before = engine
+                .container_metadata(&record, &installed.application, &installed.instance, name)?
+                .ok_or(StartupCondition::MissingContainer)?;
+            unstarted_service(&before)?;
             super::engine::service_mounts(
-                &value,
+                &before,
                 &record,
                 &document.release.workload.services[name],
             )?;
-            system.verify_group(&group, limits, &Default::default())?;
-            super::engine::workload_limits(
-                &value,
-                &group,
-                &document.release.workload.services[name].limits,
-            )?;
-            ensure!(
-                value["State"]["Running"] == true && value["State"]["Paused"] == false,
-                "native service exited before readiness"
-            );
-            let Some(health) = &config.health else {
-                break;
-            };
-            if value["State"]["Health"]["Status"] == "healthy" {
-                break;
+            installed
+                .resources
+                .containers
+                .insert(name.to_owned(), record.clone());
+            store.save_installed(installed)?;
+        }
+        // A missing recorded CID is not authority to replace it or adopt its name.
+        stage = StartupStage::Inspect;
+        let before = engine
+            .container_metadata(&record, &installed.application, &installed.instance, name)?
+            .ok_or(StartupCondition::MissingContainer)?;
+        super::engine::service_mounts(&before, &record, &document.release.workload.services[name])?;
+        let mut start_attempted = before["State"]["Running"] == true;
+        let effect = (|| -> Result<()> {
+            if before["State"]["Running"] != true {
+                stopped_service(&before)?;
+                // Preserve the former pre-start authority, retained data, exact
+                // image/snapshot and completed/healthy dependency fences.
+                stage = StartupStage::Guard;
+                observation::guard(&installed.application, &installed.instance, name)?;
+                stage = StartupStage::PrepareMonitor;
+                let monitor = super::cgroups::workload_monitor_group(
+                    &installed.application,
+                    &installed.instance,
+                    super::cgroups::WorkloadKind::Service,
+                    name,
+                    &record.ownership,
+                )?;
+                system.prepare_group(&monitor, limits, &Default::default())?;
+                start_attempted = true;
+                stage = StartupStage::Start;
+                engine.start_in_group(&record.id, &monitor)?;
             }
-            ensure!(
-                value["State"]["Health"]["Status"] != "unhealthy",
-                "native service healthcheck failed"
-            );
-            service_probe(store, policy, installed, name, &value, health, engine)?;
-            std::thread::sleep(Duration::from_millis(100));
+            loop {
+                stage = StartupStage::Readiness;
+                ensure!(Instant::now() < engine.deadline, StartupCondition::Deadline);
+                let value = engine
+                    .owned_container(&record, &installed.application, &installed.instance, name)?
+                    .ok_or(StartupCondition::MissingContainer)?;
+                super::engine::service_mounts(
+                    &value,
+                    &record,
+                    &document.release.workload.services[name],
+                )?;
+                system.verify_group(&group, limits, &Default::default())?;
+                super::engine::workload_limits(
+                    &value,
+                    &group,
+                    &document.release.workload.services[name].limits,
+                )?;
+                ensure!(
+                    value["State"]["Running"] == true && value["State"]["Paused"] == false,
+                    StartupCondition::NotRunning
+                );
+                let Some(health) = &config.health else {
+                    break;
+                };
+                if value["State"]["Health"]["Status"] == "healthy" {
+                    break;
+                }
+                ensure!(
+                    value["State"]["Health"]["Status"] != "unhealthy",
+                    StartupCondition::Unhealthy
+                );
+                stage = StartupStage::HealthProbe;
+                service_probe(store, policy, installed, name, &value, health, engine)?;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        })();
+        if effect.is_err() {
+            cleanup_unproven =
+                cleanup_service(if start_attempted { Some(&before) } else { None }, &group)
+                    .is_err();
         }
-        Ok(())
+        effect
     })();
-    if let Err(error) = effect {
-        let cleanup = cleanup_service(if start_attempted { Some(&before) } else { None }, &group);
-        if cleanup.is_err() {
-            return Err(error.context(
-                "service activation failed and exact owned termination remains unproven",
-            ));
-        }
-        return Err(error);
-    }
-    Ok(())
+    result.map_err(|error| StartupFailure::new(name, stage, &error, cleanup_unproven).into())
 }
 
 fn restart_due(
@@ -5442,6 +5560,102 @@ mod recovery_tests {
             unit_body: Some(body),
         };
         (directory, store, document, installed, operation, intent)
+    }
+
+    #[test]
+    fn service_startup_context_stays_in_the_protected_journal() {
+        let (_directory, store, document, mut installed, mut operation, intent) =
+            service_creation_fixture();
+        installed
+            .resources
+            .containers
+            .insert("api".into(), intent.record);
+        installed.desired_running = true;
+        store.save_release(&document).unwrap();
+        store.save_installed(&installed).unwrap();
+        let policy: Policy = serde_json::from_value(json!({
+            "kind":"komizo.policy","version":1,"application":installed.application,
+            "authority":{"kind":"owner"},"artifact_prefixes":["ghcr.io/example/mailroom"],
+            "hostnames":["mail.example"], "limits":document.release.workload.services["api"].limits
+        }))
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        // The isolated Store has no protected unit ledger. Configuration must
+        // fail before the first engine command or cgroup change.
+        let error = start_service(
+            &store,
+            &policy,
+            &mut installed,
+            &document,
+            "api",
+            &Engine { deadline },
+            &System { deadline },
+        )
+        .unwrap_err()
+        .context("untrusted extra context with a private credential");
+        assert!(installed.resources.containers["api"].id.is_empty());
+        operation.phase = "jobs".into();
+        operation.reconciliation_required = false;
+        let request: Request = serde_json::from_value(json!({
+            "kind":"komizo.request","version":1,"authority":"owner","action":"start",
+            "application":operation.application,"instance":operation.instance,
+            "release_digest":operation.release_digest,"nonce":"c".repeat(32),
+            "issued_at":1000,"expires_at":1120,"proof":""
+        }))
+        .unwrap();
+        controller::record_failure(&store, &request, &operation, Some(&error)).unwrap();
+        let failure = store
+            .root
+            .join("journal")
+            .join(&operation.operation_id)
+            .join("failure.json");
+        let journal =
+            bounded_value(&store::read_protected(&failure, 16384).unwrap(), 16384).unwrap();
+        assert_eq!(
+            fs::metadata(failure).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(journal["phase"], "jobs");
+        assert_eq!(journal["code"], "jobs_failed");
+        assert_eq!(
+            journal["context"],
+            "service=api stage=configure category=missing-file"
+        );
+
+        operation.transition("needs_reconciliation").unwrap();
+        let receipt = serde_json::to_value(operation).unwrap();
+        assert!(serde_json::from_value::<Operation>(receipt.clone()).is_ok());
+        assert!(receipt.get("context").is_none());
+        assert!(receipt.get("failure").is_none());
+        let mut with_failure = receipt;
+        with_failure["failure"] = journal;
+        assert!(serde_json::from_value::<Operation>(with_failure).is_err());
+    }
+
+    #[test]
+    fn unknown_service_startup_errors_use_only_bounded_allowlisted_context() {
+        let cause = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "PRIVATE_REGISTRY_TOKEN TOKEN=synthetic-only /protected/native-output\n",
+        ))
+        .context("untrusted stderr with an unrecognized credential");
+        assert_eq!(
+            StartupFailure::new("api", StartupStage::Start, &cause, true).to_string(),
+            "service=api stage=start category=missing-file cleanup=unproven"
+        );
+        let error = anyhow!("deadline exceeded\nsecret={}", "private".repeat(1000));
+        let diagnostic = StartupFailure::new("bad\nname", StartupStage::Guard, &error, false);
+        assert_eq!(
+            diagnostic.to_string(),
+            "service=<invalid> stage=guard category=check-failed"
+        );
+        let name = "a".repeat(63);
+        let diagnostic = StartupFailure::new(&name, StartupStage::HealthProbe, &error, true);
+        assert_eq!(
+            diagnostic.to_string(),
+            format!("service={name} stage=health-probe category=check-failed cleanup=unproven")
+        );
+        assert!(diagnostic.to_string().len() <= 160);
     }
 
     #[test]
