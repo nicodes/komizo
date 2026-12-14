@@ -6,7 +6,7 @@
     "allowImportingTsExtensions": true,
     "strict": true,
     "jsx": "preserve",
-    "jsxImportSource": "solid-js",
+    "jsxImportSource": "@solidjs/web",
     "types": ["vite/client"],
     "noEmit": true,
     "isolatedModules": true,
