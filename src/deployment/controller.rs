@@ -197,6 +197,61 @@ fn frame(value: Value) -> Result<Completion> {
     }))
 }
 
+fn failure_context(store: &Store, request: &Request, error: Option<&anyhow::Error>) -> String {
+    if let Some(startup) =
+        error.and_then(anyhow::Error::downcast_ref::<super::native::StartupFailure>)
+    {
+        return startup.to_string();
+    }
+    let mut context = error.map_or_else(
+        || "native worker interrupted unexpectedly".to_owned(),
+        |error| format!("{error:#}"),
+    );
+    if let Some(registry) = &request.registry {
+        for value in [&registry.token, &registry.username] {
+            if !value.is_empty() {
+                context = context.replace(value, "[redacted]");
+            }
+        }
+    }
+    for update in &request.secret_updates {
+        if !update.value.is_empty() {
+            context = context.replace(&update.value, "[redacted]");
+        }
+    }
+    if let Ok(Some(installed)) = store.installed(&request.application, &request.instance) {
+        context = store
+            .release(&installed.release_digest)
+            .and_then(|document| super::observation::redact(&installed, &document, &context))
+            .unwrap_or_else(|_| {
+                "protected diagnostic unavailable because installed secret identity could not be verified"
+                    .into()
+            });
+    }
+    context.chars().take(2048).collect()
+}
+
+pub(super) fn record_failure(
+    store: &Store,
+    request: &Request,
+    operation: &Operation,
+    error: Option<&anyhow::Error>,
+) -> Result<()> {
+    let context = failure_context(store, request, error);
+    let phase = &operation.phase;
+    store::atomic(
+        &store
+            .root
+            .join("journal")
+            .join(&operation.operation_id)
+            .join("failure.json"),
+        &serde_json::to_vec(
+            &json!({"kind":"komizo.failure","version":1,"operation_id":operation.operation_id,"phase":phase,"code":format!("{phase}_failed"),"context":context,"observed_at":now()?}),
+        )?,
+        0o600,
+    )
+}
+
 impl Coordinator {
     pub fn new(state: PathBuf, policies: PathBuf, backend: Arc<dyn Backend>) -> Result<Arc<Self>> {
         let store = Store::new(state)?;
@@ -259,40 +314,11 @@ impl Coordinator {
                             Ok(())
                         }));
                     if !matches!(executed, Ok(Ok(()))) {
-                        let failed_phase = operation.phase.clone();
-                        let mut context = match &executed {
-                            Ok(Err(error)) => format!("{error:#}"),
-                            _ => "native worker interrupted unexpectedly".to_owned(),
-                        };
-                        if let Some(registry) = &job.request.registry {
-                            for value in [&registry.token, &registry.username] {
-                                if !value.is_empty() {
-                                    context = context.replace(value, "[redacted]");
-                                }
-                            }
-                        }
-                        for update in &job.request.secret_updates {
-                            if !update.value.is_empty() {
-                                context = context.replace(&update.value, "[redacted]");
-                            }
-                        }
-                        if let Ok(Some(installed)) =
-                            worker_store.installed(&job.request.application, &job.request.instance)
-                        {
-                            context=worker_store.release(&installed.release_digest).and_then(|document|super::observation::redact(&installed,&document,&context)).unwrap_or_else(|_|"protected diagnostic unavailable because installed secret identity could not be verified".into());
-                        }
-                        let context = context.chars().take(2048).collect::<String>();
-                        store::atomic(
-                            &worker_store
-                                .root
-                                .join("journal")
-                                .join(&job.operation_id)
-                                .join("failure.json"),
-                            &serde_json::to_vec(
-                                &json!({"kind":"komizo.failure","version":1,"operation_id":job.operation_id,"phase":failed_phase,"code":format!("{failed_phase}_failed"),"context":context,"observed_at":now()?}),
-                            )?,
-                            0o600,
-                        )?;
+                        let error = executed
+                            .as_ref()
+                            .ok()
+                            .and_then(|result| result.as_ref().err());
+                        record_failure(&worker_store, &job.request, &operation, error)?;
                         if !operation.terminal() {
                             let phase =
                                 if ["admitted", "staging"].contains(&operation.phase.as_str()) {

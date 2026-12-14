@@ -12,6 +12,23 @@ pub struct Captured {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureFailure {
+    Spawn,
+    Deadline,
+    OutputLimit,
+}
+impl std::fmt::Display for CaptureFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Spawn => "start child process",
+            Self::Deadline => "process deadline exceeded",
+            Self::OutputLimit => "process output exceeded its bound",
+        })
+    }
+}
+impl std::error::Error for CaptureFailure {}
+
 struct Owned(Option<Child>);
 impl Drop for Owned {
     fn drop(&mut self) {
@@ -59,10 +76,7 @@ fn drain(
                         output.extend_from_slice(&buffer[..count]);
                     }
                 } else {
-                    ensure!(
-                        output.len() + count <= maximum,
-                        "process output exceeded its bound"
-                    );
+                    ensure!(output.len() + count <= maximum, CaptureFailure::OutputLimit);
                     output.extend_from_slice(&buffer[..count]);
                 }
             }
@@ -286,7 +300,7 @@ fn capture_with_streams(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let child = command.spawn().context("start child process")?;
+    let child = command.spawn().context(CaptureFailure::Spawn)?;
     let mut owned = Owned(Some(child));
     let child = owned.0.as_mut().unwrap();
     let mut stdout = child.stdout.take().unwrap();
@@ -297,7 +311,7 @@ fn capture_with_streams(
     let (mut stdout_closed, mut stderr_closed) = (false, false);
     loop {
         ensure!(!cancelled(), "context canceled");
-        ensure!(Instant::now() < deadline, "process deadline exceeded");
+        ensure!(Instant::now() < deadline, CaptureFailure::Deadline);
         if !stdout_closed {
             let tail = streams.is_some();
             let sink = streams
