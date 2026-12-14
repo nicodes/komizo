@@ -1,5 +1,16 @@
-version = 1
-stack = "rust-cli"
+version = 2
+
+[[recipes]]
+name = "rust-cli"
+path = "."
+
+[[recipes]]
+name = "typescript-frontend"
+path = "app"
+
+[[recipes]]
+name = "rust-backend"
+path = "crates/api"
 
 [merge]
 mode = "auto"
