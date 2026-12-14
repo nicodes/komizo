@@ -12,7 +12,7 @@
     "account-files.h": "92aabce8d222868120917c7af37ca62e44070d537c8173ab6b3767875abd7fb4",
     "su-exec.c": "f4c8c9a67ee538c0023f43265d8c087abd339b492c34387c77d59aaa5cf053bf"
   },
-  "builder_image": "alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a",
+  "builder_image": "alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc",
   "build": "cc -static -Os -Wall -Wextra -Werror",
   "binary_path": "/usr/local/bin/su-exec",
   "account_file_limit_bytes": 10485760,
