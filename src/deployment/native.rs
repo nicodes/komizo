@@ -3924,7 +3924,7 @@ pub fn hash_file(file: &mut fs::File, deadline: Option<Instant>) -> Result<Strin
         }
         hash.update(&buffer[..n]);
     }
-    Ok(format!("sha256:{:x}", hash.finalize()))
+    Ok(finish_digest(hash))
 }
 
 fn require_backup(store: &Store, installed: &Installed) -> Result<()> {

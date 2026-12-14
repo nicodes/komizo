@@ -353,7 +353,7 @@ impl<'a> Registry<'a> {
             hash.update(&buffer[..n]);
         }
         ensure!(
-            seen == *size_bytes && format!("sha256:{:x}", hash.finalize()) == *payload,
+            seen == *size_bytes && finish_digest(hash) == *payload,
             "static blob differs from its admitted identity"
         );
         file.sync_all()?;
@@ -425,7 +425,7 @@ fn image_copy<R: Read, W: Write>(
         target.write_all(&buffer[..n])?;
     }
     ensure!(
-        seen == descriptor.size && format!("sha256:{:x}", hash.finalize()) == descriptor.digest,
+        seen == descriptor.size && finish_digest(hash) == descriptor.digest,
         "OCI blob differs from its admitted digest or size"
     );
     Ok(())
@@ -463,7 +463,7 @@ fn expanded_layer(
         decoder.get_mut().fill_buf()?.is_empty(),
         "OCI gzip layer contains concatenated or trailing payload"
     );
-    Ok((format!("sha256:{:x}", hash.finalize()), seen))
+    Ok((finish_digest(hash), seen))
 }
 struct ImageReader<R> {
     source: R,

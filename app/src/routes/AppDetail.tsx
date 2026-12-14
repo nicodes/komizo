@@ -1,15 +1,32 @@
-import {A, useParams} from "@solidjs/router";
-import {createResource, createSignal, For, Show} from "solid-js";
+import type {RouteProps} from "@solidjs/router";
+import {createMemo, createSignal, For, isPending, Loading, Show} from "solid-js";
 import {readLogs, readOperation, readStatus, runAction} from "@/lib/api";
 import {actionable, deploymentStatus, propose, resourceNumber} from "@/lib/deployment";
 import {formatBytes} from "@/lib/format";
-import type {ActionName, ActionRequest, Operation} from "@/lib/types";
+import type {ActionName, ActionRequest, Instance, Operation} from "@/lib/types";
 import {Badge, Dim, Row, Section} from "@/components";
 const ACTIONS: ActionName[] = ["start", "stop", "restart", "backup"];
 
-export default function AppDetail() {
-  const params = useParams<{application: string; instance: string}>();
-  const [instance, {refetch}] = createResource(() => `${params.application}/${params.instance}`, async () => (await readStatus()).status.instances.find(value => value.application === params.application && value.instance === params.instance));
+export default function AppDetail(props: RouteProps<"/app/:application/:instance">) {
+  const scope = createMemo(() => ({application: props.params.application, instance: props.params.instance}));
+  return <Show when={scope()} keyed>{selection => <InstanceDetail scope={selection}/>}</Show>;
+}
+
+function InstanceDetail(props: {scope: {application: string; instance: string}}) {
+  const [generation, setGeneration] = createSignal(0);
+  const refresh = () => setGeneration(value => value + 1);
+  const observation = createMemo(async (): Promise<{instance?: Instance; error?: string}> => {
+    generation();
+    const {application, instance} = props.scope;
+    try {
+      const {status} = await readStatus();
+      return {instance: status.instances.find(value => value.application === application && value.instance === instance)};
+    } catch (error) {
+      return {error: String(error)};
+    }
+  });
+  const instance = () => observation().instance;
+  const observing = () => isPending(observation);
   const [busy, setBusy] = createSignal(false);
   const [pending, setPending] = createSignal<{request: ActionRequest; operation_id: string}>();
   const [result, setResult] = createSignal<Operation>();
@@ -17,33 +34,36 @@ export default function AppDetail() {
   const [logs, setLogs] = createSignal("");
   const [service, setService] = createSignal("");
   const act = async (action: ActionName) => {
-    if (busy() || !instance()) return;
+    if (busy() || observing()) return;
+    const current = instance();
+    if (!current || !actionable(current, action)) return;
     setBusy(true); setResult(undefined); setMessage("");
     try {
-      const selected = await propose(instance()!, action); setPending(selected);
+      const selected = await propose(current, action); setPending(selected);
       const response = await runAction(selected.request);
       setResult(response.result);
       setMessage(response.confirmation === "unconfirmed" ? response.message || "Admission is unconfirmed. Inspect before another change." : "Host operation observed.");
     } catch (error) {setMessage(`${String(error)}. Inspect the proposed operation before another change.`);}
-    finally {setBusy(false); void refetch();}
+    finally {refresh(); setBusy(false);}
   };
   const inspect = async () => {
     const selected = pending(); if (!selected || busy()) return;
     setBusy(true);
     try {setResult(await readOperation(selected.request.application, selected.request.instance, selected.operation_id, selected.request.release_digest)); setMessage("Host operation observed.");}
     catch (error) {setMessage(`Operation admission remains unconfirmed: ${String(error)}`);}
-    finally {setBusy(false); void refetch();}
+    finally {refresh(); setBusy(false);}
   };
   const unresolved = () => pending() && (!result() || result()!.reconciliation_required || !["ready", "prepared_stopped", "failed"].includes(result()!.phase));
   const showLogs = async () => {
     if (!service()) return;
-    try {setLogs((await readLogs(params.application, params.instance, service())).text);}
+    try {setLogs((await readLogs(props.scope.application, props.scope.instance, service())).text);}
     catch (error) {setLogs(`Logs unavailable: ${String(error)}`);}
   };
   return <main class="min-h-screen bg-bg"><div class="mx-auto max-w-3xl p-4">
-    <header class="mb-5 flex items-baseline justify-between"><h1 class="text-ink text-lg font-semibold">{params.application} <span class="text-dim text-sm">{params.instance}</span></h1><A class="text-accent text-sm" href="/">all applications</A></header>
-    <Show when={instance.error}><Dim>Host observation unavailable: {String(instance.error)}</Dim></Show>
-    <Show when={instance()} fallback={<Dim>{instance.loading ? "Reading application…" : "This instance is unavailable."}</Dim>}>{value => <>
+    <header class="mb-5 flex items-baseline justify-between"><h1 class="text-ink text-lg font-semibold">{props.scope.application} <span class="text-dim text-sm">{props.scope.instance}</span></h1><a class="text-accent text-sm" href="/">all applications</a></header>
+    <Loading fallback={<Dim>Reading application…</Dim>}>
+    <Show when={observation().error}><Dim>Host observation unavailable: {observation().error}</Dim></Show>
+    <Show when={instance()} fallback={<Dim>This instance is unavailable.</Dim>}>{value => <>
       <Section title="Release"><Row label="status"><Badge word={deploymentStatus(value())}/></Row><Row label="intent">{value().removed ? "removed" : value().desired_running ? "running" : "stopped"}</Row>
         <Row label="release"><span class="break-all font-mono text-xs">{value().release_digest}</span></Row>
         <Show when={value().source}><Row label="source">{value().source?.repository} · {value().source?.revision.slice(0, 12)}</Row></Show>
@@ -55,7 +75,7 @@ export default function AppDetail() {
         <Row label="processes current / limit">{resourceNumber(value().resources, "pids_current") ?? "—"} / {resourceNumber(value().resources, "pids_max") ?? "—"}</Row>
         <Dim>Unavailable measurements are shown as —.</Dim>
       </Section>
-      <Section title="Actions"><div class="flex flex-wrap gap-2"><For each={ACTIONS}>{action => <button type="button" class="rounded-lg border border-accent px-4 py-2 text-sm text-accent disabled:opacity-40" disabled={busy() || !!unresolved() || !actionable(value(), action)} onClick={() => void act(action)}>{action === "backup" ? "back up" : action}</button>}</For></div>
+      <Section title="Actions"><div class="flex flex-wrap gap-2"><For each={ACTIONS}>{action => <button type="button" class="rounded-lg border border-accent px-4 py-2 text-sm text-accent disabled:opacity-40" disabled={busy() || observing() || !!unresolved() || !actionable(value(), action)} onClick={() => void act(action)}>{action === "backup" ? "back up" : action}</button>}</For></div>
         <Show when={(value().unresolved_operations?.length ?? 0) > 0}><Dim>An operation requires inspection before another change.</Dim></Show>
         <Show when={message()}><Dim>{message()}</Dim></Show>
         <Show when={pending()}>{selected => <><Row label="operation"><span class="font-mono text-xs break-all">{selected().operation_id}</span></Row><button type="button" class="text-accent text-sm self-start disabled:opacity-40" disabled={busy()} onClick={() => void inspect()}>inspect operation</button></>}</Show>
@@ -68,5 +88,6 @@ export default function AppDetail() {
       <Section title="Operation history"><Show when={(value().operations?.length ?? 0) === 0}><Dim>No retained operation observations are available.</Dim></Show><For each={value().operations}>{operation => <Row label={operation.operation_id.slice(0, 12)}><Badge word={operation.phase}/></Row>}</For></Section>
       <Section title="Logs"><div class="flex gap-2"><select class="rounded border border-edge bg-bg p-2 text-ink" value={service()} onChange={event => setService(event.currentTarget.value)}><option value="">select service or job</option><For each={value().log_targets ?? Object.keys(value().services)}>{name => <option value={name}>{name}</option>}</For></select><button type="button" class="text-accent text-sm" disabled={!service()} onClick={() => void showLogs()}>read logs</button></div><Show when={logs()}><pre class="overflow-auto max-h-96 whitespace-pre-wrap break-words text-xs text-ink">{logs()}</pre></Show></Section>
     </>}</Show>
+    </Loading>
   </div></main>;
 }

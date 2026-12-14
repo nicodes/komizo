@@ -268,13 +268,10 @@ struct Action {
     nonce: String,
 }
 pub fn operation_id(application: &str, instance: &str, nonce: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(
-            format!("komizo-operation-v1\0{application}\0{instance}\0{nonce}").as_bytes()
-        )
-    )[..32]
-        .to_owned()
+    let digest = Sha256::digest(format!(
+        "komizo-operation-v1\0{application}\0{instance}\0{nonce}"
+    ));
+    hex::encode(&digest[..16])
 }
 struct RequestFile(PathBuf);
 impl RequestFile {

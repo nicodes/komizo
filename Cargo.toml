@@ -15,14 +15,16 @@ anyhow = "1"
 aws-lc-rs = "1.19"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+digest-io = "0.1"
 getrandom = "0.4"
 flate2 = "1"
+hex = "0.4"
 libc = "0.2"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value", "preserve_order"] }
-sha2 = "0.10"
+sha2 = "0.11"
 tar = "0.4"
 tempfile = "3"
 

@@ -253,7 +253,7 @@ fn digest(mut input: impl Read, deadline: Instant, max_bytes: u64) -> Result<(St
         }
         digest.update(&buffer[..length]);
     }
-    Ok((format!("sha256:{:x}", digest.finalize()), total))
+    Ok((format!("sha256:{}", hex::encode(digest.finalize())), total))
 }
 
 #[cfg(test)]

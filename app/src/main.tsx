@@ -1,6 +1,12 @@
-import {render} from "solid-js/web";
-import {Route, Router} from "@solidjs/router";
+import {render} from "@solidjs/web";
+import {createRouter, defineRoute} from "@solidjs/router";
 import "./index.css";
 import Overview from "./routes/Overview";
 import AppDetail from "./routes/AppDetail";
-render(() => <Router><Route path="/" component={Overview}/><Route path="/app/:application/:instance" component={AppDetail}/></Router>, document.getElementById("root")!);
+
+const Router = createRouter({routes: [
+  {path: "/", component: Overview},
+  defineRoute({path: "/app/:application/:instance", component: AppDetail}),
+]});
+
+render(() => <Router/>, document.getElementById("root")!);

@@ -3,7 +3,8 @@
 // Tailwind's compile-time one -- the page is served by the CLI from an
 // embedded export, and every runtime in it is code in the trust base of a
 // screen that can restart an app.
-import type { JSX, ParentProps } from "solid-js";
+import type { JSX } from "@solidjs/web";
+import type { ParentProps } from "solid-js";
 export function Section(props: ParentProps<{ title: string }>) {
   return (
     <section class="rounded-xl border border-edge bg-card p-4 mb-4 flex flex-col gap-2">
@@ -48,8 +49,7 @@ export function Bar(props: { used: number; total: number; alert?: boolean }) {
   return (
     <div class="h-2 grow rounded bg-edge overflow-hidden">
       <div
-        class="h-2 rounded"
-        classList={{ "bg-bad": props.alert === true, "bg-accent": props.alert !== true }}
+        class={["h-2 rounded", props.alert === true ? "bg-bad" : "bg-accent"]}
         style={{ width: `${pct()}%` }}
       />
     </div>
