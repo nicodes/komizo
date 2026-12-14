@@ -203,6 +203,15 @@ class ImmutableConsumer(unittest.TestCase):
         record = self.consumer.verify()
         self.assertIn('runtime/build.py', record['files'])
         result = self.consumer.render('a' * 40, 'b' * 64)
+        inputs = ROOT / 'postgres-runtime'
+        launcher = json.loads((inputs / 'su-exec/PIN.json').read_text())['builder_image']
+        runtime = json.loads((inputs / 'runtime/PIN.json').read_text())
+        self.assertEqual([line for line in result.splitlines() if line.startswith('FROM ')], [
+            f'FROM docker.io/library/{launcher} AS source-input',
+            f'FROM docker.io/library/{launcher} AS launcher',
+            f'FROM {runtime["builder"]} AS runtime-builder',
+            f'FROM {runtime["runtime_base"]}',
+        ])
         self.assertIn('https://codeload.github.com/nicodes/komizo/tar.gz/' + 'a' * 40, result)
         self.assertLess(result.index('sha256sum -c'), result.index('tar -xzf'))
         self.assertEqual(result.count('RUN /inputs/prepare-build.sh'), 1)
