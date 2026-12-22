@@ -174,7 +174,9 @@ def capture(project, stage, environment, *, pass_fds=(), timeout=900):
     target = installed['release_digest'] if installed is not None else 'absent'
     body = submission.request(project, instance, 'backup', environment, release_digest=target, timeout_seconds=remaining())
     result = submission.submit(config, body, timeout=remaining())
-    if not result['ok']: raise ValueError('protected encrypted backup did not complete')
+    if not result['ok']:
+        explained = submission.failure(result)
+        raise ValueError('protected encrypted backup did not complete' + ('; ' + explained if explained else ''))
     if result['backup']['status'] == 'absent':
         path = Path(stage) / 'first-deployment.json'
         with path.open('x') as output:

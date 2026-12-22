@@ -63,6 +63,11 @@ def require_provider(plan, provider, environment, lookup=authorize.api):
     return repo
 
 
+def reason(message, receipt):
+    explained = submission.failure(receipt)
+    return message + '; ' + explained if explained else message
+
+
 def apply(plan, environment, *, accepted=None, urls=None, ttl=3600, submit=submission.submit):
     application = plan['application']
     instance = 'pr-' + str(plan['pr'])
@@ -76,7 +81,7 @@ def apply(plan, environment, *, accepted=None, urls=None, ttl=3600, submit=submi
                                      ttl_seconds=ttl)
         receipt = submit(config, request)
         if not receipt['ok'] or receipt['phase'] != 'ready' or receipt['release_digest'] != accepted.release_digest:
-            raise ValueError('The exact Preview packet did not become ready')
+            raise ValueError(reason('The exact Preview packet did not become ready', receipt))
         return receipt
     # Teardown neither reads registry credentials nor evaluates application source.
     request_context = {key: value for key, value in environment.items()
@@ -90,7 +95,7 @@ def apply(plan, environment, *, accepted=None, urls=None, ttl=3600, submit=submi
                                 release_digest=installed['release_digest'])
     receipt = submit(config, remove)
     if not receipt['ok'] or receipt['phase'] != 'prepared_stopped':
-        raise ValueError('Preview removal did not complete')
+        raise ValueError(reason('Preview removal did not complete', receipt))
     return receipt
 
 
