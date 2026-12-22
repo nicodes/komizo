@@ -206,7 +206,7 @@ pub fn run(args: &[String], input: &mut dyn Read, output: &mut dyn Write) -> Res
             );
             match mode.as_str() {
                 "daemon" => daemon(),
-                "submit" => transport::submit(input, output),
+                "submit" => transport::submit(input, output, &mut std::io::stderr()),
                 "expire" => native::expire(),
                 "proxy-guard" => bootstrap::proxy_guard(),
                 "status" => {

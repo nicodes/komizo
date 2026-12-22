@@ -497,12 +497,15 @@ def ssh_arguments(config):
 def refusal(explained, proposed):
     """Explain the host's refusal frame without claiming more than it proves.
 
-    The host also sends this frame after admission, when an operation's
-    acknowledgment is lost; it then names the admitted (proposed) operation at
-    the top level. Any other top-level operation id is ignored."""
+    The host also sends this frame when an operation with the proposed id may
+    have been admitted or may still be in admission, for example when its
+    acknowledgment is lost or another copy of the request is being admitted;
+    it then names that operation at the top level. Any other top-level
+    operation id is ignored."""
     if proposed and explained is not None and explained.get('operation_id') == proposed:
-        return (f'Operation {proposed} was admitted but the host returned no receipt: '
-                f'{describe(explained, phase=True)}; inspect it before retrying')
+        return (f'Operation {proposed} may have been admitted or may still be in admission, '
+                f'and the host returned no receipt: {describe(explained, phase=True)}; '
+                'inspect it before retrying')
     if explained is not None:
         message = 'Host refused: ' + describe(explained)
     elif proposed:

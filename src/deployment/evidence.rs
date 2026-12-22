@@ -323,10 +323,10 @@ fn keep_end(mut text: String) -> String {
     text
 }
 
-/// Most secret values one redaction applies, and the largest alternation
-/// they may form. These are the limits of `observation::redact_values`.
-const MAX_SECRET_VALUES: usize = 1024;
-const MAX_PATTERN_BYTES: usize = 128 << 10;
+/// Most secret values one redaction applies; see
+/// `observation::within_redaction_limits` for the pattern limit.
+#[cfg(test)]
+const MAX_SECRET_VALUES: usize = observation::MAX_SECRET_VALUES;
 /// Largest secret file read for redaction.
 const MAX_SECRET_BYTES: usize = 128 << 10;
 
@@ -520,16 +520,12 @@ fn redacted(
     capture: &Capture,
 ) -> std::result::Result<(String, Vec<&'static str>), Unavailable> {
     let (values, sources) = secret_values(store, application, instance, task, request)?;
-    let pattern = values
-        .iter()
-        .map(|value| regex::escape(value).len())
-        .sum::<usize>()
-        + values.len().saturating_sub(1);
-    if values.len() > MAX_SECRET_VALUES || pattern > MAX_PATTERN_BYTES {
+    if !observation::within_redaction_limits(&values) {
         return Err(Unavailable::TooManyValues);
     }
-    // With both limits met the remaining refusal is the compiled pattern's
-    // size limit, a capacity limit of the same kind.
+    // Within these limits the engine does not refuse: it compiles no
+    // pattern and its own capacity is far larger. Any error is still a
+    // capacity refusal and withholds the text.
     let text =
         observation::redact_values(values, &decode(capture), capture.truncated(), !capture.eof)
             .map_err(|_| Unavailable::TooManyValues)?;
@@ -597,17 +593,19 @@ fn record(
 
 /// Keep a failed runner's report. Called by the controller after the runner
 /// has exited and its cgroup has been killed. Best effort: a missing report
-/// or a failed write never changes the task outcome.
+/// or a failed write never changes the task outcome. Returns the program's
+/// own exit code and signal from the report, so the operation's failure
+/// reason names the same status as this record.
 pub(crate) fn keep(
     store: &Store,
     operation_id: &str,
     task: &str,
     request: &[u8],
     receiver: Receiver,
-) {
-    if let Some(report) = receiver.take() {
-        let _ = record(store, operation_id, task, request, &report);
-    }
+) -> Option<(Option<i32>, Option<i32>)> {
+    let report = receiver.take()?;
+    let _ = record(store, operation_id, task, request, &report);
+    Some((report.exit_code, report.signal))
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,6 +1724,32 @@ bad"#
         store::atomic(&own, &serde_json::to_vec(&moved).unwrap(), 0o600).unwrap();
         let value = prepare_state(&fixture, &id, json!({}), b"text");
         assert_eq!(value["unavailable_reason"], "instance_record_unreadable");
+    }
+
+    #[test]
+    fn keeping_a_report_returns_the_program_status() {
+        let fixture = Fixture::new();
+        let id = fixture.operation(
+            'c',
+            "production",
+            &["staging", "jobs", "failed"],
+            "backup",
+            10,
+        );
+        let input = request("production", json!({}));
+        let (receiver, mut writer) = channel().unwrap();
+        writer
+            .write_all(
+                &report(ExitStatus::from_raw(3 << 8), None, Duration::from_secs(60)).unwrap(),
+            )
+            .unwrap();
+        drop(writer);
+        let status = keep(&fixture.store, &id, "backup", &input, receiver);
+        assert_eq!(status, Some((Some(3), None)));
+        assert_eq!(stored(&fixture, &id, "backup")["exit_code"], 3);
+        let (receiver, writer) = channel().unwrap();
+        drop(writer);
+        assert_eq!(keep(&fixture.store, &id, "backup", &input, receiver), None);
     }
 
     #[test]

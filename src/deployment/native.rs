@@ -654,17 +654,23 @@ fn run_task(
         );
         std::thread::sleep(Duration::from_millis(10));
     };
-    if !status.success()
-        && let Some(receiver) = receiver
-    {
+    if !status.success() {
         // The runner has exited and killed its cgroup; redaction and the
-        // journal write happen here, outside the task's lifetime.
-        super::evidence::keep(store, operation_id, kind, input, receiver);
+        // journal write happen here, outside the task's lifetime. The
+        // runner's own status only says that it failed; the reason carries
+        // the program's status from its report when there is one.
+        let (exit_code, signal) = receiver
+            .and_then(|receiver| super::evidence::keep(store, operation_id, kind, input, receiver))
+            .unwrap_or_else(|| {
+                use std::os::unix::process::ExitStatusExt;
+                (status.code(), status.signal())
+            });
+        return Err(super::failure::Failure::new(
+            super::failure::Reason::task_failed(kind, exit_code, signal),
+            "protected task did not complete successfully",
+        )
+        .into());
     }
-    ensure!(
-        status.success(),
-        "protected task did not complete successfully"
-    );
     system.kill_group(&group)?;
     task_quiescent(kind, operation_id)?;
     owner.write_all(b"D")?;
@@ -1662,6 +1668,11 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
         // Each measurement is sized from the artifact; see
         // `capacity::staging_requirement` for what is live on disk after it.
         let required = |staging| staging_required(staging, policy);
+        // A disk refusal names the artifact it was measured for.
+        let check = |bytes| {
+            gate.check(bytes)
+                .map_err(|error| super::failure::artifact(error, key))
+        };
         let (mut registry, manifest) = Registry::new(
             artifact.reference(),
             job.request.registry.as_ref(),
@@ -1672,7 +1683,7 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
             Artifact::Image { config_digest, .. } => {
                 // Only the bounded manifest is fetched, into memory.
                 let image = registry.image_manifest(&manifest, artifact, policy)?;
-                gate.check(required(capacity::Staging::ImageFetch {
+                check(required(capacity::Staging::ImageFetch {
                     raw: image.raw_bytes(),
                     layers: image.layers(),
                 })?)?;
@@ -1685,7 +1696,7 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
                     unpacked: sizes.unpacked,
                     layers: image.layers(),
                 })
-                .and_then(|bytes| gate.check(bytes))
+                .and_then(check)
                 .and_then(|()| engine.import(&file, config_digest));
                 let cleaned = fs::remove_file(&file);
                 imported?;
@@ -1710,7 +1721,7 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
                     &targets,
                     policy,
                     job.deadline,
-                    &|bytes| gate.check(bytes),
+                    &check,
                     |file| registry.static_archive(&manifest, artifact, file, policy),
                 )?;
             }
@@ -1738,7 +1749,10 @@ fn preview_capacity(store: &Store, policy: &Policy, instance: &str) -> Result<()
         .count();
     ensure!(
         active < preview.max_instances as usize,
-        "application preview capacity refuses another full instance"
+        super::failure::Failure::new(
+            super::failure::Reason::PreviewCapacity,
+            "application preview capacity refuses another full instance"
+        )
     );
     Ok(())
 }
@@ -2587,6 +2601,15 @@ impl std::fmt::Display for StartupFailure {
     }
 }
 impl std::error::Error for StartupFailure {}
+impl StartupFailure {
+    pub(super) fn reason(&self) -> super::failure::Reason {
+        super::failure::Reason::Startup {
+            service: super::failure::Name::new(&self.service),
+            stage: self.stage.key(),
+            category: self.category,
+        }
+    }
+}
 
 fn start_service(
     store: &Store,
@@ -5040,7 +5063,11 @@ pub fn expire() -> Result<()> {
         }
         let request = json!({"kind":"komizo.request","version":1,"authority":"owner","application":installed.application,"instance":installed.instance,"action":"remove","release_digest":installed.release_digest,"nonce":store::identity()?,"issued_at":now,"expires_at":now+120,"timeout_seconds":1200});
         let mut response = Vec::new();
-        super::transport::submit(&mut &canonical(&request)?[..], &mut response)?;
+        super::transport::submit(
+            &mut &canonical(&request)?[..],
+            &mut response,
+            &mut std::io::stderr(),
+        )?;
         let value = bounded_value(&response, 16384)?;
         ensure!(
             value["ok"] == true,

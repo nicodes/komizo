@@ -69,6 +69,8 @@ def prepare(report, *, source_candidate=False):
     denied=runtime.submit(runtime.request('pgbox','deploy',registry.digest(registry.canonical(other)),instance='pr-8',
         release=other,ttl_seconds=60))
     if denied.get('ok') is not False:raise ValueError('preview maximum admitted another full database instance')
+    if [(d.get('operation_id'),d.get('reason')) for d in runtime.LAST_DIAGNOSTICS]!=[(denied['operation_id'],'preview_capacity')]:
+        raise ValueError('preview maximum refusal did not name its reason: '+json.dumps(runtime.LAST_DIAGNOSTICS))
     # Admit the instance count, then make the complete reservation impossible.
     # A reviewed preparation program would write a marker immediately on entry;
     # refusal must precede that credential-effect boundary, not merely roll back
@@ -95,6 +97,31 @@ def prepare(report, *, source_candidate=False):
                 or marker.exists() or credential.read_bytes()!=credential_before or allocations.read_bytes()!=before
                 or Path('/var/lib/komizo/preview-prepared/pgbox--pr-8.json').exists()):
             raise ValueError('preview capacity refusal crossed its credential preparation boundary')
+        # Mirror Capacity::admit on the settled allocations: pools are checked in
+        # the order instances, production (with the startup reserve), previews,
+        # startup, host, and the first that refuses is reported.
+        records=json.loads(before);own=policy['previews']['limits']['memory_bytes'];own_startup=policy.get('startup_memory_bytes',0)
+        others=[r for key,r in records.items() if key!='pgbox--pr-8']
+        production=sum(r['memory_reservation_bytes'] for r in others if r['instance']=='production')
+        previews=sum(r['memory_reservation_bytes'] for r in others if r['instance']!='production')+own
+        startup_reserve=max(own_startup,capacity.get('startup_reserve_bytes',capacity['startup_memory_bytes']))
+        host=production+previews+capacity['infrastructure_reserve_bytes']+startup_reserve
+        expected=next(pool for pool,required,available in [
+            ('instances',len(others)+1,capacity['max_instances']),
+            ('production',production+startup_reserve,capacity['production']['memory_bytes']),
+            ('previews',previews,capacity['previews']['memory_bytes']),
+            ('startup',own_startup,capacity['startup_memory_bytes']),
+            ('host',host,capacity['limits']['memory_bytes'])] if required>available)
+        failure=json.loads((Path('/var/lib/komizo/journal')/refused_capacity['operation_id']/'failure.json').read_bytes())
+        facts=failure.get('facts',{})
+        if (failure.get('reason')!='capacity' or facts.get('pool')!=expected
+                or (expected!='instances' and not facts['pool_required_bytes']>facts['pool_available_bytes'])):
+            raise ValueError('preview capacity failure journal lacks its typed reason: '+json.dumps(failure)+' expected pool '+expected)
+        public={key:facts[key] for key in ('pool','required_bytes') if key in facts}
+        diagnostics=runtime.LAST_DIAGNOSTICS
+        if (len(diagnostics)!=1 or diagnostics[0].get('operation_id')!=refused_capacity['operation_id']
+                or diagnostics[0].get('reason')!='capacity' or diagnostics[0].get('facts')!=public):
+            raise ValueError('preview capacity refusal did not name its pool and own requirement: '+json.dumps(diagnostics))
         write(ROOT/'capacity-prepare-refusal.json',{'instance':'pr-8','operation_id':refused_capacity['operation_id'],
             'preparation_entered':False,'credential_bytes_unchanged':True,'allocations_unchanged':True})
     finally:write(path,saved)
@@ -102,6 +129,9 @@ def prepare(report, *, source_candidate=False):
     refused=runtime.submit(runtime.request('pgbox','deploy',registry.digest(registry.canonical(unsafe)),instance='pr-8',
         release=unsafe,ttl_seconds=60))
     if refused.get('kind')!='komizo.error':raise ValueError('preview selected an unapproved route hostname')
+    # Release policy is checked before the request authenticates; that refusal stays generic.
+    if runtime.LAST_DIAGNOSTICS:
+        raise ValueError('a refusal before authentication carried a diagnostic: '+json.dumps(runtime.LAST_DIAGNOSTICS))
     report['preview']={'instance':instance,'release_digest':identity,'expires_at':value['expires_at'],
         'volume':preview_volume['name'],'volume_record':preview_volume,'network_names':[record['name'] for record in value['resources']['networks'].values()],
         'production_volume':production_volume['name']}

@@ -1,6 +1,7 @@
 use anyhow::Result;
 use komizo::deployment::{
     controller::{self, Backend, Coordinator, Job},
+    failure,
     store::{self, Operation, Store},
     *,
 };
@@ -581,4 +582,291 @@ fn a_conflicting_udp_grant_refuses_start_but_never_stop_and_inspection_shows_the
         assert!(Instant::now() < deadline, "stop was not admitted");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn diagnostic(error: &anyhow::Error) -> Option<Value> {
+    error
+        .downcast_ref::<failure::Diagnostic>()
+        .map(|d| serde_json::from_slice(d.line()).unwrap())
+}
+
+fn respond(completion: komizo::deployment::transport::Completion) -> (Result<()>, Vec<u8>) {
+    use std::{io::Read, os::unix::net::UnixStream};
+    let (mut writer, mut reader) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let result = std::thread::spawn(move || completion(&mut writer));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    (result.join().unwrap(), bytes)
+}
+
+fn refusals(c: &Coordinator, ring: &str) -> Vec<Value> {
+    let mut entries = fs::read_dir(c.store.root.join("refusals").join(ring))
+        .unwrap()
+        .map(|entry| {
+            serde_json::from_slice::<Value>(&fs::read(entry.unwrap().path()).unwrap()).unwrap()
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by_key(|entry| entry["sequence"].as_u64());
+    entries
+}
+
+#[test]
+fn refusals_before_authentication_stay_generic_and_keep_no_text() {
+    let (_dir, c, gate, _calls, request) = setup(false);
+    let submit = |value: &Value, uid: u32| {
+        c.admit(serde_json::to_vec(value).unwrap(), uid, 1000, &mut |_| {
+            panic!("refusal fetched remote keys")
+        })
+    };
+    let mut unknown = request.clone();
+    unknown["application"] = json!("unknown");
+    let mut unscoped = request.clone();
+    unscoped["application"] = json!("../mailroom");
+    let mut expired = request.clone();
+    expired["expires_at"] = json!(900);
+    // Release policy is checked inside authority admission, before the
+    // request is authenticated, so its refusal stays generic too.
+    let mut route = request.clone();
+    route["release"]["workload"]["routes"][0]["host"] = json!("unapproved.example");
+    route["release_digest"] = json!(
+        read_release(&serde_json::to_vec(&route["release"]).unwrap())
+            .unwrap()
+            .digest
+    );
+    let mut errors = vec![
+        ("policy", submit(&unknown, 0).err().unwrap()),
+        ("policy", submit(&unscoped, 0).err().unwrap()),
+        ("authority", submit(&expired, 0).err().unwrap()),
+        ("authority", submit(&request, 1000).err().unwrap()),
+        ("authority", submit(&route, 0).err().unwrap()),
+        (
+            "document",
+            c.admit(b"{not json".to_vec(), 0, 1000, &mut |_| panic!())
+                .err()
+                .unwrap(),
+        ),
+    ];
+    drop(submit(&request, 0).unwrap());
+    gate.send(()).unwrap();
+    let id = store::operation_identity(&serde_json::from_value(request.clone()).unwrap()).unwrap();
+    assert!(wait(&c.store, &id).ok);
+    // A replayed request is refused before any instance state is read.
+    errors.push(("replay", submit(&request, 0).err().unwrap()));
+    for (_, error) in &errors {
+        assert!(diagnostic(error).is_none(), "{error:#}");
+    }
+    let journal = refusals(&c, "unauthenticated");
+    assert_eq!(journal.len(), errors.len());
+    for (entry, (step, _)) in journal.iter().zip(&errors) {
+        assert_eq!(entry["authenticated"], false);
+        assert_eq!(entry["step"], *step);
+        assert!(entry.get("context").is_none() && entry.get("reason").is_none());
+        assert!(!entry.to_string().contains("unapproved"));
+    }
+    assert_eq!(journal[0]["application"], "unknown");
+    assert!(journal[1].get("application").is_none());
+    assert_eq!(journal[3]["peer_uid"], 1000);
+    assert!(!c.store.root.join("refusals/authenticated").exists());
+}
+
+#[test]
+fn concurrent_copies_of_one_request_never_hide_its_operation() {
+    let (_dir, c, gate, _calls, mut request) = setup(false);
+    let c = &c;
+    for attempt in 0..40u32 {
+        request["nonce"] = json!(format!("{:032x}", 0xabc000 + attempt));
+        let id =
+            store::operation_identity(&serde_json::from_value(request.clone()).unwrap()).unwrap();
+        let body = serde_json::to_vec(&request).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let results = std::thread::scope(|scope| {
+            let copies = (0..2)
+                .map(|_| {
+                    let (body, barrier) = (body.clone(), &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        c.admit(body, 0, 1000, &mut |_| panic!())
+                    })
+                })
+                .collect::<Vec<_>>();
+            copies
+                .into_iter()
+                .map(|copy| copy.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut admitted = 0;
+        let mut plain = 0;
+        for result in results {
+            match result {
+                Ok(completion) => {
+                    admitted += 1;
+                    drop(completion);
+                }
+                Err(error) => {
+                    if let Some(line) = diagnostic(&error) {
+                        match line.get("operation_id") {
+                            Some(named) => {
+                                assert_eq!(named, &json!(id));
+                                assert_eq!(line["reason"], "acknowledgment_uncertain");
+                            }
+                            None => plain += 1,
+                        }
+                    }
+                }
+            }
+        }
+        assert!(admitted <= 1);
+        if admitted == 1 {
+            gate.send(()).unwrap();
+            assert!(wait(&c.store, &id).ok);
+        }
+        // A line without an operation is a promise that none was recorded.
+        assert!(
+            plain == 0 || c.store.operation(&id).is_err(),
+            "attempt {attempt}"
+        );
+    }
+}
+
+#[test]
+fn authenticated_refusal_names_its_reason_without_an_operation() {
+    let (_dir, c, gate, _calls, mut request) = setup(false);
+    let submit = |value: &Value| {
+        c.admit(
+            serde_json::to_vec(value).unwrap(),
+            0,
+            1000,
+            &mut |_| panic!(),
+        )
+    };
+    let first =
+        store::operation_identity(&serde_json::from_value(request.clone()).unwrap()).unwrap();
+    let pending = submit(&request).unwrap();
+    request["nonce"] = json!("d".repeat(32));
+    let second =
+        store::operation_identity(&serde_json::from_value(request.clone()).unwrap()).unwrap();
+    let error = submit(&request).err().unwrap();
+    let line = diagnostic(&error).unwrap();
+    assert_eq!(
+        line,
+        json!({"kind":"komizo.diagnostic","version":1,"code":"request_refused",
+            "reason":"active_operation","facts":{}})
+    );
+    assert!(!line.to_string().contains("instance already has"));
+    // No top-level operation identity means no operation was recorded.
+    assert!(c.store.operation(&second).is_err());
+    gate.send(()).unwrap();
+    let (result, bytes) = respond(pending);
+    result.unwrap();
+    let receipt: Operation = serde_json::from_slice(&bytes).unwrap();
+    assert!(receipt.ok && receipt.operation_id == first);
+    let entry = refusals(&c, "authenticated").pop().unwrap();
+    assert_eq!(entry["authenticated"], true);
+    assert_eq!(entry["reason"], "active_operation");
+    assert_eq!(entry["operation_id"], second.as_str());
+    assert_eq!(entry["application"], "mailroom");
+}
+
+#[test]
+fn failed_operation_sends_one_typed_line_before_its_unchanged_receipt() {
+    let (_dir, c, gate, _calls, mut request) = setup(true);
+    let id = store::operation_identity(&serde_json::from_value(request.clone()).unwrap()).unwrap();
+    let completion = c
+        .admit(
+            serde_json::to_vec(&request).unwrap(),
+            0,
+            1000,
+            &mut |_| panic!(),
+        )
+        .unwrap();
+    gate.send(()).unwrap();
+    let (result, bytes) = respond(completion);
+    result.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let lines = text.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].len() <= failure::MAX_DIAGNOSTIC_BYTES);
+    assert!(!lines[0].contains("simulated"));
+    assert_eq!(
+        serde_json::from_str::<Value>(lines[0]).unwrap(),
+        json!({"kind":"komizo.diagnostic","version":1,"operation_id":id,"phase":"jobs",
+            "code":"jobs_failed","reason":"unclassified","facts":{}})
+    );
+    let receipt = c.store.operation(&id).unwrap();
+    assert_eq!(lines[1], serde_json::to_string(&receipt).unwrap());
+    assert_eq!(receipt.phase, "needs_reconciliation");
+    let journal: Value = serde_json::from_slice(
+        &fs::read(c.store.root.join("journal").join(&id).join("failure.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(journal["code"], "jobs_failed");
+    assert_eq!(journal["reason"], "unclassified");
+    assert_eq!(journal["facts"], json!({}));
+    assert!(journal["context"].as_str().unwrap().contains("simulated"));
+
+    request["nonce"] = json!("c".repeat(32));
+    let error = c
+        .admit(
+            serde_json::to_vec(&request).unwrap(),
+            0,
+            1000,
+            &mut |_| panic!(),
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        diagnostic(&error).unwrap(),
+        json!({"kind":"komizo.diagnostic","version":1,"code":"request_refused",
+            "reason":"instance_needs_reconciliation","facts":{"operation_id":id}})
+    );
+}
+
+#[test]
+fn refusal_after_an_operation_was_recorded_names_it_as_uncertain() {
+    struct Unrecordable;
+    impl Backend for Unrecordable {
+        fn execute(
+            &self,
+            store: &Store,
+            _: &Policy,
+            _: &Job,
+            operation: &mut Operation,
+        ) -> Result<()> {
+            controller::advance(store, operation, "staging")?;
+            // The failure journal cannot be written, so the worker drops
+            // its acknowledgment.
+            fs::create_dir_all(
+                store
+                    .root
+                    .join("journal")
+                    .join(&operation.operation_id)
+                    .join("failure.json"),
+            )?;
+            anyhow::bail!("simulated effect failure")
+        }
+    }
+    let (_dir, original, _gate, _calls, request) = setup(false);
+    let (state, policies) = (original.store.root.clone(), original.policies.clone());
+    drop(original);
+    let c = Coordinator::new(state, policies, Arc::new(Unrecordable)).unwrap();
+    let id = store::operation_identity(&serde_json::from_value(request.clone()).unwrap()).unwrap();
+    let completion = c
+        .admit(
+            serde_json::to_vec(&request).unwrap(),
+            0,
+            1000,
+            &mut |_| panic!(),
+        )
+        .unwrap();
+    let (result, bytes) = respond(completion);
+    assert!(bytes.is_empty());
+    let error = result.err().unwrap();
+    assert_eq!(
+        diagnostic(&error).unwrap(),
+        json!({"kind":"komizo.diagnostic","version":1,"operation_id":id,"phase":"staging",
+            "code":"request_refused","reason":"acknowledgment_uncertain","facts":{}})
+    );
 }

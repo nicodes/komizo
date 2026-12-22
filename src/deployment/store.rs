@@ -705,6 +705,16 @@ impl Store {
         }
         Ok(Some(Guard(file)))
     }
+    /// Whether a request's nonce is already reserved. Read only.
+    pub fn nonce_used(&self, request: &Request) -> Result<bool> {
+        ensure!(hex(&request.nonce, 32), "invalid admission record");
+        let key = Self::instance_key(&request.application, &request.instance)?;
+        match fs::symlink_metadata(self.root.join("nonces").join(key).join(&request.nonce)) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
     pub fn reserve(
         &self,
         request: &Request,

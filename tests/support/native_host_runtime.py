@@ -280,6 +280,10 @@ def submit_failure(value):
         'stdout_sha256':'sha256:'+hashlib.sha256(value.stdout).hexdigest(),'stderr':'; '.join(errors)[:512]}
 
 
+# Diagnostic lines the last submit wrote to stderr.
+LAST_DIAGNOSTICS=[]
+
+
 def submit(body):
     stop=threading.Event();worker=None
     if body['action']=='deploy':
@@ -317,6 +321,7 @@ def submit(body):
         worker=threading.Thread(target=sample,daemon=True);worker.start()
     try:
         value=run([BINARY,'submit'],input=registry.canonical(body),ok=False,timeout=body['timeout_seconds']+35)
+        LAST_DIAGNOSTICS[:]=[json.loads(line) for line in value.stderr.splitlines() if line.startswith(b'{"kind":"komizo.diagnostic"')]
         try:return json.loads(value.stdout)
         except (json.JSONDecodeError,UnicodeDecodeError):
             raise ValueError('native submit returned no JSON result: '+json.dumps(submit_failure(value),sort_keys=True)) from None

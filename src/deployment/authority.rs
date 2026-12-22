@@ -15,6 +15,10 @@ pub struct PublicKey {
 }
 pub type KeyProvider<'a> = dyn FnMut(&str) -> Result<PublicKey> + 'a;
 
+/// Bounds of an owner `secret-set` batch.
+pub const MAX_SECRET_UPDATES: usize = 32;
+pub const MAX_SECRET_VALUE_BYTES: usize = 128 << 10;
+
 pub struct AdmittedRequest {
     pub request: Request,
     pub digest: String,
@@ -343,7 +347,7 @@ pub fn admit(
         "secret update requires the owner secret operation"
     );
     ensure!(
-        request.secret_updates.len() <= 32,
+        request.secret_updates.len() <= MAX_SECRET_UPDATES,
         "too many owner secret updates"
     );
     let mut references = std::collections::BTreeSet::new();
@@ -355,7 +359,7 @@ pub fn admit(
                 && hex(&update.expected_generation, 32)
                 && references.insert(&update.reference)
                 && !update.value.is_empty()
-                && update.value.len() <= 128 << 10
+                && update.value.len() <= MAX_SECRET_VALUE_BYTES
                 && ["environment-file", "opaque"].contains(&update.format.as_str()),
             "invalid owner secret update"
         );

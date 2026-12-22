@@ -207,7 +207,7 @@ class RefusalReports(unittest.TestCase):
 
 def diagnostic(**fields):
     value = {'kind': 'komizo.diagnostic', 'version': 1, 'code': 'request_refused', 'reason': 'disk_reserve',
-             'facts': {'required_bytes': 10, 'available_bytes': 4, 'artifact': 'web'}, **fields}
+             'facts': {'required_bytes': 10, 'artifact': 'web'}, **fields}
     return json.dumps({key: item for key, item in value.items() if item is not None}).encode()
 
 
@@ -233,7 +233,7 @@ class HostDiagnostics(unittest.TestCase):
     def test_a_refusal_names_the_host_reason_and_keeps_the_admission_warning(self):
         stderr = b'komizo-box: private detail secret-token\n' + diagnostic() + b'\n'
         self.assertEqual(self.refusal(stderr),
-                         'Host refused: disk_reserve (required_bytes=10, available_bytes=4, artifact=web) '
+                         'Host refused: disk_reserve (required_bytes=10, artifact=web) '
                          '[code request_refused]; proposed operation ' + self.proposed
                          + ' is not confirmed admitted; inspect before retrying')
 
@@ -257,19 +257,21 @@ class HostDiagnostics(unittest.TestCase):
         self.assertEqual(self.refusal(diagnostic(operation_id='c'*32, phase='jobs', facts={}), inspect),
                          'Host refused: disk_reserve [code request_refused]')
 
-    def test_a_refusal_naming_the_proposed_operation_says_it_was_admitted_without_claiming_failure(self):
-        stderr = diagnostic(operation_id=self.proposed, phase='staging', reason='deadline_exceeded',
-                            facts={'elapsed_seconds': 90})
-        self.assertEqual(self.refusal(stderr), f'Operation {self.proposed} was admitted but the host returned no '
-                         'receipt: deadline_exceeded in staging (elapsed_seconds=90) [code request_refused]; '
+    def test_a_refusal_naming_the_proposed_operation_says_it_may_have_been_admitted(self):
+        stderr = diagnostic(operation_id=self.proposed, phase='staging', reason='acknowledgment_uncertain',
+                            facts={})
+        self.assertEqual(self.refusal(stderr), f'Operation {self.proposed} may have been admitted or may still be '
+                         'in admission, and the host returned no receipt: acknowledgment_uncertain in staging '
+                         '[code request_refused]; inspect it before retrying')
+        self.assertEqual(self.refusal(diagnostic(operation_id=self.proposed, reason='acknowledgment_uncertain',
+                                                 facts={})),
+                         f'Operation {self.proposed} may have been admitted or may still be in admission, and the '
+                         'host returned no receipt: acknowledgment_uncertain [code request_refused]; '
                          'inspect it before retrying')
-        self.assertEqual(self.refusal(diagnostic(operation_id=self.proposed, reason='unclassified', facts={})),
-                         f'Operation {self.proposed} was admitted but the host returned no receipt: '
-                         'unclassified [code request_refused]; inspect it before retrying')
 
     def test_a_refusal_naming_another_operation_ignores_that_id(self):
         message = self.refusal(diagnostic(operation_id='c'*32, phase='jobs'))
-        self.assertEqual(message, 'Host refused: disk_reserve (required_bytes=10, available_bytes=4, artifact=web) '
+        self.assertEqual(message, 'Host refused: disk_reserve (required_bytes=10, artifact=web) '
                          '[code request_refused]; proposed operation ' + self.proposed
                          + ' is not confirmed admitted; inspect before retrying')
         self.assertNotIn('c'*32, message); self.assertNotIn('failed', message)
@@ -392,7 +394,7 @@ class HostDiagnostics(unittest.TestCase):
                    'instance': 'production', 'timeout_seconds': 60}
         host = ('import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(%r); '
                 'sys.stderr.buffer.write(b"komizo-box: private secret-token\\n" + %r + b"\\n"); raise SystemExit(1)'
-                % (submission.REFUSAL, diagnostic(reason='capacity', code='capacity', facts={'pool': 'disk'})))
+                % (submission.REFUSAL, diagnostic(reason='capacity', code='capacity', facts={'pool': 'previews', 'required_bytes': 9})))
         arguments = ['submission.py', '--application', 'mailroom', '--action', 'inspect',
                      '--release-digest', 'current', '--ssh-config', str(self.config)]
         cwd = os.getcwd(); os.chdir(self.temp.name); self.addCleanup(os.chdir, cwd)
@@ -405,7 +407,7 @@ class HostDiagnostics(unittest.TestCase):
             submission.main()
         self.assertEqual(exited.exception.code, 1)
         self.assertEqual(stdout.getvalue(), '')
-        self.assertEqual(stderr.getvalue(), 'Host refused: capacity (pool=disk).\n')
+        self.assertEqual(stderr.getvalue(), 'Host refused: capacity (pool=previews, required_bytes=9).\n')
         self.assertEqual(output.read_text(), '')
         self.assertFalse(Path(self.temp.name, '.artifacts').exists())
 
@@ -414,7 +416,7 @@ class ScriptRefusals(unittest.TestCase):
     """Scripts that call `submit()` print a refusal's typed text through their own refusal line."""
 
     def test_packet_scripts_print_a_host_refusal(self):
-        refused = submission.HostRefusal('Host refused: capacity (pool=disk); proposed operation ' + 'b'*32
+        refused = submission.HostRefusal('Host refused: capacity (pool=previews, required_bytes=9); proposed operation ' + 'b'*32
                                          + ' is not confirmed admitted; inspect before retrying')
         scripts = Path(__file__).resolve().parents[1] / 'scripts'
         for name, prefix in [('packet_backup.py', 'Packet backup refused: '),
