@@ -56,77 +56,369 @@ impl<R: Read> Read for Deadline<R> {
     }
 }
 
+/// What `tar_footprint` learned about a tar stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Footprint {
+    /// Disk space the stream takes once unpacked, counted from headers that
+    /// both tar readers involved read identically.
+    Counted(u64),
+    /// The stream could not be counted exactly enough; use the policy bound.
+    Uncounted,
+    /// The stream carries a sparse member: an old GNU sparse (`S`) entry or
+    /// `GNU.sparse.*` PAX records. Its logical size is not in the stream.
+    Sparse,
+}
+impl Footprint {
+    pub fn bytes(self) -> Option<u64> {
+        match self {
+            Footprint::Counted(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+}
+
+/// The largest GNU long-name or PAX extension the engine's reader accepts.
+const TAR_SPECIAL_MAX: i64 = 1 << 20;
+const TAR_BLOCK: usize = 512;
+
+/// Read until `buffer` is full or the source ends; returns the bytes read.
+fn fill<R: Read>(source: &mut R, buffer: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buffer.len() {
+        match source.read(&mut buffer[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+/// Discard exactly `amount` bytes; false when the stream ends or fails first.
+fn discard<R: Read>(source: &mut R, mut amount: u64) -> bool {
+    let mut buffer = [0u8; 32768];
+    while amount > 0 {
+        let size = amount.min(buffer.len() as u64) as usize;
+        if !matches!(fill(source, &mut buffer[..size]), Ok(n) if n == size) {
+            return false;
+        }
+        amount -= size as u64;
+    }
+    true
+}
+fn padded(size: u64) -> Option<u64> {
+    size.checked_next_multiple_of(TAR_BLOCK as u64)
+}
+fn c_string(field: &[u8]) -> &[u8] {
+    field.split(|byte| *byte == 0).next().unwrap_or_default()
+}
+/// Go `archive/tar` octal parsing: trim spaces and NULs at both ends, stop at
+/// the first NUL, parse base 8. The value may wrap negative, as in Go.
+fn go_octal(field: &[u8]) -> Option<i64> {
+    let start = field.iter().position(|b| !matches!(b, b' ' | 0));
+    let Some(start) = start else { return Some(0) };
+    let end = field.iter().rposition(|b| !matches!(b, b' ' | 0)).unwrap() + 1;
+    let digits = c_string(&field[start..end]);
+    if digits.is_empty() || !digits.iter().all(|b| (b'0'..=b'7').contains(b)) {
+        return None;
+    }
+    let mut value = 0u64;
+    for digit in digits {
+        value = value.checked_mul(8)?.checked_add(u64::from(digit - b'0'))?;
+    }
+    Some(value as i64)
+}
+/// Go `archive/tar` numeric parsing: base-256 when the high bit is set.
+fn go_numeric(field: &[u8]) -> Option<i64> {
+    let Some(first) = field.first() else {
+        return Some(0);
+    };
+    if first & 0x80 == 0 {
+        return go_octal(field);
+    }
+    let invert = if first & 0x40 != 0 { 0xff } else { 0 };
+    let mut value = 0u64;
+    for (index, byte) in field.iter().enumerate() {
+        let mut byte = byte ^ invert;
+        if index == 0 {
+            byte &= 0x7f;
+        }
+        if value >> 56 > 0 {
+            return None;
+        }
+        value = value << 8 | u64::from(byte);
+    }
+    if value >> 63 > 0 {
+        return None;
+    }
+    Some(if invert == 0xff {
+        !(value as i64)
+    } else {
+        value as i64
+    })
+}
+/// One header block as the engine's reader (Go `archive/tar`) sees it, and
+/// whether Komizo's own reader (`tar` raw mode) reads the same name and
+/// checksum from it. `None` where the engine's reader refuses the block.
+struct TarHeader {
+    kind: u8,
+    name: Vec<u8>,
+    size: i64,
+    agreed: bool,
+}
+fn tar_header(block: &[u8; TAR_BLOCK]) -> Option<TarHeader> {
+    let stored = go_octal(&block[148..156])?;
+    let (mut unsigned, mut signed) = (0i64, 0i64);
+    for (index, byte) in block.iter().enumerate() {
+        let byte = if (148..156).contains(&index) {
+            b' '
+        } else {
+            *byte
+        };
+        unsigned += i64::from(byte);
+        signed += i64::from(byte as i8);
+    }
+    if stored != unsigned && stored != signed {
+        return None;
+    }
+    let (magic, version, trailer) = (&block[257..263], &block[263..265], &block[508..512]);
+    let ustar = magic == b"ustar\0" && trailer != b"tar\0";
+    let star = magic == b"ustar\0" && trailer == b"tar\0";
+    let gnu = magic == b"ustar " && version == b" \0";
+    let size = go_numeric(&block[124..136])?;
+    for field in [
+        &block[100..108],
+        &block[108..116],
+        &block[116..124],
+        &block[136..148],
+    ] {
+        go_numeric(field)?;
+    }
+    let mut name = c_string(&block[..100]).to_vec();
+    let mut fallback = false;
+    if ustar || star || gnu {
+        go_numeric(&block[329..337])?;
+        go_numeric(&block[337..345])?;
+    }
+    let prefix = if ustar {
+        c_string(&block[345..500])
+    } else if star {
+        go_numeric(&block[476..488])?;
+        go_numeric(&block[488..500])?;
+        c_string(&block[345..476])
+    } else if gnu {
+        // Go reads a GNU header whose times do not parse as a pre-Go 1.8
+        // header with a USTAR prefix.
+        fallback = [&block[345..357], &block[357..369]]
+            .iter()
+            .any(|field| field[0] != 0 && go_numeric(field).is_none());
+        let prefix = c_string(&block[345..500]);
+        if fallback && prefix.is_ascii() {
+            prefix
+        } else {
+            &[]
+        }
+    } else {
+        &[]
+    };
+    if !prefix.is_empty() {
+        name = [prefix, b"/", &name].concat();
+    }
+    let raw = tar::Header::from_byte_slice(block);
+    let agreed = (ustar || (gnu && !fallback))
+        && stored == unsigned
+        && raw.cksum().ok() == u32::try_from(unsigned).ok()
+        && *raw.path_bytes() == *name;
+    Some(TarHeader {
+        kind: block[156],
+        name,
+        size,
+        agreed,
+    })
+}
+/// Go `archive/tar` PAX record parsing (`%d %s=%s\n`); `None` where Go
+/// refuses the extension.
+fn pax_records(mut data: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
+    let mut records = Vec::new();
+    while !data.is_empty() {
+        let space = data.iter().position(|byte| *byte == b' ')?;
+        let length = std::str::from_utf8(&data[..space])
+            .ok()?
+            .parse::<i64>()
+            .ok()?;
+        if length < 5 || length as u64 > data.len() as u64 || length as usize <= space + 1 {
+            return None;
+        }
+        let record = &data[space + 1..length as usize];
+        let (body, newline) = record.split_at(record.len() - 1);
+        if newline != b"\n" {
+            return None;
+        }
+        let equals = body.iter().position(|byte| *byte == b'=')?;
+        records.push((&body[..equals], &body[equals + 1..]));
+        data = &data[length as usize..];
+    }
+    Some(records)
+}
+
 /// Count, without unpacking, the disk space a tar stream takes once unpacked.
 ///
-/// Every header in the stream is read; member content is skipped. Each member
-/// of any type (file, directory, link, device, FIFO, sparse file) is charged
-/// one block for its inode and directory entry, its content rounded up to
-/// whole blocks, and one block for each parent directory it implies that the
-/// previous member's path did not already contain. A sparse member is charged
-/// for its stored bytes. GNU long-name and PAX extension headers are read (at
-/// most 64 KiB each) to learn the real path and are not charged; their bytes
-/// still count towards `max_content`. All headers count towards `max_headers`.
+/// Headers are read as the container engine's reader (Go `archive/tar`)
+/// reads them: two zero blocks (or one before the end) end the stream; PAX
+/// `x` records and GNU long names apply to the next member; `g` records apply
+/// to none; a `'\0'` member named with a trailing `/` is a directory; link,
+/// symlink, device, directory and FIFO members carry no content whatever
+/// their size field says. Content is skipped, never held.
 ///
-/// Returns `None` when the stream cannot be counted exactly enough: a header
-/// fails to parse or its checksum, the stream ends early, a PAX header
-/// overrides a member's size (raw parsing would then disagree with the
-/// engine's), extension data exceeds 64 KiB, more than `max_headers` headers or
-/// more than `max_content` content bytes are declared, the count overflows, or
-/// `deadline` passes. Callers then fall back to the policy bound. Reading stops
-/// at the end-of-archive marker; anything after it is the caller's to read.
-/// Memory is bounded by one header, one extension and one path.
+/// Each member is charged one 4 KiB block for its inode and directory entry,
+/// its file content and any `SCHILY.xattr.*` values rounded up to whole
+/// blocks, and one block for each parent directory it implies that the
+/// previous member's path did not already contain.
+///
+/// The count is `Uncounted` (callers fall back to the policy bound) unless
+/// every header is also read identically by Komizo's own raw reader, which
+/// skips each member's size field: a header-only member with a nonzero size,
+/// a `'\0'` or regular member named with a trailing `/`, a PAX `size`
+/// override, a header whose name, size or checksum the two readers decode
+/// differently, a STAR, V7 or pre-Go 1.8 GNU header, a member type the
+/// engine's storage does not unpack, a stream the engine's reader refuses,
+/// more than `max_headers` headers, more than `max_content` content bytes,
+/// overflow, or the `deadline` all decline the count. After a disagreement
+/// the stream is still read as the engine reads it, so a sparse member
+/// anywhere the engine would reach yields `Sparse`. Memory is bounded by one
+/// block, one 1 MiB extension and one path.
 pub fn tar_footprint<R: Read>(
     source: R,
     deadline: Instant,
     max_headers: u64,
     max_content: u64,
-) -> Option<u64> {
+) -> Footprint {
     const BLOCK: u64 = super::capacity::STAGING_BLOCK;
-    let mut archive = tar::Archive::new(Deadline { source, deadline });
-    let mut total = 0u64;
-    let mut headers = 0u64;
-    let mut content = 0u64;
+    let mut source = Deadline { source, deadline };
+    let mut block = [0u8; TAR_BLOCK];
+    let (mut total, mut headers, mut content) = (0u64, 0u64, 0u64);
+    let mut agreed = true;
     let mut previous = Vec::<Vec<u8>>::new();
-    let mut named = None::<Vec<u8>>;
-    for entry in archive.entries().ok()?.raw(true) {
-        let mut entry = entry.ok()?;
-        let size = entry.size();
-        headers += 1;
-        content = content.checked_add(size)?;
-        if headers > max_headers || content > max_content {
-            return None;
+    let mut extension = None::<Vec<u8>>;
+    let mut long_name = None::<Vec<u8>>;
+    let blocks = |size: u64| size.checked_next_multiple_of(BLOCK);
+    loop {
+        match fill(&mut source, &mut block) {
+            Ok(0) => break,
+            Ok(TAR_BLOCK) => {}
+            _ => return Footprint::Uncounted,
         }
-        let kind = entry.header().entry_type();
-        if kind.is_gnu_longname() || kind.is_pax_local_extensions() {
-            if size > 64 << 10 {
-                return None;
+        if block.iter().all(|byte| *byte == 0) {
+            match fill(&mut source, &mut block) {
+                Ok(0) => break,
+                Ok(TAR_BLOCK) if block.iter().all(|byte| *byte == 0) => break,
+                _ => return Footprint::Uncounted,
             }
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data).ok()?;
-            if kind.is_gnu_longname() {
-                while data.last() == Some(&0) {
-                    data.pop();
-                }
-                named = Some(data);
-            } else {
-                for extension in tar::PaxExtensions::new(&data) {
-                    let extension = extension.ok()?;
-                    match extension.key_bytes() {
-                        b"size" => return None,
-                        b"path" => named = Some(extension.value_bytes().to_vec()),
-                        _ => {}
+        }
+        let Some(header) = tar_header(&block) else {
+            return Footprint::Uncounted;
+        };
+        headers += 1;
+        agreed &= header.agreed;
+        let raw_size = tar::Header::from_byte_slice(&block).entry_size().ok();
+        if headers > max_headers {
+            return Footprint::Uncounted;
+        }
+        if matches!(header.kind, b'x' | b'g' | b'L' | b'K') {
+            if !(0..=TAR_SPECIAL_MAX).contains(&header.size) {
+                return Footprint::Uncounted;
+            }
+            let size = header.size as u64;
+            agreed &= raw_size == Some(size);
+            content = match content.checked_add(size) {
+                Some(content) if content <= max_content => content,
+                _ => return Footprint::Uncounted,
+            };
+            let mut data = vec![0u8; size as usize];
+            if !matches!(fill(&mut source, &mut data), Ok(n) if n == data.len())
+                || !discard(&mut source, padded(size).unwrap() - size)
+            {
+                return Footprint::Uncounted;
+            }
+            match header.kind {
+                b'L' => long_name = Some(c_string(&data).to_vec()),
+                b'K' => {}
+                kind => {
+                    let Some(records) = pax_records(&data) else {
+                        return Footprint::Uncounted;
+                    };
+                    if records
+                        .iter()
+                        .any(|(key, _)| key.starts_with(b"GNU.sparse."))
+                    {
+                        return Footprint::Sparse;
+                    }
+                    if kind == b'g' {
+                        // Go returns a global header as its own entry, which
+                        // the engine's storage ignores; pending names lapse.
+                        extension = None;
+                        long_name = None;
+                    } else {
+                        extension = Some(data);
                     }
                 }
             }
             continue;
         }
-        if kind.is_gnu_longlink() || kind.is_pax_global_extensions() {
-            continue;
+        let (mut name, mut size, mut xattrs) = (header.name, header.size, 0u64);
+        if let Some(data) = extension.take() {
+            // Go keeps the last value of a repeated key and ignores empty ones.
+            for (key, value) in pax_records(&data).unwrap_or_default() {
+                if value.is_empty() {
+                    continue;
+                }
+                match key {
+                    b"path" => name = value.to_vec(),
+                    b"size" => {
+                        agreed = false;
+                        let Some(value) = std::str::from_utf8(value)
+                            .ok()
+                            .and_then(|value| value.parse::<i64>().ok())
+                        else {
+                            return Footprint::Uncounted;
+                        };
+                        size = value;
+                    }
+                    _ if key.starts_with(b"SCHILY.xattr.") => {
+                        xattrs = xattrs.saturating_add(value.len() as u64)
+                    }
+                    _ => {}
+                }
+            }
         }
-        let path = named
-            .take()
-            .unwrap_or_else(|| entry.path_bytes().into_owned());
-        let parts = path
+        if let Some(long) = long_name.take().filter(|long| !long.is_empty()) {
+            name = long;
+        }
+        let mut kind = header.kind;
+        if matches!(kind, 0 | b'0') && name.ends_with(b"/") {
+            agreed = false;
+        }
+        if kind == 0 {
+            kind = if name.ends_with(b"/") { b'5' } else { b'0' };
+        }
+        if kind == b'S' {
+            return Footprint::Sparse;
+        }
+        let physical = match kind {
+            b'1'..=b'6' => 0,
+            b'0' => size,
+            // The engine's storage refuses any other member type.
+            _ => return Footprint::Uncounted,
+        };
+        let Ok(physical) = u64::try_from(physical) else {
+            return Footprint::Uncounted;
+        };
+        agreed &= raw_size == Some(physical);
+        content = match content.checked_add(physical) {
+            Some(content) if content <= max_content => content,
+            _ => return Footprint::Uncounted,
+        };
+        let parts = name
             .split(|byte| *byte == b'/')
             .filter(|part| !part.is_empty() && *part != b".")
             .map(<[u8]>::to_vec)
@@ -137,12 +429,25 @@ pub fn tar_footprint<R: Read>(
             .take_while(|(a, b)| a == b)
             .count();
         let implied = parts.len().saturating_sub(1).saturating_sub(shared) as u64;
-        total = total
-            .checked_add(BLOCK.checked_mul(implied.checked_add(1)?)?)?
-            .checked_add(size.div_ceil(BLOCK).checked_mul(BLOCK)?)?;
+        total = match (|| {
+            total
+                .checked_add(BLOCK.checked_mul(implied.checked_add(1)?)?)?
+                .checked_add(blocks(physical)?)?
+                .checked_add(blocks(xattrs)?)
+        })() {
+            Some(total) => total,
+            None => return Footprint::Uncounted,
+        };
         previous = parts;
+        if !padded(physical).is_some_and(|amount| discard(&mut source, amount)) {
+            return Footprint::Uncounted;
+        }
     }
-    (Instant::now() < deadline).then_some(total)
+    if agreed && Instant::now() < deadline {
+        Footprint::Counted(total)
+    } else {
+        Footprint::Uncounted
+    }
 }
 
 /// The counted footprint of one extraction of a verified static archive, or
@@ -151,7 +456,7 @@ pub fn footprint(path: &Path, policy: &Policy, deadline: Instant) -> Result<Opti
     let decoder = GzDecoder::new(BufReader::new(File::open(path)?));
     let counted = tar_footprint(decoder, deadline, 16384, policy.max_asset_bytes);
     ensure!(Instant::now() < deadline, "staging deadline exceeded");
-    Ok(counted)
+    Ok(counted.bytes())
 }
 
 /// Extract into a newly owned staging directory. No archive-selected host path,
@@ -274,6 +579,7 @@ mod footprint_tests {
     use std::{io::Cursor, time::Duration};
 
     const BLOCK: u64 = super::super::capacity::STAGING_BLOCK;
+    const END: [u8; 1024] = [0; 1024];
 
     fn later() -> Instant {
         Instant::now() + Duration::from_secs(10)
@@ -295,7 +601,7 @@ mod footprint_tests {
             .append_data(&mut header, name, std::io::empty())
             .unwrap();
     }
-    fn pax(archive: &mut tar::Builder<Vec<u8>>, records: &[(&str, &str)]) {
+    fn records(records: &[(&str, &str)]) -> Vec<u8> {
         let mut body = Vec::new();
         for (key, value) in records {
             // A PAX record's length counts its own decimal digits.
@@ -306,12 +612,40 @@ mod footprint_tests {
             }
             body.extend(format!("{length}{line}").as_bytes());
         }
-        let mut header = header(tar::EntryType::XHeader, body.len() as u64);
+        body
+    }
+    fn extension(archive: &mut tar::Builder<Vec<u8>>, kind: tar::EntryType, body: &[u8]) {
+        let mut header = header(kind, body.len() as u64);
         archive
-            .append_data(&mut header, "PaxHeaders/x", body.as_slice())
+            .append_data(&mut header, "PaxHeaders/x", body)
             .unwrap();
     }
-    fn count(bytes: &[u8]) -> Option<u64> {
+    /// One raw GNU header block with exactly this name and a valid unsigned
+    /// checksum.
+    fn raw(name: &str, kind: u8, size: u64) -> [u8; 512] {
+        let header = header(tar::EntryType::new(kind), size);
+        let mut block = *header.as_bytes();
+        block[..100].fill(0);
+        block[..name.len()].copy_from_slice(name.as_bytes());
+        reseal(&mut block);
+        block
+    }
+    fn reseal(block: &mut [u8; 512]) {
+        block[148..156].fill(b' ');
+        let sum: u32 = block.iter().map(|byte| u32::from(*byte)).sum();
+        block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    }
+    fn hidden_directories(count: usize) -> Vec<u8> {
+        (0..count)
+            .flat_map(|index| raw(&format!("root/d{index:04}/"), b'5', 0))
+            .collect()
+    }
+    fn stream(parts: &[&[u8]]) -> Vec<u8> {
+        let mut bytes = parts.concat();
+        bytes.extend(END);
+        bytes
+    }
+    fn count(bytes: &[u8]) -> Footprint {
         tar_footprint(Cursor::new(bytes), later(), u64::MAX, u64::MAX)
     }
 
@@ -333,11 +667,17 @@ mod footprint_tests {
         let bytes = archive.into_inner().unwrap();
         // www/; index.html (1 + 2 blocks); c.txt (implies a and b, 1 + 1);
         // d.txt (1); link (1); hard (1).
-        assert_eq!(count(&bytes), Some(BLOCK * (1 + 3 + 4 + 1 + 1 + 1)));
+        assert_eq!(
+            count(&bytes),
+            Footprint::Counted(BLOCK * (1 + 3 + 4 + 1 + 1 + 1))
+        );
+        // Plain directories are one block each.
+        let plain = stream(&[&raw("root/", b'5', 0), &hidden_directories(64)]);
+        assert_eq!(count(&plain), Footprint::Counted(BLOCK * 65));
     }
 
     #[test]
-    fn long_names_drive_directory_counting_and_extensions_are_not_members() {
+    fn long_names_pax_paths_and_extended_attributes_are_applied_like_the_engine() {
         let long = format!("{}/deep/file", "d".repeat(150));
         let mut archive = tar::Builder::new(Vec::new());
         member(&mut archive, &long, b"x");
@@ -348,58 +688,215 @@ mod footprint_tests {
         );
         let bytes = archive.into_inner().unwrap();
         // Two implied directories, then two members with one content block.
-        assert_eq!(count(&bytes), Some(BLOCK * (2 + 2 + 2)));
+        assert_eq!(count(&bytes), Footprint::Counted(BLOCK * (2 + 2 + 2)));
         let mut archive = tar::Builder::new(Vec::new());
-        pax(&mut archive, &[("path", "a/b/file")]);
+        extension(
+            &mut archive,
+            tar::EntryType::XHeader,
+            &records(&[
+                ("path", "a/b/file"),
+                ("SCHILY.xattr.user.note", &"v".repeat(5000)),
+            ]),
+        );
         member(&mut archive, "ignored", b"x");
         let bytes = archive.into_inner().unwrap();
-        assert_eq!(count(&bytes), Some(BLOCK * (2 + 1 + 1)));
+        // Two implied directories, the member, its content and two blocks
+        // of extended attributes.
+        assert_eq!(count(&bytes), Footprint::Counted(BLOCK * (2 + 1 + 1 + 2)));
+        // A global header applies to no member, and pending names lapse.
+        let mut archive = tar::Builder::new(Vec::new());
+        extension(
+            &mut archive,
+            tar::EntryType::XHeader,
+            &records(&[("path", "a/b/c")]),
+        );
+        extension(
+            &mut archive,
+            tar::EntryType::XGlobalHeader,
+            &records(&[("path", "x/y/z")]),
+        );
+        member(&mut archive, "file", b"x");
+        assert_eq!(
+            count(&archive.into_inner().unwrap()),
+            Footprint::Counted(2 * BLOCK)
+        );
     }
 
     #[test]
-    fn streams_that_cannot_be_counted_exactly_fall_back() {
+    fn header_only_members_with_a_size_cannot_hide_members_from_the_count() {
+        let hidden = hidden_directories(64);
+        for kind in [b'1', b'2', b'3', b'4', b'5', b'6'] {
+            let bytes = stream(&[&raw("root/entry", kind, hidden.len() as u64), &hidden]);
+            assert_eq!(count(&bytes), Footprint::Uncounted, "{}", kind as char);
+            // The engine reads the hidden bytes as headers; a sparse member
+            // among them is still found.
+            let sparse = stream(&[&raw("root/entry", kind, 512), &raw("root/hidden", b'S', 0)]);
+            assert_eq!(count(&sparse), Footprint::Sparse, "{}", kind as char);
+        }
+        // A '\0' member named with a trailing slash is a directory to the
+        // engine and a sized file to Komizo's own reader.
+        for size in [hidden.len() as u64, 0] {
+            let mut block = raw("root/", b'0', size);
+            block[156] = 0;
+            reseal(&mut block);
+            let bytes = if size == 0 {
+                stream(&[&block])
+            } else {
+                stream(&[&block, &hidden])
+            };
+            assert_eq!(count(&bytes), Footprint::Uncounted, "{size}");
+        }
+        let bytes = stream(&[&raw("root/", b'0', 0)]);
+        assert_eq!(count(&bytes), Footprint::Uncounted, "regular with slash");
+    }
+
+    #[test]
+    fn sparse_members_are_reported_wherever_the_engine_would_read_them() {
+        let mut body = b"1\n10737418239\n1\n".to_vec();
+        body.resize(512, 0);
+        body.push(b'x');
         let mut archive = tar::Builder::new(Vec::new());
-        pax(&mut archive, &[("size", "1")]);
+        extension(
+            &mut archive,
+            tar::EntryType::XHeader,
+            &records(&[
+                ("GNU.sparse.major", "1"),
+                ("GNU.sparse.minor", "0"),
+                ("GNU.sparse.name", "root/bomb"),
+                ("GNU.sparse.realsize", "10737418240"),
+            ]),
+        );
+        member(&mut archive, "root/GNUSparseFile.0/bomb", &body);
+        assert_eq!(count(&archive.into_inner().unwrap()), Footprint::Sparse);
+        let bytes = stream(&[&raw("root/old", b'S', 0)]);
+        assert_eq!(count(&bytes), Footprint::Sparse);
+        let mut archive = tar::Builder::new(Vec::new());
+        extension(
+            &mut archive,
+            tar::EntryType::XGlobalHeader,
+            &records(&[("GNU.sparse.realsize", "1")]),
+        );
+        assert_eq!(count(&archive.into_inner().unwrap()), Footprint::Sparse);
+    }
+
+    #[test]
+    fn member_types_the_engine_does_not_unpack_decline() {
+        for kind in [b'7', b'D', b'V', b'M', b'N', b'Z'] {
+            let bytes = stream(&[&raw("root/entry", kind, 0)]);
+            assert_eq!(count(&bytes), Footprint::Uncounted, "{}", kind as char);
+        }
+    }
+
+    #[test]
+    fn headers_the_two_readers_decode_differently_decline() {
+        let plain = raw("file", b'0', 0);
+        assert_eq!(count(&stream(&[&plain])), Footprint::Counted(BLOCK));
+        // PAX size override.
+        let mut archive = tar::Builder::new(Vec::new());
+        extension(
+            &mut archive,
+            tar::EntryType::XHeader,
+            &records(&[("size", "0")]),
+        );
         member(&mut archive, "file", b"");
-        assert_eq!(count(&archive.into_inner().unwrap()), None, "pax size");
+        assert_eq!(count(&archive.into_inner().unwrap()), Footprint::Uncounted);
+        // Base-256 size that only the engine's reader decodes in full.
+        let mut block = plain;
+        block[124..136].copy_from_slice(&[0x80, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5]);
+        reseal(&mut block);
+        assert_eq!(count(&stream(&[&block])), Footprint::Uncounted, "base-256");
+        // A size field with a leading NUL.
+        let mut block = plain;
+        block[124..136].copy_from_slice(b"\x0000000000000");
+        reseal(&mut block);
+        assert_eq!(
+            count(&stream(&[&block])),
+            Footprint::Uncounted,
+            "leading NUL"
+        );
+        // A checksum only the signed sum matches.
+        let mut block = plain;
+        block[20] = 0xc3;
+        block[148..156].fill(b' ');
+        let signed: i64 = block.iter().map(|byte| i64::from(*byte as i8)).sum();
+        block[148..156].copy_from_slice(format!("{signed:06o}\0 ").as_bytes());
+        assert_eq!(count(&stream(&[&block])), Footprint::Uncounted, "signed");
+        // STAR, V7, and a USTAR prefix Komizo's reader ignores.
+        let mut star = *tar::Header::new_ustar().as_bytes();
+        star[..9].copy_from_slice(b"root/file");
+        star[156] = b'0';
+        star[100..108].copy_from_slice(b"0000644\0");
+        star[124..136].copy_from_slice(b"00000000000\0");
+        let mut ustar = star;
+        reseal(&mut ustar);
+        assert_eq!(count(&stream(&[&ustar])), Footprint::Counted(2 * BLOCK));
+        star[508..512].copy_from_slice(b"tar\0");
+        reseal(&mut star);
+        assert_eq!(count(&stream(&[&star])), Footprint::Uncounted, "star");
+        let mut v7 = ustar;
+        v7[257..265].fill(0);
+        reseal(&mut v7);
+        assert_eq!(count(&stream(&[&v7])), Footprint::Uncounted, "v7");
+        let mut prefixed = ustar;
+        prefixed[263..265].copy_from_slice(b"  ");
+        prefixed[345..349].copy_from_slice(b"base");
+        reseal(&mut prefixed);
+        assert_eq!(count(&stream(&[&prefixed])), Footprint::Uncounted, "prefix");
+        // A GNU header whose times do not parse is read with a prefix.
+        let mut fallback = plain;
+        fallback[345..349].copy_from_slice(b"base");
+        reseal(&mut fallback);
+        assert_eq!(
+            count(&stream(&[&fallback])),
+            Footprint::Uncounted,
+            "fallback"
+        );
+    }
+
+    #[test]
+    fn streams_the_engine_refuses_or_bounds_are_exceeded_decline() {
         let mut archive = tar::Builder::new(Vec::new());
         member(&mut archive, "file", &[b'x'; 2000]);
         let bytes = archive.into_inner().unwrap();
-        assert_eq!(count(&bytes[..1024]), None, "truncated");
+        assert_eq!(count(&bytes[..1024]), Footprint::Uncounted, "truncated");
         let mut changed = bytes.clone();
         changed[0] ^= 1;
-        assert_eq!(count(&changed), None, "checksum");
-        assert_eq!(count(b"not a tar stream"), None, "short");
+        assert_eq!(count(&changed), Footprint::Uncounted, "checksum");
+        assert_eq!(count(b"not a tar stream"), Footprint::Uncounted, "short");
+        let zero_then_data = [&[0u8; 512][..], &raw("file", b'0', 0)].concat();
+        assert_eq!(count(&zero_then_data), Footprint::Uncounted, "zero block");
+        let tar = |max_headers, max_content, deadline| {
+            tar_footprint(Cursor::new(&bytes), deadline, max_headers, max_content)
+        };
+        assert_eq!(tar(0, u64::MAX, later()), Footprint::Uncounted, "headers");
+        assert_eq!(tar(1, 1999, later()), Footprint::Uncounted, "content");
         assert_eq!(
-            tar_footprint(Cursor::new(&bytes), later(), 0, u64::MAX),
-            None,
-            "headers"
-        );
-        assert_eq!(
-            tar_footprint(Cursor::new(&bytes), later(), 1, 1999),
-            None,
-            "content"
-        );
-        assert_eq!(
-            tar_footprint(Cursor::new(&bytes), Instant::now(), 1, 2000),
-            None,
+            tar(1, 2000, Instant::now()),
+            Footprint::Uncounted,
             "deadline"
         );
+        assert_eq!(tar(1, 2000, later()), Footprint::Counted(2 * BLOCK));
+        // The engine reads extensions of up to 1 MiB.
+        let mut archive = tar::Builder::new(Vec::new());
+        let name = records(&[("path", &"n".repeat(70 << 10))]);
+        extension(&mut archive, tar::EntryType::XHeader, &name);
+        member(&mut archive, "file", b"");
         assert_eq!(
-            tar_footprint(Cursor::new(&bytes), later(), 1, 2000),
-            Some(2 * BLOCK)
+            count(&archive.into_inner().unwrap()),
+            Footprint::Counted(BLOCK)
         );
         let mut archive = tar::Builder::new(Vec::new());
-        let mut big = header(tar::EntryType::XHeader, (64 << 10) + 1);
-        archive
-            .append_data(&mut big, "PaxHeaders/x", &vec![b'a'; (64 << 10) + 1][..])
-            .unwrap();
+        extension(
+            &mut archive,
+            tar::EntryType::XHeader,
+            &vec![b'a'; (1 << 20) + 1],
+        );
         member(&mut archive, "file", b"");
-        assert_eq!(count(&archive.into_inner().unwrap()), None, "extension");
+        assert_eq!(count(&archive.into_inner().unwrap()), Footprint::Uncounted);
     }
 
     #[test]
-    fn counting_stops_at_the_end_marker_and_empty_streams_are_empty() {
+    fn counting_reads_through_the_end_marker_only() {
         let mut archive = tar::Builder::new(Vec::new());
         member(&mut archive, "file", b"x");
         let mut bytes = archive.into_inner().unwrap();
@@ -408,11 +905,12 @@ mod footprint_tests {
         let mut source = Cursor::new(&bytes);
         assert_eq!(
             tar_footprint(&mut source, later(), u64::MAX, u64::MAX),
-            Some(2 * BLOCK)
+            Footprint::Counted(2 * BLOCK)
         );
-        assert_eq!(source.position(), end as u64 - 512);
-        assert_eq!(count(&[0; 1024]), Some(0));
-        assert_eq!(count(&[]), Some(0));
+        assert_eq!(source.position(), end as u64);
+        assert_eq!(count(&[0; 1024]), Footprint::Counted(0));
+        assert_eq!(count(&[0; 512]), Footprint::Counted(0));
+        assert_eq!(count(&[]), Footprint::Counted(0));
     }
 
     #[test]

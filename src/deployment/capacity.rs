@@ -391,7 +391,18 @@ pub fn image_disk_allowance(image_limit: u64) -> Option<u64> {
 
 /// One filesystem block. Every staged file is charged in whole blocks.
 pub const STAGING_BLOCK: u64 = 4 << 10;
-const STAGING_SLACK: u64 = 1 << 20;
+/// Fixed image slack: the engine's storage keeps its own copies of the
+/// manifest and configuration (at most 1 MiB each, as admitted) and rewrites
+/// its image and layer indexes; tar headers, index and layout files of the
+/// OCI archive take at most 136 KiB more. 4 MiB covers these with margin.
+const IMAGE_SLACK: u64 = 4 << 20;
+/// Per-layer image slack: the archive's and the engine's copies of each layer
+/// file end on a partial block (2 blocks), and the engine's storage adds per
+/// layer a layer directory, a content directory, a work directory, link and
+/// lower files and a tar-split file (about 6 blocks): 8 blocks.
+const IMAGE_LAYER_SLACK: u64 = 8 * STAGING_BLOCK;
+/// Archive download slack: one partial block plus 1 MiB of filesystem margin.
+const ARCHIVE_SLACK: u64 = (1 << 20) + STAGING_BLOCK;
 
 /// A point at which artifact staging measures free disk space. Every size is
 /// one Komizo has bounded or measured itself; see `staging_requirement`.
@@ -403,10 +414,12 @@ pub enum Staging {
     /// number of listed layers.
     ImageFetch { raw: u64, layers: u64 },
     /// Before the engine imports the OCI archive, which is already on disk.
-    /// `unpacked` is the counted footprint of every listed layer once
-    /// unpacked, or `u64::MAX` when a layer could not be counted.
+    /// `expanded` is the decompressed byte count of every listed layer;
+    /// `unpacked` is their counted footprint once unpacked, or `u64::MAX`
+    /// when a layer could not be counted.
     ImageImport {
         raw: u64,
+        expanded: u64,
         unpacked: u64,
         layers: u64,
     },
@@ -425,25 +438,32 @@ pub enum Staging {
 ///
 /// - `ImageFetch`: the compressed layer scratch and the OCI archive built
 ///   from it are both live before the scratch is removed: `2 × raw` plus
-///   slack for tar headers, padding and block rounding.
-/// - `ImageImport`: the engine unpacks the archive into a temporary copy,
-///   keeps a pending copy of each blob while it commits layers, and writes
-///   the unpacked layers: `2 × raw + unpacked` plus slack.
-/// - `ArchiveFetch`: the downloaded archive: `size` plus slack.
+///   image slack.
+/// - `ImageImport`: until the import ends the engine holds, all at once, an
+///   untarred copy of the archive (`raw`), a pending copy of each blob while
+///   it commits layers (`raw`), an uncompressed export of any layer it
+///   already stores on another parent, which it then unpacks again (at most
+///   `expanded`), and the unpacked layers (`unpacked`):
+///   `2 × raw + expanded + unpacked` plus image slack.
+/// - `ArchiveFetch`: the downloaded archive: `size` plus 1 MiB and a block.
 /// - `ArchiveExtract`: one counted extraction per target, plus each target's
 ///   own directory.
 ///
-/// Slack is 1 MiB plus one block per layer. Each figure is capped by what
-/// the policy-sized check allowed at the same point (`image_disk_allowance`
-/// for images, `size + max_asset_bytes` before an archive download and the
-/// `max_asset_bytes` that left for extraction), so it is never stricter.
-/// `None` means the policy bound itself overflows, as before.
+/// Image slack is 4 MiB plus 32 KiB per layer (see `IMAGE_SLACK` and
+/// `IMAGE_LAYER_SLACK`). Each figure is capped by what the policy-sized
+/// check allowed at the same point (`image_disk_allowance` for images,
+/// `size + max_asset_bytes` before an archive download and the
+/// `max_asset_bytes` that left for extraction), so no figure is larger than
+/// before. The extraction measurement itself is new: a host whose free space
+/// is within a block of the old threshold, or fell during the download, is
+/// refused there where the old flow went on to extract. `None` means the
+/// policy bound itself overflows, as before.
 pub fn staging_requirement(
     staging: Staging,
     max_image_bytes: u64,
     max_asset_bytes: u64,
 ) -> Option<u64> {
-    let slack = |layers: u64| STAGING_SLACK.saturating_add(STAGING_BLOCK.saturating_mul(layers));
+    let slack = |layers: u64| IMAGE_SLACK.saturating_add(IMAGE_LAYER_SLACK.saturating_mul(layers));
     let (needed, bound) = match staging {
         Staging::ImageFetch { raw, layers } => (
             raw.saturating_mul(2).saturating_add(slack(layers)),
@@ -451,16 +471,18 @@ pub fn staging_requirement(
         ),
         Staging::ImageImport {
             raw,
+            expanded,
             unpacked,
             layers,
         } => (
             raw.saturating_mul(2)
+                .saturating_add(expanded)
                 .saturating_add(unpacked)
                 .saturating_add(slack(layers)),
             image_disk_allowance(max_image_bytes)?,
         ),
         Staging::ArchiveFetch { size } => (
-            size.saturating_add(slack(1)),
+            size.saturating_add(ARCHIVE_SLACK),
             size.checked_add(max_asset_bytes)?,
         ),
         Staging::ArchiveExtract { footprint, assets } => (
@@ -614,11 +636,14 @@ mod staging_tests {
                     assets: n,
                 });
                 for &b in &values {
-                    cases.push(Staging::ImageImport {
-                        raw: a,
-                        unpacked: b,
-                        layers: n,
-                    });
+                    for c in [0, MIB, GIB, u64::MAX] {
+                        cases.push(Staging::ImageImport {
+                            raw: a,
+                            expanded: c,
+                            unpacked: b,
+                            layers: n,
+                        });
+                    }
                 }
             }
         }
@@ -638,23 +663,53 @@ mod staging_tests {
 
     #[test]
     fn requirement_follows_the_artifact_not_the_cap() {
-        // 300 MB compressed, 900 MB unpacked, three layers, 1 GiB image cap.
-        let (raw, unpacked) = (300_000_000, 900_000_000);
+        let slack = |layers: u64| 4 * MIB + layers * 32 * 1024;
+        // 100 MB compressed, 250 MB expanded, 260 MB unpacked, three layers,
+        // 1 GiB image cap.
+        let (raw, expanded, unpacked) = (100_000_000, 250_000_000, 260_000_000);
         assert_eq!(
             staging_requirement(Staging::ImageFetch { raw, layers: 3 }, GIB, MIB),
-            Some(2 * raw + MIB + 3 * STAGING_BLOCK)
+            Some(2 * raw + slack(3))
         );
         assert_eq!(
             staging_requirement(
                 Staging::ImageImport {
                     raw,
+                    expanded,
                     unpacked,
                     layers: 3
                 },
                 GIB,
                 MIB
             ),
-            Some(2 * raw + unpacked + MIB + 3 * STAGING_BLOCK)
+            Some(2 * raw + expanded + unpacked + slack(3))
+        );
+        // 300 MB compressed and 900 MB expanded: the import figure reaches
+        // the policy-sized allowance and is clamped to it.
+        assert_eq!(
+            staging_requirement(
+                Staging::ImageImport {
+                    raw: 300_000_000,
+                    expanded: 900_000_000,
+                    unpacked: 900_000_000,
+                    layers: 5
+                },
+                GIB,
+                MIB
+            ),
+            image_disk_allowance(GIB)
+        );
+        // A 128-layer image keeps its 8 MiB of per-layer slack.
+        assert_eq!(
+            staging_requirement(
+                Staging::ImageFetch {
+                    raw: MIB,
+                    layers: 128
+                },
+                GIB,
+                MIB
+            ),
+            Some(2 * MIB + 4 * MIB + 128 * 8 * STAGING_BLOCK)
         );
         // An image at the cap, or one whose layers could not be counted,
         // needs exactly what the policy-sized check required.
@@ -673,6 +728,7 @@ mod staging_tests {
             staging_requirement(
                 Staging::ImageImport {
                     raw: 1,
+                    expanded: 1,
                     unpacked: u64::MAX,
                     layers: 1
                 },
@@ -691,7 +747,7 @@ mod staging_tests {
                 GIB,
                 MIB
             ),
-            Some(1200 + MIB)
+            Some(1200 + 4 * MIB)
         );
         assert_eq!(
             staging_requirement(

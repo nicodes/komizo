@@ -1455,33 +1455,107 @@ struct DiskGate<'a> {
 
 impl DiskGate<'_> {
     fn check(&self, staging: u64) -> Result<()> {
-        let measure = || capacity::disk(&self.store.root, self.reserve, staging);
-        let refusal = match measure() {
-            Err(error) if error.to_string() == capacity::DISK_REFUSAL => error,
-            other => return other,
-        };
-        if self.reclaimed.replace(true) {
-            return Err(refusal);
-        }
-        if let Ok(operation) = self.store.operation(&self.job.operation_id) {
-            let result = retention::collect(
-                &retention::Context {
-                    store: self.store,
-                    assets: Path::new(system::ASSETS),
-                    own_operation: Some(&self.job.operation_id),
-                    dry_run: false,
-                },
-                self.lease,
-                &retention::NativeRuntime {
-                    engine: Engine {
-                        deadline: self.job.deadline,
-                    },
-                },
-            );
-            let _ = retention::record(self.store, &operation, "staging", &result);
-        }
-        measure()
+        reclaim_once(
+            &self.reclaimed,
+            || capacity::disk(&self.store.root, self.reserve, staging),
+            || {
+                if let Ok(operation) = self.store.operation(&self.job.operation_id) {
+                    let result = retention::collect(
+                        &retention::Context {
+                            store: self.store,
+                            assets: Path::new(system::ASSETS),
+                            own_operation: Some(&self.job.operation_id),
+                            dry_run: false,
+                        },
+                        self.lease,
+                        &retention::NativeRuntime {
+                            engine: Engine {
+                                deadline: self.job.deadline,
+                            },
+                        },
+                    );
+                    let _ = retention::record(self.store, &operation, "staging", &result);
+                }
+            },
+        )
     }
+}
+
+/// Measure; on a disk refusal run `collect`, unless any earlier check of the
+/// same staging already did, and measure once more.
+fn reclaim_once(
+    reclaimed: &std::cell::Cell<bool>,
+    measure: impl Fn() -> Result<()>,
+    collect: impl FnOnce(),
+) -> Result<()> {
+    let refusal = match measure() {
+        Err(error) if error.to_string() == capacity::DISK_REFUSAL => error,
+        other => return other,
+    };
+    if reclaimed.replace(true) {
+        return Err(refusal);
+    }
+    collect();
+    measure()
+}
+
+/// Bytes required above the reserve at one staging measurement.
+fn staging_required(staging: capacity::Staging, policy: &Policy) -> Result<u64> {
+    capacity::staging_requirement(staging, policy.max_image_bytes, policy.max_asset_bytes)
+        .ok_or_else(|| anyhow!("staging bound overflow"))
+}
+
+/// Stage one static archive: measure before the download, download, verify,
+/// count, measure again before extracting into every target not yet present.
+/// Once `fetch` has been called, the download is removed on every path.
+#[allow(clippy::too_many_arguments)]
+fn stage_archive(
+    file: &Path,
+    digest: &str,
+    size: u64,
+    targets: &[PathBuf],
+    policy: &Policy,
+    deadline: Instant,
+    gate: &dyn Fn(u64) -> Result<()>,
+    fetch: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    gate(staging_required(
+        capacity::Staging::ArchiveFetch { size },
+        policy,
+    )?)?;
+    let staged = (|| -> Result<()> {
+        fetch(file)?;
+        super::assets::verify_file(file, digest, size)?;
+        let mut pending = Vec::new();
+        for target in targets {
+            if !target.try_exists()? {
+                pending.push(target);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // The archive is on disk; measure again before extraction.
+        let footprint = super::assets::footprint(file, policy, deadline)?;
+        gate(staging_required(
+            capacity::Staging::ArchiveExtract {
+                footprint: footprint.unwrap_or(u64::MAX),
+                assets: pending.len() as u64,
+            },
+            policy,
+        )?)?;
+        for target in pending {
+            super::assets::extract(file, target, policy)?;
+        }
+        Ok(())
+    })();
+    let cleaned = match fs::remove_file(file) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    staged?;
+    cleaned?;
+    Ok(())
 }
 
 fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) -> Result<()> {
@@ -1542,10 +1616,7 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
         }
         // Each measurement is sized from the artifact; see
         // `capacity::staging_requirement` for what is live on disk after it.
-        let required = |staging| {
-            capacity::staging_requirement(staging, policy.max_image_bytes, policy.max_asset_bytes)
-                .ok_or_else(|| anyhow!("staging bound overflow"))
-        };
+        let required = |staging| staging_required(staging, policy);
         let (mut registry, manifest) = Registry::new(
             artifact.reference(),
             job.request.registry.as_ref(),
@@ -1565,6 +1636,7 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
                 // measure available space again before Podman extracts layers.
                 let imported = required(capacity::Staging::ImageImport {
                     raw: sizes.raw,
+                    expanded: sizes.expanded,
                     unpacked: sizes.unpacked,
                     layers: image.layers(),
                 })
@@ -1578,36 +1650,24 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
             Artifact::Archive {
                 digest, size_bytes, ..
             } => {
-                gate.check(required(capacity::Staging::ArchiveFetch {
-                    size: *size_bytes,
-                })?)?;
-                registry.static_archive(&manifest, artifact, &file, policy)?;
-                let extracted = (|| -> Result<()> {
-                    super::assets::verify_file(&file, digest, *size_bytes)?;
-                    let mut targets = Vec::new();
-                    for (name, asset) in &document.release.workload.assets {
-                        let target = public.join(name);
-                        if asset.artifact == *key && !target.try_exists()? {
-                            targets.push(target);
-                        }
-                    }
-                    if targets.is_empty() {
-                        return Ok(());
-                    }
-                    // The archive is on disk; measure again before extraction.
-                    let footprint = super::assets::footprint(&file, policy, job.deadline)?;
-                    gate.check(required(capacity::Staging::ArchiveExtract {
-                        footprint: footprint.unwrap_or(u64::MAX),
-                        assets: targets.len() as u64,
-                    })?)?;
-                    for target in &targets {
-                        super::assets::extract(&file, target, policy)?;
-                    }
-                    Ok(())
-                })();
-                let cleaned = fs::remove_file(&file);
-                extracted?;
-                cleaned?;
+                let targets = document
+                    .release
+                    .workload
+                    .assets
+                    .iter()
+                    .filter(|(_, asset)| asset.artifact == *key)
+                    .map(|(name, _)| public.join(name))
+                    .collect::<Vec<_>>();
+                stage_archive(
+                    &file,
+                    digest,
+                    *size_bytes,
+                    &targets,
+                    policy,
+                    job.deadline,
+                    &|bytes| gate.check(bytes),
+                    |file| registry.static_archive(&manifest, artifact, file, policy),
+                )?;
             }
         }
     }
@@ -6034,5 +6094,188 @@ mod recovery_tests {
         assert!(
             validate_service_intent(&store, &intent, &operation, &installed, &document).is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod staging_gate_tests {
+    use super::*;
+    use std::{cell::Cell, cell::RefCell, io::Write, os::unix::fs::PermissionsExt};
+
+    const BLOCK: u64 = capacity::STAGING_BLOCK;
+
+    fn policy() -> Policy {
+        serde_json::from_value(json!({"kind":"komizo.policy","version":1,"application":"example",
+            "authority":{"kind":"owner"},"artifact_prefixes":["ghcr.io/example/app"],
+            "hostnames":["app.example"],
+            "limits":{"memory_bytes":1048576,"memory_swap_bytes":1048576,"milli_cpus":100,"pids":32}}))
+        .unwrap()
+    }
+    fn private_root() -> tempfile::TempDir {
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        directory
+    }
+    /// A gzip static archive holding one five-byte `index.html`.
+    fn payload() -> (Vec<u8>, String) {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(5);
+        header.set_mode(0o644);
+        archive
+            .append_data(&mut header, "index.html", &b"hello"[..])
+            .unwrap();
+        let mut stream = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        stream.write_all(&archive.into_inner().unwrap()).unwrap();
+        let bytes = stream.finish().unwrap();
+        let digest = super::super::validation::document_digest(&bytes);
+        (bytes, digest)
+    }
+    fn later() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(10)
+    }
+
+    #[test]
+    fn archive_is_measured_before_download_and_again_before_extraction() {
+        let root = private_root();
+        let (bytes, digest) = payload();
+        let file = root.path().join("web.oci");
+        let targets = [
+            root.path().join("public/web"),
+            root.path().join("public/copy"),
+        ];
+        let requested = RefCell::new(Vec::new());
+        let gate = |bytes: u64| {
+            requested.borrow_mut().push(bytes);
+            Ok(())
+        };
+        stage_archive(
+            &file,
+            &digest,
+            bytes.len() as u64,
+            &targets,
+            &policy(),
+            later(),
+            &gate,
+            |file| Ok(fs::write(file, &bytes)?),
+        )
+        .unwrap();
+        let fetch = staging_required(
+            capacity::Staging::ArchiveFetch {
+                size: bytes.len() as u64,
+            },
+            &policy(),
+        )
+        .unwrap();
+        // One member with one content block, for each of two targets, plus
+        // each target's own directory.
+        let extract = staging_required(
+            capacity::Staging::ArchiveExtract {
+                footprint: 2 * BLOCK,
+                assets: 2,
+            },
+            &policy(),
+        )
+        .unwrap();
+        assert_eq!(extract, 6 * BLOCK);
+        assert_eq!(*requested.borrow(), [fetch, extract]);
+        for target in &targets {
+            assert_eq!(fs::read(target.join("index.html")).unwrap(), b"hello");
+        }
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn the_download_is_removed_on_every_failure_after_it_starts() {
+        let (bytes, digest) = payload();
+        for failure in ["partial", "digest", "extract-gate", "fetch-gate"] {
+            let root = private_root();
+            let file = root.path().join("web.oci");
+            let target = root.path().join("public/web");
+            let calls = Cell::new(0);
+            let gate = |_: u64| {
+                calls.set(calls.get() + 1);
+                let refused = match failure {
+                    "extract-gate" => calls.get() == 2,
+                    "fetch-gate" => true,
+                    _ => false,
+                };
+                ensure!(!refused, capacity::DISK_REFUSAL);
+                Ok(())
+            };
+            let result = stage_archive(
+                &file,
+                if failure == "digest" {
+                    "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                } else {
+                    &digest
+                },
+                bytes.len() as u64,
+                std::slice::from_ref(&target),
+                &policy(),
+                later(),
+                &gate,
+                |file| {
+                    if failure == "partial" {
+                        fs::write(file, &bytes[..bytes.len() / 2])?;
+                        return Err(anyhow!("static blob transfer failed"));
+                    }
+                    Ok(fs::write(file, &bytes)?)
+                },
+            );
+            assert!(result.is_err(), "{failure}");
+            assert!(!file.exists(), "{failure}");
+            assert!(!target.exists(), "{failure}");
+            let expected_calls = match failure {
+                "extract-gate" => 2,
+                _ => 1,
+            };
+            assert_eq!(calls.get(), expected_calls, "{failure}");
+        }
+    }
+
+    #[test]
+    fn collection_runs_at_most_once_across_every_check_of_one_staging() {
+        let reclaimed = Cell::new(false);
+        let (measured, collected) = (Cell::new(0), Cell::new(0));
+        let refuse = || -> Result<()> {
+            measured.set(measured.get() + 1);
+            Err(anyhow!(capacity::DISK_REFUSAL))
+        };
+        for _ in 0..3 {
+            let error = reclaim_once(&reclaimed, refuse, || collected.set(collected.get() + 1))
+                .unwrap_err();
+            assert_eq!(error.to_string(), capacity::DISK_REFUSAL);
+        }
+        // The first refusal collects and measures again; later ones do not.
+        assert_eq!((collected.get(), measured.get()), (1, 4));
+
+        // A collection that frees enough space lets that check and every
+        // later one pass without collecting again.
+        let reclaimed = Cell::new(false);
+        let (freed, collected) = (Cell::new(false), Cell::new(0));
+        let measure = || -> Result<()> {
+            ensure!(freed.get(), capacity::DISK_REFUSAL);
+            Ok(())
+        };
+        let collect = || {
+            collected.set(collected.get() + 1);
+            freed.set(true);
+        };
+        reclaim_once(&reclaimed, measure, collect).unwrap();
+        reclaim_once(&reclaimed, measure, || collected.set(collected.get() + 1)).unwrap();
+        assert_eq!(collected.get(), 1);
+
+        // A failure to measure is not a refusal and does not collect.
+        let reclaimed = Cell::new(false);
+        assert!(
+            reclaim_once(
+                &reclaimed,
+                || Err(anyhow!("disk capacity measurement unavailable")),
+                || panic!("collection must not run")
+            )
+            .is_err()
+        );
+        assert!(!reclaimed.get());
     }
 }

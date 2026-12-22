@@ -464,8 +464,18 @@ impl<R: Read> Read for LayerStream<R> {
         Ok(n)
     }
 }
+/// The fixed refusal for an image layer with a sparse tar member.
+pub const SPARSE_LAYER_REFUSAL: &str = "OCI image layer contains a sparse tar member";
+
+/// The engine writes a sparse member's logical size densely, and that size is
+/// not bounded by any byte in the layer, so such layers are refused.
+fn unpacked_footprint(footprint: assets::Footprint) -> Result<u64> {
+    ensure!(footprint != assets::Footprint::Sparse, SPARSE_LAYER_REFUSAL);
+    Ok(footprint.bytes().unwrap_or(u64::MAX))
+}
 /// Returns the layer's diff ID, its expanded byte count and its counted
 /// unpacked footprint (`u64::MAX` when the tar stream could not be counted).
+/// A layer with a sparse member is refused.
 fn expanded_layer(
     path: &Path,
     descriptor: &Descriptor,
@@ -483,7 +493,7 @@ fn expanded_layer(
         return Ok((
             descriptor.digest.clone(),
             descriptor.size,
-            footprint.unwrap_or(u64::MAX),
+            unpacked_footprint(footprint)?,
         ));
     }
     let mut stream = LayerStream {
@@ -508,11 +518,8 @@ fn expanded_layer(
         stream.source.get_mut().fill_buf()?.is_empty(),
         "OCI gzip layer contains concatenated or trailing payload"
     );
-    Ok((
-        finish_digest(stream.hash),
-        stream.seen,
-        footprint.unwrap_or(u64::MAX),
-    ))
+    let unpacked = unpacked_footprint(footprint)?;
+    Ok((finish_digest(stream.hash), stream.seen, unpacked))
 }
 struct ImageReader<R> {
     source: R,
@@ -1228,6 +1235,21 @@ mod image_tests {
         let opaque = fixture(&[(b"not a tar stream".to_vec(), true)]);
         let sizes = stage(&opaque, &root.path().join("opaque"), &policy()).unwrap();
         assert_eq!(sizes.unpacked, u64::MAX);
+        let mut sparse = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::GNUSparse);
+        header.set_size(0);
+        sparse
+            .append_data(&mut header, "data/hole", std::io::empty())
+            .unwrap();
+        let sparse = sparse.into_inner().unwrap();
+        for compressed in [false, true] {
+            let layered = fixture(&[(sparse.clone(), compressed)]);
+            let root = private_root();
+            let error = stage(&layered, &root.path().join("sparse"), &policy()).unwrap_err();
+            assert_eq!(error.to_string(), SPARSE_LAYER_REFUSAL, "{compressed}");
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        }
         let empty = fixture(&[]);
         let sizes = stage(&empty, &root.path().join("empty"), &policy()).unwrap();
         assert_eq!((sizes.expanded, sizes.unpacked), (0, 0));
@@ -1237,7 +1259,7 @@ mod image_tests {
         });
     }
     #[test]
-    fn resolution_refuses_understated_or_oversized_manifests_without_fetching() {
+    fn understated_manifests_write_nothing_past_declared_sizes_and_oversized_ones_refuse() {
         let mut fixture = fixture(&[(layer(b"value"), true)]);
         mutate_manifest(&mut fixture, |value| {
             let size = value["layers"][0]["size"].as_u64().unwrap();
