@@ -62,7 +62,7 @@ def diagnostic(errors):
         if not line.startswith(b'{') or len(line) > MAX_DIAGNOSTIC:
             continue
         try:
-            value = json.loads(line, object_pairs_hook=oci_registry.unique_object)
+            value = json.loads(line.decode('utf-8'), object_pairs_hook=oci_registry.unique_object)
         except (ValueError, UnicodeError, RecursionError):
             continue
         if diagnostic_shape(value):
@@ -86,9 +86,11 @@ def diagnostic_shape(value):
         for key, fact in facts.items())
 
 
-def describe(value):
-    """`reason (fact=value, ...) [code ...]` from a validated diagnostic; unknown reasons print as sent."""
+def describe(value, phase=False):
+    """`reason [in phase] (fact=value, ...) [code ...]` from a validated diagnostic; unknown reasons print as sent."""
     text = value['reason']
+    if phase and 'phase' in value:
+        text += ' in ' + value['phase']
     if value['facts']:
         text += ' (' + ', '.join(f'{key}={fact}' for key, fact in value['facts'].items()) + ')'
     if value['code'] != value['reason']:
@@ -461,7 +463,7 @@ def refusal_report(error):
     kind = type(error)
     if isinstance(error, TransientLookupError):
         return ['Cause looks transient (lookup failure or timeout), not a verdict on the release: ' + one_line(error)]
-    if kind is ValueError:
+    if kind is ValueError or kind is HostRefusal:
         return ['Reason: ' + one_line(error)]
     if isinstance(error, subprocess.TimeoutExpired):
         return [f'Cause looks transient: {kind.__name__}: {command_words(error.cmd)} timed out after {error.timeout}s']
@@ -493,18 +495,21 @@ def ssh_arguments(config):
 
 
 def refusal(explained, proposed):
-    """Explain the host's refusal frame without claiming more than it proves."""
-    if explained is None:
-        message = 'Host refused without a reason'
-    elif 'operation_id' in explained:
-        phase = ' in ' + explained['phase'] if 'phase' in explained else ''
-        message = f"Operation {explained['operation_id']} failed{phase}: {describe(explained)}"
-    else:
-        message = 'Host refused: ' + describe(explained)
+    """Explain the host's refusal frame without claiming more than it proves.
+
+    The host also sends this frame after admission, when an operation's
+    acknowledgment is lost; it then names the admitted (proposed) operation at
+    the top level. Any other top-level operation id is ignored."""
     if proposed and explained is not None and explained.get('operation_id') == proposed:
-        message += '; inspect it before retrying'
+        return (f'Operation {proposed} was admitted but the host returned no receipt: '
+                f'{describe(explained, phase=True)}; inspect it before retrying')
+    if explained is not None:
+        message = 'Host refused: ' + describe(explained)
     elif proposed:
-        # The same frame follows an admitted operation whose acknowledgment was lost.
+        message = 'Host refused the request or lost its acknowledgment'
+    else:
+        return 'Host refused without a reason'
+    if proposed:
         message += ('; proposed operation ' + proposed + ' is not confirmed admitted;'
                     ' inspect before retrying')
     return message

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -237,9 +238,10 @@ class HostDiagnostics(unittest.TestCase):
                          + ' is not confirmed admitted; inspect before retrying')
 
     def test_a_refusal_without_a_diagnostic_is_still_told_apart_from_a_lost_answer(self):
+        # A mutation's bare frame may also follow an admitted operation that lost its acknowledgment.
         message = self.refusal(b'komizo-box: host refused submission secret-token\n')
-        self.assertEqual(message, 'Host refused without a reason; proposed operation ' + self.proposed
-                         + ' is not confirmed admitted; inspect before retrying')
+        self.assertEqual(message, 'Host refused the request or lost its acknowledgment; proposed operation '
+                         + self.proposed + ' is not confirmed admitted; inspect before retrying')
         for status, stdout in [(1, b''), (255, b''), (1, submission.REFUSAL + b'x'), (0, submission.REFUSAL)]:
             with self.subTest(status=status, stdout=stdout), \
                     self.assertRaisesRegex(ValueError, '^' + self.UNKNOWN.format(self.proposed) + '$'):
@@ -251,11 +253,40 @@ class HostDiagnostics(unittest.TestCase):
         self.assertEqual(self.refusal(diagnostic(reason='capacity', code='capacity', facts={}), inspect),
                          'Host refused: capacity')
         self.assertEqual(self.refusal(b'', inspect), 'Host refused without a reason')
+        # An inspection proposes no operation, so a top-level id never reads as a failure.
+        self.assertEqual(self.refusal(diagnostic(operation_id='c'*32, phase='jobs', facts={}), inspect),
+                         'Host refused: disk_reserve [code request_refused]')
 
-    def test_a_refusal_for_the_proposed_operation_reports_its_failed_phase(self):
-        stderr = diagnostic(operation_id=self.proposed, phase='staging', reason='deadline_exceeded', facts={})
-        self.assertEqual(self.refusal(stderr), f'Operation {self.proposed} failed in staging: '
-                         'deadline_exceeded [code request_refused]; inspect it before retrying')
+    def test_a_refusal_naming_the_proposed_operation_says_it_was_admitted_without_claiming_failure(self):
+        stderr = diagnostic(operation_id=self.proposed, phase='staging', reason='deadline_exceeded',
+                            facts={'elapsed_seconds': 90})
+        self.assertEqual(self.refusal(stderr), f'Operation {self.proposed} was admitted but the host returned no '
+                         'receipt: deadline_exceeded in staging (elapsed_seconds=90) [code request_refused]; '
+                         'inspect it before retrying')
+        self.assertEqual(self.refusal(diagnostic(operation_id=self.proposed, reason='unclassified', facts={})),
+                         f'Operation {self.proposed} was admitted but the host returned no receipt: '
+                         'unclassified [code request_refused]; inspect it before retrying')
+
+    def test_a_refusal_naming_another_operation_ignores_that_id(self):
+        message = self.refusal(diagnostic(operation_id='c'*32, phase='jobs'))
+        self.assertEqual(message, 'Host refused: disk_reserve (required_bytes=10, available_bytes=4, artifact=web) '
+                         '[code request_refused]; proposed operation ' + self.proposed
+                         + ' is not confirmed admitted; inspect before retrying')
+        self.assertNotIn('c'*32, message); self.assertNotIn('failed', message)
+
+    def test_a_line_is_read_only_up_to_its_bound_and_only_as_utf8(self):
+        def sized(size):
+            line = diagnostic()[:-1] + b' ' * (size - len(diagnostic())) + b'}'
+            self.assertEqual(len(line), size)
+            return line
+        self.assertEqual(submission.diagnostic(sized(submission.MAX_DIAGNOSTIC))['reason'], 'disk_reserve')
+        self.assertIsNone(submission.diagnostic(sized(submission.MAX_DIAGNOSTIC + 1)))
+        for encoding in ['utf-16-le', 'utf-32-le']:
+            with self.subTest(encoding=encoding):
+                line = diagnostic().decode().encode(encoding)
+                self.assertTrue(line.startswith(b'{'))
+                self.assertEqual(json.loads(line)['reason'], 'disk_reserve')
+                self.assertIsNone(submission.diagnostic(line))
 
     def test_a_failed_operation_carries_its_reason_without_changing_the_receipt(self):
         failed = receipt(self.body, phase='failed', ok=False)
@@ -308,7 +339,7 @@ class HostDiagnostics(unittest.TestCase):
             with self.subTest(stderr=stderr[:80]):
                 self.assertIsNone(submission.diagnostic(stderr))
                 message = self.refusal(stderr)
-                self.assertTrue(message.startswith('Host refused without a reason;'))
+                self.assertTrue(message.startswith('Host refused the request or lost its acknowledgment;'))
                 self.assertNotIn('secret-token', message)
         self.assertIsNone(submission.diagnostic(None))
         self.assertEqual(submission.diagnostic(b'\r\nssh: warning\n' + diagnostic() + b'\n')['reason'], 'disk_reserve')
@@ -352,8 +383,46 @@ class HostDiagnostics(unittest.TestCase):
         Path(self.temp.name, '.artifacts/komizo-operation.json').unlink()
         self.assertEqual(self.main([receipt(self.body, phase='failed', ok=False)]), (1, ''))
         unknown = ValueError(self.UNKNOWN.format(self.proposed))
+        self.assertEqual(submission.refusal_report(refused), ['Reason: ' + str(refused)])
         self.assertEqual(self.main(unknown), (1, 'Komizo submission refused or outcome unknown; inspect before retrying.'
                                               ' Proposed operation ' + self.proposed + ' is not confirmed admitted.\n'))
+
+    def test_main_reports_an_inspection_refusal_end_to_end(self):
+        inspect = {'action': 'inspect', 'release_digest': 'current', 'application': 'mailroom',
+                   'instance': 'production', 'timeout_seconds': 60}
+        host = ('import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write(%r); '
+                'sys.stderr.buffer.write(b"komizo-box: private secret-token\\n" + %r + b"\\n"); raise SystemExit(1)'
+                % (submission.REFUSAL, diagnostic(reason='capacity', code='capacity', facts={'pool': 'disk'})))
+        arguments = ['submission.py', '--application', 'mailroom', '--action', 'inspect',
+                     '--release-digest', 'current', '--ssh-config', str(self.config)]
+        cwd = os.getcwd(); os.chdir(self.temp.name); self.addCleanup(os.chdir, cwd)
+        output = Path(self.temp.name) / 'github-output'; output.touch()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.object(sys, 'argv', arguments), patch.object(submission, 'request', return_value=inspect), \
+                patch.object(submission, 'ssh_arguments', return_value=[sys.executable, '-c', host]), \
+                patch.dict(os.environ, {'GITHUB_OUTPUT': str(output)}), \
+                redirect_stdout(stdout), redirect_stderr(stderr), self.assertRaises(SystemExit) as exited:
+            submission.main()
+        self.assertEqual(exited.exception.code, 1)
+        self.assertEqual(stdout.getvalue(), '')
+        self.assertEqual(stderr.getvalue(), 'Host refused: capacity (pool=disk).\n')
+        self.assertEqual(output.read_text(), '')
+        self.assertFalse(Path(self.temp.name, '.artifacts').exists())
+
+
+class ScriptRefusals(unittest.TestCase):
+    """Scripts that call `submit()` print a refusal's typed text through their own refusal line."""
+
+    def test_packet_scripts_print_a_host_refusal(self):
+        refused = submission.HostRefusal('Host refused: capacity (pool=disk); proposed operation ' + 'b'*32
+                                         + ' is not confirmed admitted; inspect before retrying')
+        scripts = Path(__file__).resolve().parents[1] / 'scripts'
+        for name, prefix in [('packet_backup.py', 'Packet backup refused: '),
+                             ('packet_preview_effects.py', 'Preview effects refused: ')]:
+            with self.subTest(script=name), patch('argparse.ArgumentParser.parse_args', side_effect=refused), \
+                    self.assertRaises(SystemExit) as exited:
+                runpy.run_path(str(scripts / name), run_name='__main__')
+            self.assertEqual(exited.exception.code, prefix + str(refused))
 
 
 if __name__ == '__main__': unittest.main()
