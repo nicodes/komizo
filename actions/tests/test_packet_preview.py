@@ -1,6 +1,7 @@
 """Prove the preview source and authority remain exact across protected stages."""
 from copy import deepcopy
 from pathlib import Path
+import base64
 import json
 import sys
 import unittest
@@ -15,6 +16,12 @@ import packet_preview_effects
 REPO = 'example/fixture'
 MAIN = 'a' * 40
 HEAD = 'b' * 40
+NEWER = 'e' * 40
+QUEUED_CALLER = '\n'.join([
+    'name: Preview', "'on':", '  workflow_dispatch:', '    inputs:', '      pr:', '        type: string',
+    *packet_preview.QUEUE, '', '# Each pull request runs one dispatch at a time.', 'permissions: {}', 'jobs:',
+    '  plan:', '    concurrency: job-level-groups-add-to-the-queue', '    runs-on: ubuntu-24.04', '',
+])
 REPOSITORY = {'full_name': REPO, 'id': 42}
 ENV = {
     'GITHUB_SERVER_URL': 'https://github.com',
@@ -45,6 +52,8 @@ class PacketPreviewTests(unittest.TestCase):
         self.event = deepcopy(EVENT)
         self.main = MAIN
         self.lookups = []
+        self.caller = QUEUED_CALLER
+        self.comparison = {'status': 'behind', 'ahead_by': 0, 'behind_by': 1, 'merge_base_commit': {'sha': HEAD}}
 
     def lookup(self, path):
         self.lookups.append(path)
@@ -57,6 +66,15 @@ class PacketPreviewTests(unittest.TestCase):
                     'path': '.github/workflows/preview.yml', 'repository': REPOSITORY,
                     'head_repository': REPOSITORY, 'head_sha': MAIN,
                     'actor': {'login': self.environment['GITHUB_ACTOR']}}
+        if path == f'repos/{REPO}/contents/.github/workflows/preview.yml?ref={MAIN}':
+            if isinstance(self.caller, Exception):
+                raise self.caller
+            return {'type': 'file', 'path': '.github/workflows/preview.yml', 'encoding': 'base64',
+                    'content': base64.encodebytes(self.caller.encode()).decode()}
+        if path == f'repos/{REPO}/compare/{self.pull["head"]["sha"]}...{HEAD}?per_page=1':
+            if isinstance(self.comparison, Exception):
+                raise self.comparison
+            return self.comparison
         if path == f'repos/{REPO}/actions/runs/31/attempts/2/jobs?per_page=100':
             return {'total_count': 1, 'jobs': [{'id': 55, 'run_id': 31, 'run_attempt': 2, 'head_sha': MAIN}]}
         raise AssertionError(f'Unexpected endpoint {path}')
@@ -334,6 +352,199 @@ class PacketPreviewTests(unittest.TestCase):
         self.setUp()
         self.pull['author_association'] = 'CONTRIBUTOR'
         self.assertEqual(self.refusal(self.select), 'Preview selection refused: pull request author is CONTRIBUTOR')
+
+    # A queued caller: every dispatched run of one pull request waits its turn, so a later push may
+    # leave the pinned head behind without an older packet ever replacing a newer preview.
+
+    def queued_select(self):
+        return packet_preview.select('fixture', self.environment, self.event, self.lookup, queued=True)
+
+    def test_queued_plan_records_the_proved_queue(self):
+        plan = self.queued_select()
+        self.assertIs(plan.pop('queued'), True)
+        self.assertEqual(plan, self.select())
+        self.assertNotIn('queued', self.select())
+
+    def test_queued_activation_follows_a_head_that_still_contains_it(self):
+        plan = self.queued_select()
+        self.assertEqual(self.recheck(plan), plan)
+        self.assertFalse(any('/compare/' in path for path in self.lookups))
+        self.pull['head']['sha'] = NEWER
+        self.assertEqual(self.recheck(plan), plan)
+        self.assertIn(f'repos/{REPO}/compare/{NEWER}...{HEAD}?per_page=1', self.lookups)
+
+    def test_queued_activation_refuses_a_commit_no_longer_in_the_pull_request(self):
+        plan = self.queued_select()
+        self.pull['head']['sha'] = NEWER
+        prefix = (f'Preview plan differs from its current authenticated request: the previewed commit {HEAD} '
+                  'is no longer part of the pull request; ')
+        cases = [
+            ({'status': 'diverged', 'ahead_by': 1, 'behind_by': 1, 'merge_base_commit': {'sha': MAIN}},
+             f'GitHub compares it as diverged to the current head {NEWER}'),
+            ({'status': 'ahead', 'ahead_by': 1, 'behind_by': 0, 'merge_base_commit': {'sha': NEWER}},
+             f'GitHub compares it as ahead to the current head {NEWER}'),
+            ({'status': 'behind', 'ahead_by': 1, 'merge_base_commit': {'sha': HEAD}},
+             f'GitHub compares it as behind to the current head {NEWER}'),
+            ({'status': 'behind', 'ahead_by': 0, 'merge_base_commit': {'sha': MAIN}},
+             f'GitHub compares it as behind to the current head {NEWER}'),
+            ({'status': '::error::forged'}, f'GitHub compares it as <invalid> to the current head {NEWER}'),
+            ([], f'GitHub compares it as <invalid> to the current head {NEWER}'),
+            (ValueError('GitHub lookup failed'), f'GitHub could not compare it with the current head {NEWER}'),
+        ]
+        for comparison, fact in cases:
+            with self.subTest(fact=fact, comparison=str(comparison)):
+                self.comparison = comparison
+                message = self.refusal(self.recheck, plan)
+                self.assertEqual(message, prefix + fact + '; request the preview again')
+                self.assertPrintable(message)
+
+    def test_unqueued_recheck_is_exactly_as_strict_as_before(self):
+        self.comment_request()
+        plan = self.select()
+        self.pull['head']['sha'] = NEWER
+        self.assertEqual(self.refusal(self.recheck, plan),
+                         f'Preview plan differs from its current authenticated request: head moved from {HEAD} '
+                         f'to {NEWER}; request the preview again')
+        self.assertFalse(any('/compare/' in path or '/contents/' in path for path in self.lookups))
+        # A plan cannot claim the queue: the recheck proves it again from the controller commit.
+        self.setUp()
+        plan = dict(self.select(), queued=True)
+        self.caller = QUEUED_CALLER.replace('cancel-in-progress: false', 'cancel-in-progress: true')
+        self.pull['head']['sha'] = NEWER
+        self.assertEqual(self.refusal(self.recheck, plan), 'Preview queue requires the exact caller definition: '
+                         'the caller concurrency is not the exact per-pull-request queue')
+        self.setUp()
+        plan = dict(self.select(), queued=False)
+        self.assertEqual(self.refusal(self.recheck, plan), 'Preview plan differs from its current authenticated '
+                         'request: queued changed from false to <missing>; request the preview again')
+
+    def test_queued_activation_keeps_every_other_refusal(self):
+        cases = [
+            ('draft', lambda: self.pull.__setitem__('draft', True), 'Preview selection refused'),
+            ('closed', lambda: self.pull.__setitem__('state', 'closed'), 'Preview selection refused'),
+            ('base moved', lambda: self.pull['base'].__setitem__('sha', 'c' * 40),
+             'Preview activation requires the exact ready head on current main'),
+            ('main moved', lambda: setattr(self, 'main', 'd' * 40), 'Preview controller source is no longer main'),
+            ('label removed', lambda: self.pull.__setitem__('labels', []),
+             'Automatic preview activation requires the exact opted-in head'),
+        ]
+        for name, change, sentence in cases:
+            with self.subTest(name=name):
+                self.setUp()
+                plan = self.queued_select()
+                self.pull['head']['sha'] = NEWER
+                change()
+                message = self.refusal(self.recheck, plan)
+                self.assertTrue(message.startswith(sentence + ': '), message)
+
+    def test_queued_first_selection_stays_strict(self):
+        self.event['inputs']['expected-head'] = NEWER
+        self.assertEqual(self.refusal(self.queued_select),
+                         f'Preview dispatch names a stale pull request head: expected-head {NEWER} is not the '
+                         f'current head {HEAD}; dispatch again with the current head')
+        self.event['inputs']['expected-head'] = ''
+        self.assertEqual(self.refusal(self.queued_select), 'Automatic preview activation requires the exact '
+                         f'opted-in head: expected-head <missing> is not the current head {HEAD}')
+
+    def test_queued_removal_is_never_lost_to_a_push(self):
+        self.event['inputs']['action'] = 'down'
+        self.assertEqual(self.refusal(self.queued_select), 'Automatic preview removal requires a closed pull '
+                         'request: the pull request is open and still carries the preview label')
+        self.pull['labels'] = []
+        plan = self.queued_select()
+        self.assertEqual((plan['action'], plan['head'], plan['queued']), ('down', HEAD, True))
+        self.pull['head']['sha'] = NEWER
+        self.comparison = {'status': 'diverged'}
+        self.assertEqual(self.recheck(plan), plan)
+        self.assertFalse(any('/compare/' in path for path in self.lookups))
+        # A push before the removal's turn changes nothing either.
+        self.event['inputs']['expected-head'] = HEAD
+        self.assertEqual(self.queued_select()['head'], NEWER)
+        # An owner who asks again before the removal runs wins: the label is back.
+        self.pull['labels'] = [{'name': 'preview'}]
+        self.assertTrue(self.refusal(self.recheck, plan).startswith(
+            'Automatic preview removal requires a closed pull request: '))
+        # Without the queue, removal keeps every earlier rule.
+        self.setUp()
+        self.event['inputs']['action'] = 'down'
+        self.pull['labels'] = []
+        self.assertEqual(self.refusal(self.select), 'Automatic preview removal requires a closed pull '
+                         'request: the pull request is open')
+        self.pull['state'] = 'closed'
+        plan = self.select()
+        self.pull['head']['sha'] = NEWER
+        self.assertTrue(self.refusal(self.recheck, plan).startswith('Preview dispatch names a stale pull request head'))
+
+    def test_queue_is_proved_from_the_exact_caller_definition(self):
+        prefix = 'Preview queue requires the exact caller definition: '
+        block = '\n'.join(packet_preview.QUEUE)
+        cases = [
+            (QUEUED_CALLER.replace(block, ''), 'the caller definition declares 0 top-level concurrency keys, not one'),
+            (QUEUED_CALLER + "'concurrency':\n  group: other\n", 'the caller definition declares 2 top-level '
+             'concurrency keys, not one'),
+            (QUEUED_CALLER.replace("inputs.pr)", "inputs.ref)"),
+             'the caller concurrency is not the exact per-pull-request queue'),
+            (QUEUED_CALLER.replace(block, block + '\n  group: other'),
+             'the caller concurrency declares more than the exact per-pull-request queue'),
+            (QUEUED_CALLER.replace(block, block + '\n\n    # fine\n  cancel-in-progress: true'),
+             'the caller concurrency declares more than the exact per-pull-request queue'),
+            (QUEUED_CALLER.replace('permissions: {}', 'permissions: {\nconcurrency: x}'),
+             'a top-level key of the caller definition opens a flow collection'),
+            (QUEUED_CALLER.replace('name: Preview', 'name: "Preview\nconcurrency: x"'),
+             'a top-level key of the caller definition opens a quoted value it does not close'),
+            (QUEUED_CALLER.replace('permissions: {}', '--- '), 'a top-level line of the caller definition is not '
+             'a plain block key'),
+            (QUEUED_CALLER.replace('\n', '\r\n'), 'the caller definition uses carriage returns or tabs'),
+            (ValueError('missing'), 'the controller commit did not return it'),
+            (b'\xff'.decode('latin-1'), 'a top-level line of the caller definition is not a plain block key'),
+        ]
+        for caller, fact in cases:
+            with self.subTest(fact=fact):
+                self.setUp()
+                self.caller = caller
+                self.assertEqual(self.refusal(self.queued_select), prefix + fact)
+        self.setUp()
+        self.comment_request()
+        self.assertEqual(self.refusal(self.queued_select),
+                         'Preview queue admits only a manual dispatch of the queued caller')
+
+    def test_queued_lookup_sequence(self):
+        run = f'repos/{REPO}/actions/runs/31/attempts/2'
+        contents = f'repos/{REPO}/contents/.github/workflows/preview.yml?ref={MAIN}'
+        admitted = [f'repos/{REPO}/pulls/7', run, run + '/jobs?per_page=100', f'repos/{REPO}/git/ref/heads/main',
+                    contents]
+        plan = self.queued_select()
+        self.assertEqual(self.lookups, admitted)
+        self.lookups.clear()
+        self.pull['head']['sha'] = NEWER
+        self.recheck(plan)
+        self.assertEqual(self.lookups, admitted[:1] + [f'repos/{REPO}/compare/{NEWER}...{HEAD}?per_page=1']
+                         + admitted[1:])
+
+    def test_publication_and_effects_recheck_a_queued_plan(self):
+        plan = self.queued_select()
+        self.pull['head']['sha'] = NEWER
+        with patch.object(packet_preview.workflow_run, 'read_event', return_value=self.event), \
+                patch.object(packet_preview.authorize.submission, 'lookup',
+                             lambda path: json.dumps(self.lookup(path)).encode()):
+            packet_preview.require_activation(plan, 'fixture', self.environment)
+            self.comparison = {'status': 'diverged'}
+            self.assertTrue(self.refusal(packet_preview.require_activation, plan, 'fixture', self.environment)
+                            .startswith('Preview plan differs from its current authenticated request: '
+                                        f'the previewed commit {HEAD} is no longer part of the pull request'))
+            # The effects job rechecks through the same function before it opens the connection.
+            self.comparison = {'status': 'behind', 'ahead_by': 0, 'merge_base_commit': {'sha': HEAD}}
+            environment = dict(self.environment, PREVIEW_PLAN=json.dumps(plan))
+            arguments = ['effects', MAIN, 'unused', '--domain', 'example.test', '--api-mode', 'none', '--ttl', '60',
+                         '--authorize-only']
+            with patch.object(packet_preview_effects.os, 'environ', environment), \
+                    patch.object(sys, 'argv', arguments), \
+                    patch.object(packet_preview_effects, 'require_provider') as provider:
+                packet_preview_effects.main()
+                provider.assert_called_once()
+                self.comparison = {'status': 'diverged'}
+                self.assertTrue(self.refusal(packet_preview_effects.main).startswith(
+                    f'Preview plan differs from its current authenticated request: the previewed commit {HEAD}'))
 
     def test_lookup_sequence_is_pinned(self):
         run = f'repos/{REPO}/actions/runs/31/attempts/2'
