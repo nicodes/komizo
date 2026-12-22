@@ -217,7 +217,20 @@ When the preview is no longer wanted, because the `preview` label was removed or
 - If the label comes back before such a run finishes, the run is refused and never activates.
 - A person's manual dispatch of `up` does not read the label, so it still activates an open pull request.
 
-The caller's `preview.yml` must open with exactly this concurrency; only comment and blank lines may come before it. The plan step proves it by reading the file at the controller commit, so a caller cannot claim the queue without having it. Every later top-level line must be a simple key whose value is empty, exactly `{}` or `[]`, or plain text starting with a letter or digit. So a top-level `run-name` with an expression, a quoted or tagged value, or a block scalar is refused. A file with a byte-order mark, carriage returns or tabs is refused, and the refusal names which one it found.
+The caller's `preview.yml` must open with exactly this concurrency; only comment and blank lines may come before it. The plan step proves it by reading the file at the controller commit, so a caller cannot claim the queue without having it. Every later top-level line must be a simple key whose value is empty, exactly `{}` or `[]`, or plain text starting with a letter or digit.
+
+The check refuses these ordinary top-level forms. Write each one this way instead:
+
+| Refused | Write instead |
+|---|---|
+| any top-level key before `concurrency` | put the concurrency block first, after only comments and blank lines |
+| a quoted value, such as `name: "Preview"` | the plain value, `name: Preview` |
+| a flow list or map, such as `on: [workflow_dispatch]` | the block form, with each entry on its own indented line |
+| a value that starts with `${{`, such as `run-name: ${{ inputs.pr }}` | text first, such as `run-name: Preview ${{ inputs.pr }}` |
+| a `#` inside a value, such as `name: Preview#2` | a value without `#`; a comment after a space is fine |
+| a tag, anchor, alias or block scalar (`!`, `&`, `*`, `\|`, `>`) | a plain value, or the nested block form |
+
+The file must be valid UTF-8 without a byte-order mark, carriage returns, tabs, or any other control character or line separator. Ordinary non-ASCII letters and symbols are fine. Each refusal names the line, and the character as `U+XXXX` where one is at fault, and says what to write instead.
 
 ```yaml
 concurrency:
@@ -305,11 +318,11 @@ jobs:
   # The build, attest, publish and apply jobs follow unchanged.
 ```
 
-The `startsWith` condition means an ordinary comment from any signed-in user starts no runner. The accept script still requires the exact text and a trusted author. The comment body appears only in that expression, never in a shell. The accept job's token can dispatch this workflow and edit issue labels. A label change made with a run's own token starts no workflow, so setting the label does not also start a `Preview signal` run for the same head; only the dispatch starts a run. It runs only Komizo's pinned script, after the comment is admitted.
+The comment must begin with `/preview`, with nothing before it, not even a space. The `startsWith` condition means an ordinary comment from any signed-in user starts no runner. The accept script still requires the exact text and a trusted author. The comment body appears only in that expression, never in a shell. The accept job's token can dispatch this workflow and edit issue labels. A label change made with a run's own token starts no workflow, so setting the label does not also start a `Preview signal` run for the same head; only the dispatch starts a run. It runs only Komizo's pinned script, after the comment is admitted.
 
 The queue has limits. Concurrency group names are shared by the whole repository, so any workflow that can run in the repository can join a pull request's group. It can replace a pending run or hold the queue while it runs. The conversion above recovers a lost removal only when a later automatic activation of the same pull request starts. If a removal is replaced by another workflow's run or by a person's manual `up`, nothing removes the preview until its own expiry, which bounds every such case.
 
-To migrate an existing caller, move every preview workflow to the same release, open the file with the concurrency block, add the `accept` job, and restrict `plan` to manual dispatches with `--queued`. Until a caller does all of this, it keeps its earlier behaviour: a comment run builds the head it selected and is refused if that head moves. It never sets the label.
+To migrate an existing caller, move every preview workflow to the same release, open the file with the concurrency block, add the `accept` job, and restrict `plan` to manual dispatches with `--queued`. Every later job must read the action from the plan job's outputs (`needs.plan.outputs.action`), never from `inputs.action`. An automatic `up` whose preview is no longer wanted becomes a removal in its plan, and the plan step's log says so. Until a caller does all of this, it keeps its earlier behaviour: a comment run builds the head it selected and is refused if that head moves. It never sets the label.
 
 Once migrated, check three things in the caller. The first `/preview` gives a green comment run that adds the `preview` label and queues one `Preview` dispatch for the pull request's head, and that dispatch applies the preview. The first push after it starts a `Preview signal` run and one queued dispatch for the new head. If a run is already building, the new one waits as pending and starts after it, without either being refused. `/preview down` removes the label, queues one dispatch whose plan action is `down`, removes the instance, and later pushes queue nothing.
 

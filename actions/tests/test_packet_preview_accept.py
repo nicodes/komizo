@@ -73,8 +73,9 @@ class PreviewAcceptTests(unittest.TestCase):
 
     def test_unqueued_caller_and_refused_requests_write_nothing(self):
         self.fixture.caller = QUEUED_CALLER.replace('cancel-in-progress: false', 'cancel-in-progress: true')
-        self.assertEqual(self.refusal(), 'Preview queue requires the exact caller definition: '
-                         'the caller definition does not open with the exact per-pull-request queue')
+        self.assertTrue(self.refusal().startswith('Preview queue requires the exact caller definition: '
+                                                  'the caller definition does not open with the exact '
+                                                  'per-pull-request queue (line 2); '))
         self.setUp()
         self.fixture.main = 'd' * 40
         self.assertTrue(self.refusal().startswith('Preview controller source is no longer main: '))
@@ -106,6 +107,17 @@ class QueuedCallerDocumentationTests(unittest.TestCase):
         self.assertIn("startsWith(github.event.comment.body, '/preview')", accept)
         # The comment body reaches only expressions, never a shell or an environment value.
         self.assertEqual(callers[0].count('comment.body'), 1)
+        # The README's table of refused forms and what to write instead agrees with the check.
+        check = packet_preview_accept.packet_preview
+        queue = '\n'.join(check.QUEUE) + '\n'
+        for refused, instead in [('name: "Preview"', 'name: Preview'),
+                                 ('on: [workflow_dispatch]', 'on:\n  workflow_dispatch:'),
+                                 ('run-name: ${{ inputs.pr }}', 'run-name: Preview ${{ inputs.pr }}'),
+                                 ('name: Preview#2', 'name: Preview 2 # second')]:
+            self.assertIn(f'`{refused}`', readme)
+            self.assertIsNotNone(check.queue_mismatch(queue + refused + '\n'))
+            self.assertIsNone(check.queue_mismatch(queue + instead + '\n'))
+        self.assertIsNotNone(check.queue_mismatch('name: Preview\n' + queue))
         provider = yaml.safe_load((Path(__file__).resolve().parents[2] / '.github/workflows/accept-packet-preview.yml')
                                   .read_text())
         self.assertIn("startsWith(github.event.comment.body, '/preview')", provider['jobs']['accept']['if'])
