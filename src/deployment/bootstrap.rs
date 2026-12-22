@@ -538,14 +538,19 @@ pub(crate) trait DnsHost {
     fn pidfile(&self) -> Result<Option<Vec<u8>>>;
     fn processes(&self) -> Result<Vec<u32>>;
     /// Bind `pid` before reading its facts, so a reused pid cannot mix two
-    /// processes. `None` once it no longer exists.
-    fn pin(&self, pid: u32) -> Option<Self::Pin>;
+    /// processes. `Ok(None)` only when the process no longer exists; any
+    /// other failure is an error, never a reason to skip a process.
+    fn pin(&self, pid: u32) -> std::io::Result<Option<Self::Pin>>;
     /// The pinned process has exited; a zombie has exited.
     fn exited(&self, pin: &Self::Pin) -> bool;
     fn exe(&self, pid: u32) -> std::io::Result<PathBuf>;
+    /// The executable as seen through any live thread of `pid`. It differs
+    /// from `exe` only when the thread-group leader has exited.
+    fn task_exe(&self, pid: u32) -> std::io::Result<PathBuf>;
     /// Device and inode of the executable the process runs.
     fn exe_file(&self, pid: u32) -> std::io::Result<(u64, u64)>;
     fn uid(&self, pid: u32) -> std::io::Result<u32>;
+    fn comm(&self, pid: u32) -> std::io::Result<String>;
     fn cmdline(&self, pid: u32) -> std::io::Result<Vec<u8>>;
     fn network(&self, pid: u32) -> std::io::Result<PathBuf>;
     fn cgroup(&self, pid: u32) -> std::io::Result<String>;
@@ -579,9 +584,11 @@ pub(crate) enum DnsLineage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DnsExecutable {
     Exact,
-    /// The exact path, replaced on disk while the process ran.
-    Replaced,
+    /// The exact path, replaced or removed on disk while the process ran.
+    Deleted,
     Other(PathBuf),
+    /// A live process named aardvark-dns whose executable cannot be read.
+    Unreadable,
 }
 
 /// Facts observed about one live `aardvark-dns` process.
@@ -593,6 +600,9 @@ pub(crate) struct DnsProcess {
     pub lineage: DnsLineage,
     /// Why the lineage is foreign, or the first protected fact that differs.
     pub reason: Option<String>,
+    /// Every runner and launcher its lineage relied on was still alive after
+    /// all of its facts were read.
+    pub settled: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -608,10 +618,11 @@ pub(crate) struct DnsObservation {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DnsRefusal {
-    /// A process Komizo did not start: never adopted, signalled or replaced.
+    /// A process Komizo did not start, or one launched by its runner that
+    /// differs from the installed daemon: never adopted, signalled or replaced.
     Unknown(DnsProcess),
-    /// Komizo's own daemon whose executable was replaced while it ran.
-    Replaced(u32),
+    /// Komizo's own daemon whose executable was replaced or removed.
+    Deleted(u32),
     /// The pidfile names a live process that is not a host aardvark-dns.
     UnrelatedPidfile { pid: u32, other_network: bool },
 }
@@ -639,11 +650,12 @@ pub(crate) fn assess_dns(
             continue;
         }
         match (&process.executable, owned) {
-            (DnsExecutable::Replaced, true) => return Err(DnsRefusal::Replaced(process.pid)),
+            (DnsExecutable::Deleted, true) => return Err(DnsRefusal::Deleted(process.pid)),
             (DnsExecutable::Exact, true) if process.reason.is_none() => {}
             _ => return Err(DnsRefusal::Unknown(process.clone())),
         }
-        if process.lineage == DnsLineage::Runner && recorded == Some(process.pid) {
+        if process.lineage == DnsLineage::Runner && process.settled && recorded == Some(process.pid)
+        {
             observation.daemon = Some(process.pid);
         } else {
             observation.unrecorded.push(process.pid);
@@ -680,29 +692,43 @@ fn dns_refusal_message(refusal: &DnsRefusal, recorded: Option<u32>) -> String {
         DnsRefusal::Unknown(process) => {
             let executable = match &process.executable {
                 DnsExecutable::Exact => DNS_BINARY.to_owned(),
-                DnsExecutable::Replaced => format!("{DNS_BINARY} (replaced on disk)"),
+                DnsExecutable::Deleted => format!("{DNS_BINARY} (deleted)"),
                 DnsExecutable::Other(path) => dns_fact(&path.to_string_lossy(), 256),
+                DnsExecutable::Unreadable => "unreadable".to_owned(),
             };
             let reason = process.reason.as_deref().map_or_else(
-                || "its executable is not the distribution aardvark-dns".to_owned(),
+                || match process.executable {
+                    DnsExecutable::Unreadable => {
+                        "its name is aardvark-dns but its executable cannot be read".to_owned()
+                    }
+                    _ => "its executable is not the distribution aardvark-dns".to_owned(),
+                },
                 |reason| dns_fact(reason, 256),
             );
             let pid = process.pid;
+            let what = if process.lineage == DnsLineage::Foreign {
+                format!("is not Komizo's own DNS daemon: {reason}")
+            } else {
+                format!(
+                    "was launched by Komizo's DNS runner but does not match the installed \
+                     daemon: {reason}"
+                )
+            };
             format!(
                 "unknown existing container DNS daemon requires owner reconciliation: process {pid} \
-                 (executable \"{executable}\") is not Komizo's own DNS daemon: {reason}; {pidfile} \
-                 records {recorded}. Komizo does not adopt, signal or replace a DNS daemon it did \
-                 not start. Read what started it with `cat /proc/{pid}/status` and \
-                 `tr '\\0' ' ' </proc/{pid}/cmdline`; after it is stopped, retry the operation and \
-                 Komizo starts its own daemon under the {DNS_SERVICE} service"
+                 (executable \"{executable}\") {what}; {pidfile} records {recorded}. Komizo does \
+                 not adopt, signal or replace a DNS daemon it cannot verify. Read what started it \
+                 with `cat /proc/{pid}/status` and `tr '\\0' ' ' </proc/{pid}/cmdline`; after it \
+                 is stopped, retry the operation and Komizo starts its own daemon under the \
+                 {DNS_SERVICE} service"
             )
         }
-        DnsRefusal::Replaced(pid) => format!(
+        DnsRefusal::Deleted(pid) => format!(
             "unknown existing container DNS daemon requires owner reconciliation: process {pid} \
-             is Komizo's own DNS daemon, but {DNS_BINARY} was replaced on disk while it ran \
-             (for example by a package upgrade). `rc-service {DNS_SERVICE} restart` stops every \
-             process of the DNS service and relaunches the installed binary; container name \
-             resolution pauses until it is ready"
+             is Komizo's own DNS daemon, but {DNS_BINARY} was replaced or removed on disk while \
+             it ran (for example by a package upgrade). Once the package's binary is present at \
+             {DNS_BINARY}, `rc-service {DNS_SERVICE} restart` stops every process of the DNS \
+             service and relaunches it; container name resolution pauses until it is ready"
         ),
         DnsRefusal::UnrelatedPidfile { pid, other_network } => {
             let what = if *other_network {
@@ -754,6 +780,17 @@ fn dns_not_ready_message(observation: &DnsObservation, waited: Duration) -> Stri
     )
 }
 
+/// The guard could not bind a process, so it cannot vouch for any of them.
+fn dns_pin<H: DnsHost>(host: &H, pid: u32) -> Result<Option<H::Pin>> {
+    host.pin(pid).map_err(|error| {
+        anyhow!(
+            "container DNS guard could not verify running processes: binding process {pid} \
+             failed: {}",
+            dns_fact(&error.to_string(), 128)
+        )
+    })
+}
+
 /// The first protected fact of `pid` that differs from the installed daemon.
 fn dns_identity<H: DnsHost>(
     host: &H,
@@ -783,7 +820,7 @@ fn dns_identity<H: DnsHost>(
         (
             host.network(pid)
                 .is_ok_and(|value| value == expected.network),
-            "it uses a foreign network namespace",
+            "it is in a different network namespace than the host",
         ),
         (
             host.cgroup(pid)
@@ -797,81 +834,163 @@ fn dns_identity<H: DnsHost>(
     }
 }
 
+/// The verified lineage of a process, and the pins of the runner and launcher
+/// it relied on, which must still be alive once all facts have been read.
+struct DnsAncestry<P> {
+    lineage: DnsLineage,
+    reason: String,
+    pins: Vec<P>,
+}
+
 /// Verify descent from the runner, rereading once the parent changes: a
 /// launcher exits at readiness and its server is reparented to the runner.
-fn dns_lineage<H: DnsHost>(host: &H, pid: u32, expected: &DnsExpected) -> (DnsLineage, String) {
+fn dns_lineage<H: DnsHost>(
+    host: &H,
+    pid: u32,
+    expected: &DnsExpected,
+) -> Result<DnsAncestry<H::Pin>> {
+    let foreign = |reason: String| DnsAncestry {
+        lineage: DnsLineage::Foreign,
+        reason,
+        pins: Vec::new(),
+    };
     let mut reason = "its parent could not be read".to_owned();
     for _ in 0..3 {
         let Ok(parent) = host.parent(pid) else {
             break;
         };
         if parent <= 1 {
-            return (
-                DnsLineage::Foreign,
-                format!("its parent is pid {parent}, not Komizo's DNS runner"),
-            );
+            return Ok(foreign(format!(
+                "its parent is pid {parent}, not Komizo's DNS runner"
+            )));
         }
-        let Some(pin) = host.pin(parent) else {
+        let Some(pin) = dns_pin(host, parent)? else {
             continue;
         };
         let runner = host.runner(parent);
-        let launcher = runner.is_err()
-            && dns_identity(host, parent, expected).is_ok()
-            && host
-                .parent(parent)
-                .is_ok_and(|grandparent| grandparent > 1 && host.runner(grandparent).is_ok());
+        let mut grandparent_pin = None;
+        if runner.is_err() && dns_identity(host, parent, expected).is_ok() {
+            let grandparent = host.parent(parent).ok().filter(|value| *value > 1);
+            if let Some(grandparent) = grandparent
+                && let Some(pinned) = dns_pin(host, grandparent)?
+                && host.runner(grandparent).is_ok()
+                && host.parent(parent).ok() == Some(grandparent)
+            {
+                grandparent_pin = Some(pinned);
+            }
+        }
         if host.exited(&pin) || host.parent(pid).ok() != Some(parent) {
             continue;
         }
-        match runner {
-            Ok(()) => return (DnsLineage::Runner, String::new()),
-            Err(_) if launcher => return (DnsLineage::Launcher, String::new()),
-            Err(error) => {
+        match (runner, grandparent_pin) {
+            (Ok(()), _) => {
+                return Ok(DnsAncestry {
+                    lineage: DnsLineage::Runner,
+                    reason: String::new(),
+                    pins: vec![pin],
+                });
+            }
+            (Err(_), Some(grandparent)) => {
+                return Ok(DnsAncestry {
+                    lineage: DnsLineage::Launcher,
+                    reason: String::new(),
+                    pins: vec![pin, grandparent],
+                });
+            }
+            (Err(error), None) => {
                 reason = format!("parent {parent} is not Komizo's DNS runner: {error}");
                 break;
             }
         }
     }
-    (DnsLineage::Foreign, reason)
+    Ok(foreign(reason))
+}
+
+fn dns_named(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().starts_with("aardvark-dns"))
+}
+
+/// The executable of `pid`, through a live thread if its leader has exited.
+fn dns_executable<H: DnsHost>(host: &H, pid: u32) -> Option<PathBuf> {
+    host.exe(pid).or_else(|_| host.task_exe(pid)).ok()
+}
+
+/// A process whose executable cannot be read is a DNS suspect only when its
+/// own name or first argument says aardvark-dns. Kernel threads and other
+/// processes with unreadable executables are not.
+fn dns_suspect<H: DnsHost>(host: &H, pid: u32) -> bool {
+    host.comm(pid)
+        .is_ok_and(|comm| comm.trim_end().starts_with("aardvark-dns"))
+        || host.cmdline(pid).is_ok_and(|argv| {
+            argv.split(|byte| *byte == 0)
+                .next()
+                .is_some_and(|first| dns_named(Path::new(&*String::from_utf8_lossy(first))))
+        })
 }
 
 /// Facts about `pid` if it is a live process named aardvark-dns. A process
 /// that exits while it is inspected is skipped, whatever its reads returned.
-fn dns_inspect<H: DnsHost>(host: &H, pid: u32, expected: &DnsExpected) -> Option<DnsProcess> {
-    let pin = host.pin(pid)?;
-    let target = host.exe(pid).ok()?;
-    if target
-        .file_name()
-        .is_none_or(|name| !name.to_string_lossy().starts_with("aardvark-dns"))
-    {
-        return None;
-    }
-    let host_network = host.network(pid).ok()? == expected.network;
-    let executable = if target == Path::new(DNS_BINARY) {
-        DnsExecutable::Exact
-    } else if target == Path::new(&format!("{DNS_BINARY} (deleted)")) {
-        DnsExecutable::Replaced
-    } else {
-        DnsExecutable::Other(target)
+fn dns_inspect<H: DnsHost>(
+    host: &H,
+    pid: u32,
+    expected: &DnsExpected,
+) -> Result<Option<DnsProcess>> {
+    // Order: an unpinned name read only filters (so not every /proc entry is
+    // bound); then pin; then read every fact again, so each fact belongs to
+    // the pinned process unless it has exited; then check the pin. A pid
+    // whose unpinned name was not aardvark-dns either still is not, or now
+    // belongs to a process that appeared after the listing, which a snapshot
+    // can miss in any order.
+    let named = match dns_executable(host, pid) {
+        Some(path) => dns_named(&path),
+        None => dns_suspect(host, pid),
     };
-    let (lineage, foreign) = dns_lineage(host, pid, expected);
-    let reason = if lineage == DnsLineage::Foreign {
-        Some(foreign)
+    if !named {
+        return Ok(None);
+    }
+    let Some(pin) = dns_pin(host, pid)? else {
+        return Ok(None);
+    };
+    let target = dns_executable(host, pid);
+    if target.as_deref().is_some_and(|path| !dns_named(path))
+        || (target.is_none() && !dns_suspect(host, pid))
+    {
+        return Ok(None);
+    }
+    // A namespace that cannot be read (as for an exited thread-group leader)
+    // is never taken as proof that the process is an application's own.
+    let host_network = host
+        .network(pid)
+        .map_or(true, |value| value == expected.network);
+    let executable = match target {
+        None => DnsExecutable::Unreadable,
+        Some(path) if path == Path::new(DNS_BINARY) => DnsExecutable::Exact,
+        Some(path) if path == Path::new(&format!("{DNS_BINARY} (deleted)")) => {
+            DnsExecutable::Deleted
+        }
+        Some(path) => DnsExecutable::Other(path),
+    };
+    let ancestry = dns_lineage(host, pid, expected)?;
+    let reason = if ancestry.lineage == DnsLineage::Foreign {
+        Some(ancestry.reason)
     } else if executable == DnsExecutable::Exact {
         dns_identity(host, pid, expected).err().map(str::to_owned)
     } else {
         None
     };
     if host.exited(&pin) {
-        return None;
+        return Ok(None);
     }
-    Some(DnsProcess {
+    let settled = ancestry.pins.iter().all(|pin| !host.exited(pin));
+    Ok(Some(DnsProcess {
         pid,
         executable,
         host_network,
-        lineage,
+        lineage: ancestry.lineage,
         reason,
-    })
+        settled,
+    }))
 }
 
 /// aardvark-dns creates its pidfile and then writes it: empty means absent.
@@ -894,14 +1013,18 @@ pub(crate) fn dns_observe_with<H: DnsHost>(
     expected: &DnsExpected,
 ) -> Result<DnsObservation> {
     let recorded = dns_pidfile(host.pidfile()?)?;
-    let recorded_pin = recorded.and_then(|pid| host.pin(pid));
+    let recorded_pin = match recorded {
+        Some(pid) => dns_pin(host, pid)?,
+        None => None,
+    };
     // Inspect all actual instances, including a live daemon with a missing or
     // stale pidfile. Selection uses its real executable, never process text.
-    let processes = host
-        .processes()?
-        .into_iter()
-        .filter_map(|pid| dns_inspect(host, pid, expected))
-        .collect::<Vec<_>>();
+    let mut processes = Vec::new();
+    for pid in host.processes()? {
+        if let Some(process) = dns_inspect(host, pid, expected)? {
+            processes.push(process);
+        }
+    }
     let recorded_alive = recorded_pin.is_some_and(|pin| !host.exited(&pin));
     assess_dns(recorded, recorded_alive, &processes)
         .map_err(|refusal| anyhow!(dns_refusal_message(&refusal, recorded)))
@@ -914,7 +1037,12 @@ impl DnsHost for ProcHost {
     fn pidfile(&self) -> Result<Option<Vec<u8>>> {
         let path = Path::new(DNS_CONFIG).join("aardvark.pid");
         match fs::symlink_metadata(&path) {
-            Ok(_) => Ok(Some(protected_file(&path, 32)?)),
+            Ok(_) => match protected_file(&path, 32) {
+                Ok(body) => Ok(Some(body)),
+                // Removed by its exiting daemon between the two checks.
+                Err(_) if !path.try_exists()? => Ok(None),
+                Err(error) => Err(error),
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -928,11 +1056,29 @@ impl DnsHost for ProcHost {
         }
         Ok(pids)
     }
-    fn pin(&self, pid: u32) -> Option<Self::Pin> {
+    #[cfg(target_os = "linux")]
+    fn pin(&self, pid: u32) -> std::io::Result<Option<Self::Pin>> {
         use std::os::fd::FromRawFd;
         let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
-        (descriptor >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(descriptor) })
+        if descriptor >= 0 {
+            return Ok(Some(unsafe {
+                std::os::fd::OwnedFd::from_raw_fd(descriptor)
+            }));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        Err(error)
     }
+    #[cfg(not(target_os = "linux"))]
+    fn pin(&self, _: u32) -> std::io::Result<Option<Self::Pin>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "process binding requires the supported Alpine host",
+        ))
+    }
+    #[cfg(target_os = "linux")]
     fn exited(&self, pin: &Self::Pin) -> bool {
         use std::os::fd::AsRawFd;
         let mut poll = libc::pollfd {
@@ -944,8 +1090,22 @@ impl DnsHost for ProcHost {
         let ready = unsafe { libc::poll(&mut poll, 1, 0) };
         ready > 0 && poll.revents & libc::POLLIN != 0
     }
+    #[cfg(not(target_os = "linux"))]
+    fn exited(&self, _: &Self::Pin) -> bool {
+        false
+    }
     fn exe(&self, pid: u32) -> std::io::Result<PathBuf> {
         fs::read_link(format!("/proc/{pid}/exe"))
+    }
+    fn task_exe(&self, pid: u32) -> std::io::Result<PathBuf> {
+        let mut last = std::io::Error::from(std::io::ErrorKind::NotFound);
+        for task in fs::read_dir(format!("/proc/{pid}/task"))?.take(4096) {
+            match fs::read_link(task?.path().join("exe")) {
+                Ok(path) => return Ok(path),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
     }
     fn exe_file(&self, pid: u32) -> std::io::Result<(u64, u64)> {
         let file = fs::metadata(format!("/proc/{pid}/exe"))?;
@@ -954,8 +1114,15 @@ impl DnsHost for ProcHost {
     fn uid(&self, pid: u32) -> std::io::Result<u32> {
         Ok(fs::metadata(format!("/proc/{pid}"))?.uid())
     }
+    fn comm(&self, pid: u32) -> std::io::Result<String> {
+        fs::read_to_string(format!("/proc/{pid}/comm"))
+    }
     fn cmdline(&self, pid: u32) -> std::io::Result<Vec<u8>> {
-        fs::read(format!("/proc/{pid}/cmdline"))
+        let mut body = Vec::new();
+        fs::File::open(format!("/proc/{pid}/cmdline"))?
+            .take(65536)
+            .read_to_end(&mut body)?;
+        Ok(body)
     }
     fn network(&self, pid: u32) -> std::io::Result<PathBuf> {
         fs::read_link(format!("/proc/{pid}/ns/net"))
@@ -1898,33 +2065,42 @@ mod tests {
     mod dns_host {
         use super::super::*;
         use std::cell::{Cell, RefCell};
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
 
         pub const RUNNER: u32 = 10;
         pub const MONITOR: u32 = 9;
 
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Debug)]
         pub enum Exit {
             Zombie,
             Reaped,
+            /// Reaped, and its pid immediately reused by another process.
+            Reused(Entry),
         }
 
-        #[derive(Clone)]
+        #[derive(Clone, Debug)]
         pub struct Entry {
             pub exe: PathBuf,
+            pub comm: String,
             pub file: (u64, u64),
             pub uid: u32,
             pub cmdline: Vec<u8>,
             pub network: PathBuf,
             pub cgroup: String,
             pub parent: u32,
+            pub generation: u32,
             pub zombie: bool,
             pub listed: bool,
+            /// The thread-group leader exited while other threads still run.
+            pub leader_dead: bool,
+            /// No thread's executable can be read.
+            pub unreadable: bool,
         }
 
         pub fn aardvark(parent: u32) -> Entry {
             Entry {
                 exe: DNS_BINARY.into(),
+                comm: "aardvark-dns\n".into(),
                 file: (1, 2),
                 uid: 0,
                 cmdline: format!("{DNS_BINARY}\0--config\0{DNS_CONFIG}\0-p\053\0run\0")
@@ -1932,14 +2108,22 @@ mod tests {
                 network: "net:[1]".into(),
                 cgroup: "0::/komizo/dns\n".into(),
                 parent,
+                generation: 0,
                 zombie: false,
                 listed: true,
+                leader_dead: false,
+                unreadable: false,
             }
         }
 
         pub fn other(exe: &str, parent: u32) -> Entry {
+            let name = Path::new(exe)
+                .file_name()
+                .map(|name| name.to_string_lossy().chars().take(15).collect::<String>())
+                .unwrap_or_default();
             Entry {
                 exe: exe.into(),
+                comm: format!("{name}\n"),
                 cmdline: format!("{exe}\0").into_bytes(),
                 ..aardvark(parent)
             }
@@ -1954,13 +2138,16 @@ mod tests {
         }
 
         /// A process table in which `exit` happens after a given number of
-        /// reads: the process becomes a zombie or is reaped, and its children
-        /// are reparented to the subreaping runner, as the kernel does.
+        /// reads: the process becomes a zombie, is reaped, or is reaped and
+        /// its pid reused. Its children are reparented as the kernel does: to
+        /// the subreaping runner, or to pid 1 when the runner itself exits.
         pub struct Fake {
             pub pidfile: Option<Vec<u8>>,
             pub table: RefCell<BTreeMap<u32, Entry>>,
             pub reads: Cell<usize>,
             pub exit: Option<(usize, u32, Exit)>,
+            /// Binding these fails with a resource error, not "no process".
+            pub unpinnable: BTreeSet<u32>,
         }
 
         impl Fake {
@@ -1975,30 +2162,42 @@ mod tests {
                     table: RefCell::new(table),
                     reads: Cell::new(0),
                     exit: None,
+                    unpinnable: BTreeSet::new(),
                 }
             }
             fn tick(&self) {
                 self.reads.set(self.reads.get() + 1);
-                let Some((at, pid, exit)) = self.exit else {
+                let Some((at, pid, exit)) = &self.exit else {
                     return;
                 };
-                if self.reads.get() != at {
+                if self.reads.get() != *at {
                     return;
                 }
                 let mut table = self.table.borrow_mut();
+                let heir = if *pid == RUNNER { 1 } else { RUNNER };
                 for entry in table.values_mut() {
-                    if entry.parent == pid {
-                        entry.parent = RUNNER;
+                    if entry.parent == *pid {
+                        entry.parent = heir;
                     }
                 }
                 match exit {
                     Exit::Zombie => {
-                        if let Some(entry) = table.get_mut(&pid) {
+                        if let Some(entry) = table.get_mut(pid) {
                             entry.zombie = true;
                         }
                     }
                     Exit::Reaped => {
-                        table.remove(&pid);
+                        table.remove(pid);
+                    }
+                    Exit::Reused(next) => {
+                        let generation = table.get(pid).map_or(0, |entry| entry.generation + 1);
+                        table.insert(
+                            *pid,
+                            Entry {
+                                generation,
+                                ..next.clone()
+                            },
+                        );
                     }
                 }
             }
@@ -2010,9 +2209,10 @@ mod tests {
                     .cloned()
                     .ok_or_else(|| std::io::ErrorKind::NotFound.into())
             }
+            /// What a live thread-group leader still answers.
             fn live(&self, pid: u32) -> std::io::Result<Entry> {
                 let entry = self.entry(pid)?;
-                if entry.zombie {
+                if entry.zombie || entry.leader_dead {
                     return Err(std::io::ErrorKind::NotFound.into());
                 }
                 Ok(entry)
@@ -2020,7 +2220,7 @@ mod tests {
         }
 
         impl DnsHost for Fake {
-            type Pin = u32;
+            type Pin = (u32, u32);
             fn pidfile(&self) -> Result<Option<Vec<u8>>> {
                 Ok(self.pidfile.clone())
             }
@@ -2034,14 +2234,30 @@ mod tests {
                     .map(|(pid, _)| *pid)
                     .collect())
             }
-            fn pin(&self, pid: u32) -> Option<u32> {
-                self.entry(pid).ok().map(|_| pid)
+            fn pin(&self, pid: u32) -> std::io::Result<Option<(u32, u32)>> {
+                if self.unpinnable.contains(&pid) {
+                    return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+                }
+                Ok(self.entry(pid).ok().map(|entry| (pid, entry.generation)))
             }
-            fn exited(&self, pin: &u32) -> bool {
-                self.entry(*pin).map_or(true, |entry| entry.zombie)
+            fn exited(&self, (pid, generation): &(u32, u32)) -> bool {
+                self.entry(*pid).map_or(true, |entry| {
+                    entry.zombie || entry.generation != *generation
+                })
             }
             fn exe(&self, pid: u32) -> std::io::Result<PathBuf> {
-                Ok(self.live(pid)?.exe)
+                let entry = self.live(pid)?;
+                if entry.unreadable {
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(entry.exe)
+            }
+            fn task_exe(&self, pid: u32) -> std::io::Result<PathBuf> {
+                let entry = self.entry(pid)?;
+                if entry.zombie || entry.unreadable {
+                    return Err(std::io::ErrorKind::NotFound.into());
+                }
+                Ok(entry.exe)
             }
             fn exe_file(&self, pid: u32) -> std::io::Result<(u64, u64)> {
                 Ok(self.live(pid)?.file)
@@ -2049,9 +2265,12 @@ mod tests {
             fn uid(&self, pid: u32) -> std::io::Result<u32> {
                 Ok(self.entry(pid)?.uid)
             }
+            fn comm(&self, pid: u32) -> std::io::Result<String> {
+                Ok(self.entry(pid)?.comm)
+            }
             fn cmdline(&self, pid: u32) -> std::io::Result<Vec<u8>> {
                 let entry = self.entry(pid)?;
-                Ok(if entry.zombie {
+                Ok(if entry.zombie || entry.leader_dead {
                     Vec::new()
                 } else {
                     entry.cmdline
@@ -2189,7 +2408,7 @@ mod tests {
                 for exit in [Exit::Zombie, Exit::Reaped] {
                     for at in 1..=total + 1 {
                         let mut fake = Fake::new(*pidfile, processes);
-                        fake.exit = Some((at, *pid, exit));
+                        fake.exit = Some((at, *pid, exit.clone()));
                         let observation = observe(&fake)
                             .unwrap_or_else(|error| panic!("{pid} {exit:?} at {at}: {error}"));
                         // Only the recorded pid with runner lineage is the daemon.
@@ -2203,6 +2422,124 @@ mod tests {
             }
         }
         assert!(cases > 100, "{cases}");
+    }
+
+    #[test]
+    fn dns_pid_reuse_and_runner_exit_never_become_acceptance() {
+        let processes = vec![(40, aardvark(RUNNER)), (41, aardvark(40))];
+        let total = {
+            let fake = Fake::new(Some("41"), &processes);
+            observe(&fake).unwrap();
+            fake.reads.get()
+        };
+        // A foreign aardvark-dns takes over a pid mid-inspection: either the
+        // pin shows the inspected process gone, or the newcomer is inspected
+        // and refused. It is never counted as Komizo's.
+        // A non-DNS process taking over the recorded pid before it is bound
+        // makes the pidfile genuinely stale, which is refused as such.
+        let stale = "container DNS pidfile selects an unrelated live process";
+        for pid in [40, 41] {
+            for newcomer in [aardvark(1), other("/bin/busybox", 1)] {
+                for at in 1..=total + 1 {
+                    let mut fake = Fake::new(Some("41"), &processes);
+                    fake.exit = Some((at, pid, Exit::Reused(newcomer.clone())));
+                    match observe(&fake) {
+                        Ok(observation) => assert_ne!(observation.daemon, Some(pid)),
+                        Err(error) => {
+                            let text = error.to_string();
+                            assert!(
+                                text.starts_with(&format!("{PREFIX}: process {pid} "))
+                                    || (pid == 41 && text.starts_with(stale)),
+                                "{text}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // The runner exits while a ready daemon is inspected; its server is
+        // reparented to pid 1. Before the final liveness read, the guard
+        // either refuses or reports not ready; afterwards the snapshot was
+        // complete while the runner lived.
+        let ready = vec![(41, aardvark(RUNNER))];
+        let total = {
+            let fake = Fake::new(Some("41"), &ready);
+            observe(&fake).unwrap();
+            fake.reads.get()
+        };
+        for exit in [Exit::Zombie, Exit::Reaped] {
+            for at in 1..total {
+                let mut fake = Fake::new(Some("41"), &ready);
+                fake.exit = Some((at, RUNNER, exit.clone()));
+                match observe(&fake) {
+                    Ok(observation) => assert!(
+                        observation.daemon.is_none() || !observation.unrecorded.is_empty(),
+                        "{exit:?} at {at}: {observation:?}"
+                    ),
+                    Err(error) => assert!(error.to_string().starts_with(PREFIX), "{error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dns_guard_fails_closed_when_it_cannot_bind_a_process() {
+        let cases: [(Option<&str>, Table, u32); 4] = [
+            // A live foreign daemon.
+            (None, vec![(50, aardvark(1))], 50),
+            // The recorded pid, a live unrelated process.
+            (Some("60"), vec![(60, other("/bin/busybox", 1))], 60),
+            // The runner Komizo's own daemon relies on.
+            (Some("41"), vec![(41, aardvark(RUNNER))], RUNNER),
+            // A launcher whose server is being inspected.
+            (None, vec![(40, aardvark(RUNNER)), (41, aardvark(40))], 40),
+        ];
+        for (pidfile, processes, pid) in cases {
+            let mut fake = Fake::new(pidfile, &processes);
+            fake.unpinnable.insert(pid);
+            let text = observe(&fake).unwrap_err().to_string();
+            assert!(
+                text.starts_with(&format!(
+                    "container DNS guard could not verify running processes: binding process {pid} failed: "
+                )),
+                "{text}"
+            );
+            assert!(!text.contains('\n'));
+        }
+        // Processes that are not DNS suspects are never bound.
+        let mut fake = Fake::new(None, &[(70, other("/bin/busybox", 1))]);
+        fake.unpinnable.insert(70);
+        assert!(observe(&fake).is_ok());
+    }
+
+    #[test]
+    fn dns_daemon_with_an_unreadable_leader_executable_is_still_judged() {
+        // The leader exited while worker threads keep serving.
+        let mut threads = aardvark(1);
+        threads.leader_dead = true;
+        let text = observe(&Fake::new(None, &[(50, threads)]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.starts_with(&format!("{PREFIX}: process 50 ")),
+            "{text}"
+        );
+        // No executable at all, but named aardvark-dns: refused.
+        let mut hidden = aardvark(1);
+        hidden.unreadable = true;
+        let text = observe(&Fake::new(None, &[(50, hidden.clone())]))
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("(executable \"unreadable\")"), "{text}");
+        hidden.comm = "worker\n".into();
+        assert!(observe(&Fake::new(None, &[(50, hidden)])).is_err());
+        // A kernel thread or other process with an unreadable executable is
+        // not a DNS suspect.
+        let mut kernel = other("/kworker", 2);
+        kernel.unreadable = true;
+        kernel.comm = "kworker/0:1\n".into();
+        kernel.cmdline.clear();
+        assert!(observe(&Fake::new(None, &[(70, kernel)])).is_ok());
     }
 
     #[test]
@@ -2270,7 +2607,7 @@ mod tests {
                     network: "net:[2]".into(),
                     ..aardvark(RUNNER)
                 },
-                "it uses a foreign network namespace",
+                "it is in a different network namespace than the host",
             ),
             (
                 dns_host::Entry {
@@ -2300,6 +2637,10 @@ mod tests {
                 "{text}"
             );
             assert!(text.contains(reason), "{text}");
+            assert!(
+                text.contains("was launched by Komizo's DNS runner"),
+                "{text}"
+            );
         }
         // Komizo's own daemon after a package upgrade replaced its binary.
         let text = refused(
@@ -2310,6 +2651,7 @@ mod tests {
             text.starts_with(PREFIX) && text.contains("rc-service komizo-dns restart"),
             "{text}"
         );
+        assert!(text.contains("replaced or removed") && text.contains("binary is present"));
         // A container's own aardvark-dns in its private namespace is ignored.
         let container = dns_host::Entry {
             network: "net:[9]".into(),
