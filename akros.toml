@@ -21,6 +21,12 @@ sensitive = ["*argon2*", "*bcrypt*", "*clerk*", "*crypto*", "*drizzle*", "*jose*
 managed = []
 
 [[check.allow]]
+rule = "C-PERMS"
+path = ".github/workflows/ci.yml"
+job = "build-test-host"
+reason = "Reads this run's artifact and job records so that a re-run of only the integration job can admit the native handoff an earlier attempt built and tested."
+
+[[check.allow]]
 rule = "C-RUNNERS"
 path = ".github/workflows/notify.yml"
 job = "notify"

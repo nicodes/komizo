@@ -128,20 +128,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     permissions:
+      actions: read
       contents: read
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: ${{ inputs.head != '' && '0' || '1' }}
           persist-credentials: false
-      - name: Confirm the native handoff belongs to this attempt
+      # A re-run of only this job inherits the producer's outputs from the attempt that built it.
+      - name: Confirm the native handoff belongs to this run
         env:
+          GH_TOKEN: ${{ github.token }}
           NATIVE_ATTEMPT: ${{ needs.build-test-linux-x86-64.outputs.attempt }}
           NATIVE_ARTIFACT_ID: ${{ needs.build-test-linux-x86-64.outputs.artifact-id }}
-        run: |
-          set -euo pipefail
-          test "$NATIVE_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
-          [[ "$NATIVE_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+        run: python3 -I -B tests/support/native_producer.py
       - name: Confirm dispatched source
         if: github.event_name == 'workflow_dispatch' && inputs.source != ''
         env:
@@ -162,6 +162,8 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           artifact-ids: ${{ needs.build-test-linux-x86-64.outputs.artifact-id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
           path: .artifacts/incoming-native
       - name: Verify the exact tested native handoff
         run: python3 -I -B tests/support/native_handoff.py restore-host dev .artifacts/incoming-native
