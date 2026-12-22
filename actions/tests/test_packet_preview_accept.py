@@ -74,7 +74,7 @@ class PreviewAcceptTests(unittest.TestCase):
     def test_unqueued_caller_and_refused_requests_write_nothing(self):
         self.fixture.caller = QUEUED_CALLER.replace('cancel-in-progress: false', 'cancel-in-progress: true')
         self.assertEqual(self.refusal(), 'Preview queue requires the exact caller definition: '
-                         'the caller concurrency is not the exact per-pull-request queue')
+                         'the caller definition does not open with the exact per-pull-request queue')
         self.setUp()
         self.fixture.main = 'd' * 40
         self.assertTrue(self.refusal().startswith('Preview controller source is no longer main: '))
@@ -100,7 +100,15 @@ class QueuedCallerDocumentationTests(unittest.TestCase):
         self.assertEqual(len(callers), 1)
         self.assertIsNone(packet_preview_accept.packet_preview.queue_mismatch(callers[0]))
         self.assertIn('\n'.join(packet_preview_accept.packet_preview.QUEUE) + '\n```', readme)
+        self.assertTrue(callers[0].startswith('\n'.join(packet_preview_accept.packet_preview.QUEUE) + '\n'))
         document = yaml.safe_load(callers[0])
+        accept = document['jobs']['accept']['if']
+        self.assertIn("startsWith(github.event.comment.body, '/preview')", accept)
+        # The comment body reaches only expressions, never a shell or an environment value.
+        self.assertEqual(callers[0].count('comment.body'), 1)
+        provider = yaml.safe_load((Path(__file__).resolve().parents[2] / '.github/workflows/accept-packet-preview.yml')
+                                  .read_text())
+        self.assertIn("startsWith(github.event.comment.body, '/preview')", provider['jobs']['accept']['if'])
         self.assertEqual(document['concurrency']['cancel-in-progress'], False)
         self.assertIn('--queued', document['jobs']['plan']['steps'][-1]['run'])
         self.assertEqual(document['jobs']['accept']['permissions'],

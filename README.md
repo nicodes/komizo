@@ -200,18 +200,24 @@ Clone the repository and run `mise run setup` and `mise run test` to exercise th
 
 An owner, member or collaborator comments `/preview` on a ready pull request from this repository. In a queued caller that comment run builds nothing. It sets the `preview` label and queues an activation of the pull request's head as a manual dispatch of `preview.yml`. Every later push to a labelled pull request is queued the same way by the existing `Preview signal` dispatch. `/preview down` removes the label first and then queues the removal. Closing the pull request queues the removal too.
 
-All building and applying happens in those dispatch runs, and every dispatch of one pull request waits in one concurrency group that never cancels a running run. So runs for one pull request never overlap, they apply in the order they started, and an older packet never replaces a newer preview. A queued run previews the head it pinned when it started. Its later checks accept a newer head as long as that commit is still part of the pull request. On a branch that receives commits faster than a build takes, there is one running run and at most one pending run. A newer pending run replaces the older pending one, which shows as cancelled. The preview trails the branch by one or two build times and always shows a commit that is part of the pull request.
+All building and applying happens in those dispatch runs, and every dispatch of one pull request waits in one concurrency group that never cancels a running run. So runs for one pull request never overlap, they apply in the order they started, and an older packet never replaces a newer preview. A queued run previews the head it pinned when it started. On its first attempt, its later checks accept a newer head as long as that commit is still part of the pull request. A re-run may not rejoin the queue, so it keeps the strict checks and is refused once the head has moved. On a branch that receives commits faster than a build takes, there is one running run and at most one pending run. A newer pending run replaces the older pending one, which shows as cancelled. The preview trails the branch by one or two build times and always shows a commit that is part of the pull request.
 
 A queued run is still refused, and must be requested again, when:
 
 - a commit lands on `main` while it runs, because the controller must still be the current `main`;
 - the previewed commit is no longer part of the pull request, after a force-push;
-- the pull request is closed, becomes a draft, or changes its base;
-- the `preview` label is removed before an activation runs.
+- the pull request becomes a draft or changes its base.
 
 A removal is never refused because the head moved.
 
-The caller's `preview.yml` must carry exactly this concurrency, once, at the top level. The plan step proves it by reading the file at the controller commit, so a caller cannot claim the queue without having it:
+When the preview is no longer wanted, because the `preview` label was removed or the pull request was closed, automatic activations change behaviour:
+
+- An automatic activation (a `Preview signal` dispatch) that starts in that state removes the preview instead. This matters because GitHub keeps only one pending run per group: the activation may have replaced the pending removal that `/preview down` or the close queued.
+- An automatic activation that was already running when the label went is refused at its next check, and the queued removal follows it.
+- If the label comes back before such a run finishes, the run is refused and never activates.
+- A person's manual dispatch of `up` does not read the label, so it still activates an open pull request.
+
+The caller's `preview.yml` must open with exactly this concurrency; only comment and blank lines may come before it. The plan step proves it by reading the file at the controller commit, so a caller cannot claim the queue without having it. Every later top-level line must be a simple key whose value is empty, exactly `{}` or `[]`, or plain text starting with a letter or digit. So a top-level `run-name` with an expression, a quoted or tagged value, or a block scalar is refused. A file with a byte-order mark, carriage returns or tabs is refused, and the refusal names which one it found.
 
 ```yaml
 concurrency:
@@ -222,6 +228,10 @@ concurrency:
 The caller adds an `accept` job and runs its `plan` job only for manual dispatches, with `--queued`. The build, attest, publish and apply jobs are unchanged.
 
 ```yaml
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+
 name: Preview
 'on':
   issue_comment:
@@ -244,13 +254,9 @@ name: Preview
 
 permissions: {}
 
-concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}
-  cancel-in-progress: false
-
 jobs:
   accept:
-    if: github.event_name == 'issue_comment' && github.event.issue.pull_request
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/preview')
     permissions:
       actions: write
       contents: read
@@ -299,9 +305,11 @@ jobs:
   # The build, attest, publish and apply jobs follow unchanged.
 ```
 
-The accept job's token can dispatch this workflow and edit issue labels. A label change made with a run's own token starts no workflow, so setting the label does not also start a `Preview signal` run for the same head; only the dispatch starts a run. It runs only Komizo's pinned script, after the comment is admitted.
+The `startsWith` condition means an ordinary comment from any signed-in user starts no runner. The accept script still requires the exact text and a trusted author. The comment body appears only in that expression, never in a shell. The accept job's token can dispatch this workflow and edit issue labels. A label change made with a run's own token starts no workflow, so setting the label does not also start a `Preview signal` run for the same head; only the dispatch starts a run. It runs only Komizo's pinned script, after the comment is admitted.
 
-To migrate an existing caller, move every preview workflow to the same release, add the concurrency block and the `accept` job, and restrict `plan` to manual dispatches with `--queued`. Until a caller does all of this, it keeps its earlier behaviour: a comment run builds the head it selected and is refused if that head moves. It never sets the label.
+The queue has limits. Concurrency group names are shared by the whole repository, so any workflow that can run in the repository can join a pull request's group. It can replace a pending run or hold the queue while it runs. The conversion above recovers a lost removal only when a later automatic activation of the same pull request starts. If a removal is replaced by another workflow's run or by a person's manual `up`, nothing removes the preview until its own expiry, which bounds every such case.
+
+To migrate an existing caller, move every preview workflow to the same release, open the file with the concurrency block, add the `accept` job, and restrict `plan` to manual dispatches with `--queued`. Until a caller does all of this, it keeps its earlier behaviour: a comment run builds the head it selected and is refused if that head moves. It never sets the label.
 
 Once migrated, check three things in the caller. The first `/preview` gives a green comment run that adds the `preview` label and queues one `Preview` dispatch for the pull request's head, and that dispatch applies the preview. The first push after it starts a `Preview signal` run and one queued dispatch for the new head. If a run is already building, the new one waits as pending and starts after it, without either being refused. `/preview down` removes the label, queues one dispatch whose plan action is `down`, removes the instance, and later pushes queue nothing.
 
