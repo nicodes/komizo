@@ -6171,13 +6171,16 @@ mod staging_gate_tests {
         // each target's own directory.
         let extract = staging_required(
             capacity::Staging::ArchiveExtract {
-                footprint: 2 * BLOCK,
+                footprint: 2 * BLOCK + super::super::assets::TAR_HEADER_METADATA,
                 assets: 2,
             },
             &policy(),
         )
         .unwrap();
-        assert_eq!(extract, 6 * BLOCK);
+        assert_eq!(
+            extract,
+            6 * BLOCK + 2 * super::super::assets::TAR_HEADER_METADATA
+        );
         assert_eq!(*requested.borrow(), [fetch, extract]);
         for target in &targets {
             assert_eq!(fs::read(target.join("index.html")).unwrap(), b"hello");

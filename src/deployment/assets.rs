@@ -80,6 +80,12 @@ impl Footprint {
 /// The largest GNU long-name or PAX extension the engine's reader accepts.
 const TAR_SPECIAL_MAX: i64 = 1 << 20;
 const TAR_BLOCK: usize = 512;
+/// Bytes charged per tar header on top of its blocks, reasoned from
+/// filesystem and engine behaviour rather than measured: a member's entry in
+/// its parent directory takes up to 264 bytes (an 8-byte header and a name of
+/// up to 255 bytes, rounded to 4), and the engine's per-layer tar-split file
+/// records every raw header (512 bytes, compressed to roughly 200 or fewer).
+pub const TAR_HEADER_METADATA: u64 = 512;
 
 /// Read until `buffer` is full or the source ends; returns the bytes read.
 fn fill<R: Read>(source: &mut R, buffer: &mut [u8]) -> std::io::Result<usize> {
@@ -270,10 +276,10 @@ fn pax_records(mut data: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
 /// symlink, device, directory and FIFO members carry no content whatever
 /// their size field says. Content is skipped, never held.
 ///
-/// Each member is charged one 4 KiB block for its inode and directory entry,
-/// its file content and any `SCHILY.xattr.*` values rounded up to whole
-/// blocks, and one block for each parent directory it implies that the
-/// previous member's path did not already contain.
+/// Each member is charged one 4 KiB block for its inode, its file content
+/// and any `SCHILY.xattr.*` values rounded up to whole blocks, and one block
+/// for each parent directory it implies that the previous member's path did
+/// not already contain. Every header is also charged `TAR_HEADER_METADATA`.
 ///
 /// The count is `Uncounted` (callers fall back to the policy bound) unless
 /// every header is also read identically by Komizo's own raw reader, which
@@ -283,10 +289,14 @@ fn pax_records(mut data: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
 /// differently, a STAR, V7 or pre-Go 1.8 GNU header, a member type the
 /// engine's storage does not unpack, a stream the engine's reader refuses,
 /// more than `max_headers` headers, more than `max_content` content bytes,
-/// overflow, or the `deadline` all decline the count. After a disagreement
-/// the stream is still read as the engine reads it, so a sparse member
-/// anywhere the engine would reach yields `Sparse`. Memory is bounded by one
-/// block, one 1 MiB extension and one path.
+/// overflow, or the `deadline` all decline the count. A declined count never
+/// stops the scan where the engine's reader would keep reading: the stream is
+/// read on as the engine reads it, so a sparse member anywhere the engine
+/// would reach yields `Sparse`. Scanning stops early only where the engine's
+/// reader fails too, at the deadline, or at a bound only static archives set.
+/// Memory is bounded by one block, one pending PAX extension and one GNU long
+/// name (at most 1 MiB each), and the current and previous member names (at
+/// most 1 MiB each); path components are compared in place.
 pub fn tar_footprint<R: Read>(
     source: R,
     deadline: Instant,
@@ -298,46 +308,64 @@ pub fn tar_footprint<R: Read>(
     let mut block = [0u8; TAR_BLOCK];
     let (mut total, mut headers, mut content) = (0u64, 0u64, 0u64);
     let mut agreed = true;
-    let mut previous = Vec::<Vec<u8>>::new();
+    let mut previous = Vec::<u8>::new();
     let mut extension = None::<Vec<u8>>;
     let mut long_name = None::<Vec<u8>>;
-    let blocks = |size: u64| size.checked_next_multiple_of(BLOCK);
+    let blocks = |size: u64| size.saturating_add(BLOCK - 1) / BLOCK * BLOCK;
+    let components = |name: &[u8]| {
+        name.split(|byte| *byte == b'/')
+            .filter(|part| !part.is_empty() && *part != b".")
+            .count()
+    };
     loop {
         match fill(&mut source, &mut block) {
             Ok(0) => break,
             Ok(TAR_BLOCK) => {}
+            // A partial block: the engine's reader fails too. A read error is
+            // the deadline or a broken stream, which fail the caller as well.
             _ => return Footprint::Uncounted,
         }
         if block.iter().all(|byte| *byte == 0) {
             match fill(&mut source, &mut block) {
                 Ok(0) => break,
                 Ok(TAR_BLOCK) if block.iter().all(|byte| *byte == 0) => break,
+                // A zero block followed by data or a partial block: the
+                // engine's reader refuses the stream.
                 _ => return Footprint::Uncounted,
             }
         }
         let Some(header) = tar_header(&block) else {
+            // The engine's reader refuses this header.
             return Footprint::Uncounted;
         };
         headers += 1;
         agreed &= header.agreed;
+        total = total.saturating_add(TAR_HEADER_METADATA);
         let raw_size = tar::Header::from_byte_slice(&block).entry_size().ok();
         if headers > max_headers {
+            // Only static archives set this bound, and `extract` refuses an
+            // archive beyond it; images pass `u64::MAX`.
             return Footprint::Uncounted;
         }
         if matches!(header.kind, b'x' | b'g' | b'L' | b'K') {
             if !(0..=TAR_SPECIAL_MAX).contains(&header.size) {
+                // A negative size or an extension over 1 MiB: the engine's
+                // reader refuses it.
                 return Footprint::Uncounted;
             }
             let size = header.size as u64;
             agreed &= raw_size == Some(size);
-            content = match content.checked_add(size) {
-                Some(content) if content <= max_content => content,
-                _ => return Footprint::Uncounted,
-            };
+            content = content.saturating_add(size);
+            if content > max_content {
+                // Only static archives set this bound, and `extract` refuses
+                // an archive beyond it; images pass `u64::MAX`.
+                return Footprint::Uncounted;
+            }
             let mut data = vec![0u8; size as usize];
             if !matches!(fill(&mut source, &mut data), Ok(n) if n == data.len())
                 || !discard(&mut source, padded(size).unwrap() - size)
             {
+                // Missing extension data: the engine's reader fails too.
                 return Footprint::Uncounted;
             }
             match header.kind {
@@ -345,6 +373,7 @@ pub fn tar_footprint<R: Read>(
                 b'K' => {}
                 kind => {
                     let Some(records) = pax_records(&data) else {
+                        // A malformed PAX record: the engine's reader refuses.
                         return Footprint::Uncounted;
                     };
                     if records
@@ -380,6 +409,8 @@ pub fn tar_footprint<R: Read>(
                             .ok()
                             .and_then(|value| value.parse::<i64>().ok())
                         else {
+                            // An unparsable PAX size: the engine's reader
+                            // refuses the member.
                             return Footprint::Uncounted;
                         };
                         size = value;
@@ -407,39 +438,46 @@ pub fn tar_footprint<R: Read>(
         let physical = match kind {
             b'1'..=b'6' => 0,
             b'0' => size,
-            // The engine's storage refuses any other member type.
-            _ => return Footprint::Uncounted,
+            // Any other type is read by the engine's reader like a regular
+            // member. Its storage skips whiteout-named members and `.` before
+            // it refuses an unknown type, and the stream goes on, so decline
+            // the count but keep reading as the engine reads.
+            _ => {
+                agreed = false;
+                size
+            }
         };
         let Ok(physical) = u64::try_from(physical) else {
+            // A negative size: the engine's reader refuses the member.
             return Footprint::Uncounted;
         };
         agreed &= raw_size == Some(physical);
-        content = match content.checked_add(physical) {
-            Some(content) if content <= max_content => content,
-            _ => return Footprint::Uncounted,
-        };
-        let parts = name
+        content = content.saturating_add(physical);
+        if content > max_content {
+            // Only static archives set this bound, and `extract` refuses an
+            // archive beyond it; images pass `u64::MAX`.
+            return Footprint::Uncounted;
+        }
+        let shared = previous
             .split(|byte| *byte == b'/')
             .filter(|part| !part.is_empty() && *part != b".")
-            .map(<[u8]>::to_vec)
-            .collect::<Vec<_>>();
-        let shared = previous
-            .iter()
-            .zip(&parts)
+            .zip(
+                name.split(|byte| *byte == b'/')
+                    .filter(|part| !part.is_empty() && *part != b"."),
+            )
             .take_while(|(a, b)| a == b)
             .count();
-        let implied = parts.len().saturating_sub(1).saturating_sub(shared) as u64;
-        total = match (|| {
-            total
-                .checked_add(BLOCK.checked_mul(implied.checked_add(1)?)?)?
-                .checked_add(blocks(physical)?)?
-                .checked_add(blocks(xattrs)?)
-        })() {
-            Some(total) => total,
-            None => return Footprint::Uncounted,
-        };
-        previous = parts;
+        let implied = components(&name).saturating_sub(1).saturating_sub(shared) as u64;
+        total = total
+            .saturating_add(BLOCK.saturating_mul(implied.saturating_add(1)))
+            .saturating_add(blocks(physical))
+            .saturating_add(blocks(xattrs));
+        if total == u64::MAX {
+            agreed = false;
+        }
+        previous = name;
         if !padded(physical).is_some_and(|amount| discard(&mut source, amount)) {
+            // Missing member data: the engine's reader fails too.
             return Footprint::Uncounted;
         }
     }
@@ -579,6 +617,7 @@ mod footprint_tests {
     use std::{io::Cursor, time::Duration};
 
     const BLOCK: u64 = super::super::capacity::STAGING_BLOCK;
+    const META: u64 = TAR_HEADER_METADATA;
     const END: [u8; 1024] = [0; 1024];
 
     fn later() -> Instant {
@@ -669,11 +708,11 @@ mod footprint_tests {
         // d.txt (1); link (1); hard (1).
         assert_eq!(
             count(&bytes),
-            Footprint::Counted(BLOCK * (1 + 3 + 4 + 1 + 1 + 1))
+            Footprint::Counted(BLOCK * (1 + 3 + 4 + 1 + 1 + 1) + 6 * META)
         );
         // Plain directories are one block each.
         let plain = stream(&[&raw("root/", b'5', 0), &hidden_directories(64)]);
-        assert_eq!(count(&plain), Footprint::Counted(BLOCK * 65));
+        assert_eq!(count(&plain), Footprint::Counted(65 * (BLOCK + META)));
     }
 
     #[test]
@@ -687,8 +726,12 @@ mod footprint_tests {
             b"x",
         );
         let bytes = archive.into_inner().unwrap();
-        // Two implied directories, then two members with one content block.
-        assert_eq!(count(&bytes), Footprint::Counted(BLOCK * (2 + 2 + 2)));
+        // Two implied directories, then two members with one content block;
+        // each member has a long-name header.
+        assert_eq!(
+            count(&bytes),
+            Footprint::Counted(BLOCK * (2 + 2 + 2) + 4 * META)
+        );
         let mut archive = tar::Builder::new(Vec::new());
         extension(
             &mut archive,
@@ -702,7 +745,10 @@ mod footprint_tests {
         let bytes = archive.into_inner().unwrap();
         // Two implied directories, the member, its content and two blocks
         // of extended attributes.
-        assert_eq!(count(&bytes), Footprint::Counted(BLOCK * (2 + 1 + 1 + 2)));
+        assert_eq!(
+            count(&bytes),
+            Footprint::Counted(BLOCK * (2 + 1 + 1 + 2) + 2 * META)
+        );
         // A global header applies to no member, and pending names lapse.
         let mut archive = tar::Builder::new(Vec::new());
         extension(
@@ -718,7 +764,7 @@ mod footprint_tests {
         member(&mut archive, "file", b"x");
         assert_eq!(
             count(&archive.into_inner().unwrap()),
-            Footprint::Counted(2 * BLOCK)
+            Footprint::Counted(2 * BLOCK + 3 * META)
         );
     }
 
@@ -779,6 +825,52 @@ mod footprint_tests {
         assert_eq!(count(&archive.into_inner().unwrap()), Footprint::Sparse);
     }
 
+    /// A PAX 1.0 sparse member declaring 10 GiB, without an end marker.
+    fn pax_sparse_member() -> Vec<u8> {
+        let mut body = b"1\n10737418239\n1\n".to_vec();
+        body.resize(512, 0);
+        body.push(b'x');
+        let mut archive = tar::Builder::new(Vec::new());
+        extension(
+            &mut archive,
+            tar::EntryType::XHeader,
+            &records(&[
+                ("GNU.sparse.major", "1"),
+                ("GNU.sparse.minor", "0"),
+                ("GNU.sparse.name", "a/bomb"),
+                ("GNU.sparse.realsize", "10737418240"),
+            ]),
+        );
+        member(&mut archive, "a/GNUSparseFile.0/bomb", &body);
+        let bytes = archive.into_inner().unwrap();
+        bytes[..bytes.len() - END.len()].to_vec()
+    }
+
+    #[test]
+    fn members_the_engine_skips_cannot_hide_a_later_sparse_member() {
+        let sparse = pax_sparse_member();
+        // Whiteout-named members of any type are handled by the engine's
+        // whiteout converter before its type check, and unpacking goes on.
+        for kind in [b'7', b'V', b'D'] {
+            let bytes = stream(&[&raw("a/", b'5', 0), &raw("a/.wh.x", kind, 0), &sparse]);
+            assert_eq!(count(&bytes), Footprint::Sparse, "{}", kind as char);
+        }
+        // A member named `.` is skipped by the engine, whatever its type.
+        for kind in [b'5', b'7'] {
+            let bytes = stream(&[&raw(".", kind, 0), &sparse]);
+            assert_eq!(count(&bytes), Footprint::Sparse, "{}", kind as char);
+        }
+        // An unknown type's data is skipped exactly as the engine's reader
+        // skips it, so the header after it is still read.
+        let mut data = vec![b'h'; 600];
+        data.resize(1024, 0);
+        let bytes = stream(&[&raw("a/.wh.y", b'7', 600), &data, &raw("a/old", b'S', 0)]);
+        assert_eq!(count(&bytes), Footprint::Sparse);
+        // Without a sparse member the count is still declined.
+        let bytes = stream(&[&raw("a/", b'5', 0), &raw("a/.wh.x", b'7', 0)]);
+        assert_eq!(count(&bytes), Footprint::Uncounted);
+    }
+
     #[test]
     fn member_types_the_engine_does_not_unpack_decline() {
         for kind in [b'7', b'D', b'V', b'M', b'N', b'Z'] {
@@ -790,7 +882,7 @@ mod footprint_tests {
     #[test]
     fn headers_the_two_readers_decode_differently_decline() {
         let plain = raw("file", b'0', 0);
-        assert_eq!(count(&stream(&[&plain])), Footprint::Counted(BLOCK));
+        assert_eq!(count(&stream(&[&plain])), Footprint::Counted(BLOCK + META));
         // PAX size override.
         let mut archive = tar::Builder::new(Vec::new());
         extension(
@@ -829,7 +921,10 @@ mod footprint_tests {
         star[124..136].copy_from_slice(b"00000000000\0");
         let mut ustar = star;
         reseal(&mut ustar);
-        assert_eq!(count(&stream(&[&ustar])), Footprint::Counted(2 * BLOCK));
+        assert_eq!(
+            count(&stream(&[&ustar])),
+            Footprint::Counted(2 * BLOCK + META)
+        );
         star[508..512].copy_from_slice(b"tar\0");
         reseal(&mut star);
         assert_eq!(count(&stream(&[&star])), Footprint::Uncounted, "star");
@@ -875,7 +970,7 @@ mod footprint_tests {
             Footprint::Uncounted,
             "deadline"
         );
-        assert_eq!(tar(1, 2000, later()), Footprint::Counted(2 * BLOCK));
+        assert_eq!(tar(1, 2000, later()), Footprint::Counted(2 * BLOCK + META));
         // The engine reads extensions of up to 1 MiB.
         let mut archive = tar::Builder::new(Vec::new());
         let name = records(&[("path", &"n".repeat(70 << 10))]);
@@ -883,7 +978,7 @@ mod footprint_tests {
         member(&mut archive, "file", b"");
         assert_eq!(
             count(&archive.into_inner().unwrap()),
-            Footprint::Counted(BLOCK)
+            Footprint::Counted(BLOCK + 2 * META)
         );
         let mut archive = tar::Builder::new(Vec::new());
         extension(
@@ -905,7 +1000,7 @@ mod footprint_tests {
         let mut source = Cursor::new(&bytes);
         assert_eq!(
             tar_footprint(&mut source, later(), u64::MAX, u64::MAX),
-            Footprint::Counted(2 * BLOCK)
+            Footprint::Counted(2 * BLOCK + META)
         );
         assert_eq!(source.position(), end as u64);
         assert_eq!(count(&[0; 1024]), Footprint::Counted(0));
@@ -928,7 +1023,10 @@ mod footprint_tests {
             "artifact_prefixes":["ghcr.io/example/app"],"hostnames":["app.example"],
             "limits":{"memory_bytes":1048576,"memory_swap_bytes":1048576,"milli_cpus":100,"pids":32}}))
         .unwrap();
-        assert_eq!(footprint(&path, &policy, later()).unwrap(), Some(2 * BLOCK));
+        assert_eq!(
+            footprint(&path, &policy, later()).unwrap(),
+            Some(2 * BLOCK + META)
+        );
         policy.max_asset_bytes = 4;
         assert_eq!(footprint(&path, &policy, later()).unwrap(), None);
         assert!(footprint(&path, &policy, Instant::now()).is_err());

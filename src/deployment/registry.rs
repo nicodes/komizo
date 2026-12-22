@@ -1221,7 +1221,7 @@ mod image_tests {
             ImageSizes {
                 raw,
                 expanded: (first.len() + second.len()) as u64,
-                unpacked: 2 * 3 * block,
+                unpacked: 2 * (3 * block + assets::TAR_HEADER_METADATA),
             }
         );
     }
@@ -1231,7 +1231,10 @@ mod image_tests {
         let repeated = fixture(&[(layer(b"one"), true), (layer(b"one"), true)]);
         let root = private_root();
         let sizes = stage(&repeated, &root.path().join("repeated"), &policy()).unwrap();
-        assert_eq!(sizes.unpacked, 2 * 3 * block);
+        assert_eq!(
+            sizes.unpacked,
+            2 * (3 * block + assets::TAR_HEADER_METADATA)
+        );
         let opaque = fixture(&[(b"not a tar stream".to_vec(), true)]);
         let sizes = stage(&opaque, &root.path().join("opaque"), &policy()).unwrap();
         assert_eq!(sizes.unpacked, u64::MAX);
