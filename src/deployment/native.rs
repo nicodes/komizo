@@ -11,7 +11,7 @@ use super::{
     retention, secrets,
     store::{self, Installed, ObjectRecord, Operation, Resources, Store},
     system::{self, System},
-    units,
+    udp, units,
     validation::*,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -1272,12 +1272,13 @@ fn reconcile_services(
                     store.save_installed(installed)?;
                 }
                 stop_owned_service(
+                    store,
+                    &interrupted.operation_id,
                     installed,
                     &document,
                     &intent.service,
                     &candidate,
                     engine,
-                    system,
                 )?;
                 if engine.exists("container", &candidate.name)? {
                     engine.run(&["rm", "--", &candidate.id])?;
@@ -1727,13 +1728,57 @@ fn cleanup_service(
     kernel
 }
 
+/// `cleanup_service` for a service that may publish a UDP port. The kernel kill
+/// can take the container's monitor before the engine dropped the mapping, which
+/// would then outlive the container. So the engine finishes first, while the
+/// monitor lives, and once more after the kill if that was not possible.
+fn cleanup_published(
+    store: &Store,
+    operation_id: &str,
+    installed: &Installed,
+    name: &str,
+    id: Option<&str>,
+    before: Option<&serde_json::Value>,
+    group: &super::cgroups::Group,
+) -> Result<()> {
+    if !udp::publishes(installed, name) {
+        return cleanup_service(before, group);
+    }
+    let bounded = |seconds| Engine {
+        deadline: Instant::now() + Duration::from_secs(seconds),
+    };
+    // No ID means no container that could hold a mapping.
+    let release = || id.map_or(Ok(()), |id| bounded(10).release_network(id));
+    let native = before.map_or(Ok(()), |before| bounded(5).kill_owned(before));
+    let mut mapping = if native.is_ok() {
+        release()
+    } else {
+        Err(anyhow!("container was not proven to have ended"))
+    };
+    let kernel = cleanup_service(None, group);
+    if mapping.is_err() && kernel.is_ok() {
+        mapping = release();
+    }
+    udp::forget_stopped_flows(
+        store,
+        installed,
+        name,
+        operation_id,
+        mapping,
+        bounded(10).deadline,
+    );
+    native?;
+    kernel
+}
+
 fn stop_owned_service(
+    store: &Store,
+    operation_id: &str,
     installed: &Installed,
     document: &ReleaseDocument,
     name: &str,
     record: &store::ContainerRecord,
     engine: &Engine,
-    _system: &System,
 ) -> Result<()> {
     let group = super::cgroups::workload_group(
         &installed.application,
@@ -1742,9 +1787,11 @@ fn stop_owned_service(
         name,
         &record.ownership,
     )?;
+    let mut published = None;
     if let Some(before) =
         engine.container_metadata(record, &installed.application, &installed.instance, name)?
     {
+        published = Some(record.id.as_str());
         super::engine::service_mounts(&before, record, &document.release.workload.services[name])?;
         if before["State"]["Running"] == true || before["State"]["Paused"] == true {
             let stopped = (|| -> Result<()> {
@@ -1752,7 +1799,12 @@ fn stop_owned_service(
                 let timeout = document.release.workload.services[name]
                     .stop_timeout_seconds
                     .to_string();
-                engine.run(&["stop", "--time", &timeout, "--", &record.id])?;
+                let command = engine.run(&["stop", "--time", &timeout, "--", &record.id]);
+                // With its monitor gone the engine reports an error for a stop
+                // that did end a publishing service; the state below decides.
+                if !udp::publishes(installed, name) {
+                    command?;
+                }
                 let after = engine
                     .container_metadata(record, &installed.application, &installed.instance, name)?
                     .ok_or_else(|| anyhow!("owned service disappeared during stop"))?;
@@ -1765,7 +1817,15 @@ fn stop_owned_service(
                 Ok(())
             })();
             if let Err(error) = stopped {
-                let cleanup = cleanup_service(Some(&before), &group);
+                let cleanup = cleanup_published(
+                    store,
+                    operation_id,
+                    installed,
+                    name,
+                    published,
+                    Some(&before),
+                    &group,
+                );
                 if cleanup.is_err() {
                     return Err(
                         error.context("owned service stop failed and termination remains unproven")
@@ -1780,7 +1840,15 @@ fn stop_owned_service(
             );
         }
     }
-    cleanup_service(None, &group)
+    cleanup_published(
+        store,
+        operation_id,
+        installed,
+        name,
+        published,
+        None,
+        &group,
+    )
 }
 
 fn stop_services(
@@ -1821,7 +1889,15 @@ fn stop_services(
                 0o600,
             )?;
         }
-        stop_owned_service(installed, &document, &name, &record, engine, system)?;
+        stop_owned_service(
+            store,
+            operation_id,
+            installed,
+            &document,
+            &name,
+            &record,
+            engine,
+        )?;
         if remove {
             if engine.exists("container", &record.name)? {
                 engine.run(&["rm", "--", &record.id])?;
@@ -1977,6 +2053,7 @@ fn service_configuration(
             environment_files: &env,
             secrets: &mounts,
             ingress: None,
+            udp: &installed.resources.udp,
         },
         wanted,
     )
@@ -2276,6 +2353,7 @@ enum StartupStage {
     Guard,
     PrepareMonitor,
     Start,
+    UdpTracking,
     Readiness,
     HealthProbe,
 }
@@ -2290,6 +2368,7 @@ impl StartupStage {
             Self::Guard => "guard",
             Self::PrepareMonitor => "prepare-monitor",
             Self::Start => "start",
+            Self::UdpTracking => "udp-tracking",
             Self::Readiness => "readiness",
             Self::HealthProbe => "health-probe",
         }
@@ -2473,6 +2552,10 @@ fn start_service(
                 stage = StartupStage::Start;
                 engine.start_in_group(&record.id, &monitor)?;
             }
+            // Also when it already runs: whoever started it may have been
+            // interrupted before clearing the connections.
+            stage = StartupStage::UdpTracking;
+            udp::forget_flows(installed, name, engine.deadline)?;
             loop {
                 stage = StartupStage::Readiness;
                 ensure!(Instant::now() < engine.deadline, StartupCondition::Deadline);
@@ -2511,9 +2594,17 @@ fn start_service(
             Ok(())
         })();
         if effect.is_err() {
-            cleanup_unproven =
-                cleanup_service(if start_attempted { Some(&before) } else { None }, &group)
-                    .is_err();
+            let started = start_attempted.then_some(&before);
+            cleanup_unproven = cleanup_published(
+                store,
+                &installed.operation_id,
+                installed,
+                name,
+                started.map(|_| record.id.as_str()),
+                started,
+                &group,
+            )
+            .is_err();
         }
         effect
     })();
@@ -3371,7 +3462,17 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
                 trace.stage = "observation-failure-cleanup";
                 commit_backoff(&store, &current, &scope.service)?;
                 advance_service_epoch(&store, &current.installed)?;
-                if cleanup_service(Some(&before), &group).is_err() {
+                if cleanup_published(
+                    &store,
+                    &current.installed.operation_id,
+                    &current.installed,
+                    &scope.service,
+                    Some(&current.record.id),
+                    Some(&before),
+                    &group,
+                )
+                .is_err()
+                {
                     return Err(error.context(
                         "service observation failed and exact owned termination remains unproven",
                     ));
@@ -3401,14 +3502,13 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
                     ),
                 };
                 stop_owned_service(
+                    &store,
+                    &current.installed.operation_id,
                     &current.installed,
                     &current.document,
                     &scope.service,
                     &current.record,
                     &stop,
-                    &System {
-                        deadline: stop.deadline,
-                    },
                 )?;
                 let stopped = stop
                     .container_metadata(
@@ -3502,14 +3602,21 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
             command.start_in_group(&current.record.id, &monitor)?;
             // A container was started, whatever follows.
             trace.restarted = true;
-            let after = command
-                .owned_container(
-                    &current.record,
-                    &scope.application,
-                    &scope.instance,
-                    &scope.service,
-                )?
-                .ok_or_else(|| anyhow!("restarted service disappeared"))?;
+            trace.stage = "restart-udp-tracking";
+            // Many connections must not use up the start's own short budget.
+            let clearing = Instant::now();
+            udp::forget_flows(&current.installed, &scope.service, deadline)?;
+            trace.stage = "restart-start";
+            let after = Engine {
+                deadline: deadline.min(command.deadline + clearing.elapsed()),
+            }
+            .owned_container(
+                &current.record,
+                &scope.application,
+                &scope.instance,
+                &scope.service,
+            )?
+            .ok_or_else(|| anyhow!("restarted service disappeared"))?;
             super::engine::workload_limits(
                 &after,
                 &group,
@@ -3523,7 +3630,17 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
         })();
         if let Err(error) = started {
             advance_service_epoch(&store, &current.installed)?;
-            if cleanup_service(Some(&live), &group).is_err() {
+            if cleanup_published(
+                &store,
+                &current.installed.operation_id,
+                &current.installed,
+                &scope.service,
+                Some(&current.record.id),
+                Some(&live),
+                &group,
+            )
+            .is_err()
+            {
                 return Err(error.context(
                     "service restart failed and exact owned termination remains unproven",
                 ));
@@ -4075,6 +4192,7 @@ fn finish_remove(
         data::archive_enrollment(store, installed, retirement_operation)?;
     }
     installed.expires_at = None;
+    installed.resources.udp.clear();
     installed.removed = true;
     installed.operation_id = operation_id.into();
     store.save_installed(installed)?;
@@ -4121,6 +4239,14 @@ impl Backend for Native {
             let deadline = Instant::now() + Duration::from_secs(5);
             let _ = capacity::release_startup(store, operation, false, deadline);
         }
+        // The settled records decide which ports stay reserved, whatever the
+        // outcome. A port kept by a failure here is reclaimed or settled later.
+        udp::settle_after(
+            store,
+            &job.request.application,
+            &job.request.instance,
+            &operation.operation_id,
+        );
         // Retention never changes the outcome of an otherwise good deploy.
         if outcome.is_ok() && job.request.action == "deploy" && operation.phase == "ready" {
             retention::after_deploy(store, operation, job.deadline);
@@ -4173,9 +4299,10 @@ impl Native {
                 policy.admit(&document.release, instance)?;
                 proxy::check_routes(&document.release)?;
                 advance(store, operation, "staging")?;
+                let ports = udp::reserve(store, policy, &document.release, instance)?;
                 stage(store, policy, &document, job)?;
                 let snapshots = secrets::stage(&store.root, &document, policy, instance)?;
-                let resources = if let Some(previous) = previous {
+                let mut resources = if let Some(previous) = previous {
                     ensure!(
                         !previous.desired_running
                             && previous.release_digest == document.digest
@@ -4192,6 +4319,7 @@ impl Native {
                 } else {
                     Resources::default()
                 };
+                resources.udp = ports;
                 let mut installed = Installed {
                     kind: "komizo.installed".into(),
                     version: 1,
@@ -4258,6 +4386,8 @@ impl Native {
                     capacity::preflight(store, &capacity, policy, &document, job)?;
                 }
                 advance(store, operation, "staging")?;
+                udp::preflight(&document.release, job.deadline)?;
+                let ports = udp::reserve(store, policy, &document.release, instance)?;
                 super::tls::reserve(store, &document, instance, controller::now()?)?;
                 stage(store, policy, &document, job)?;
                 prepare_preview(store, policy, job, operation)?;
@@ -4265,6 +4395,8 @@ impl Native {
                 if let Some(previous) = &previous
                     && !previous.desired_running
                 {
+                    let mut resources = previous.resources.clone();
+                    resources.udp = ports;
                     let prepared = Installed {
                         kind: "komizo.installed".into(),
                         version: 1,
@@ -4278,7 +4410,7 @@ impl Native {
                             .request
                             .ttl_seconds
                             .map(|n| job.admitted_at + i64::from(n)),
-                        resources: previous.resources.clone(),
+                        resources,
                         secret_snapshots: snapshots,
                     };
                     store::atomic(
@@ -4314,6 +4446,7 @@ impl Native {
                     // activation's jobs transition is entered below; the stop
                     // effect is journalled before touching the prior services.
                 }
+                resources.udp = ports;
                 let mut installed = Installed {
                     kind: "komizo.installed".into(),
                     version: 1,
@@ -4413,11 +4546,17 @@ impl Native {
                     proxy::check_routes(&document.release)?;
                     retained_topology(&old_document, &document)?;
                     data::require(store, &installed, &document, &engine)?;
+                    let backup_first = needs_backup(policy, instance, &document)
+                        && !data::fresh_empty(store, &installed, &engine)?;
+                    if backup_first {
+                        udp::authorize_backup(policy, &old_document.release, &installed)?;
+                        udp::preflight(&old_document.release, job.deadline)?;
+                    }
+                    udp::preflight(&document.release, job.deadline)?;
+                    let ports = udp::reserve(store, policy, &document.release, instance)?;
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
                     capacity::reserve(store, &capacity, policy, &document, job, true)?;
-                    if needs_backup(policy, instance, &document)
-                        && !data::fresh_empty(store, &installed, &engine)?
-                    {
+                    if backup_first {
                         // Bring up only the previous release's data services;
                         // its exact installed descriptor remains authoritative
                         // throughout capture, before any new migration runs.
@@ -4459,6 +4598,7 @@ impl Native {
                         &job.operation_id,
                     )?;
                     next.resources = installed.resources;
+                    next.resources.udp = ports;
                     next.operation_id = job.operation_id.clone();
                     store.save_installed(&next)?;
                     fs::remove_file(prepared)?;
@@ -4481,6 +4621,8 @@ impl Native {
                         "owner data preparation cannot activate an unstaged application source"
                     );
                     policy.admit(&document.release, instance)?;
+                    udp::authorize(policy, &document.release, &installed, None)?;
+                    udp::preflight(&document.release, job.deadline)?;
                     proxy::check_routes(&document.release)?;
                     data::require(store, &installed, &document, &engine)?;
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;

@@ -144,6 +144,13 @@ fn packets_build_offline_and_local_release_commands_match_the_host() {
     let validated = komizo::deployment::read_release(&release).unwrap();
     assert_eq!(validated.canonical, release);
     assert_eq!(validated.digest, digest);
+    // The descriptor carries the declared workload verbatim, with no field the
+    // application did not write.
+    let built: Value = serde_json::from_slice(&release).unwrap();
+    assert_eq!(
+        serde_json::to_string(&built["workload"]).unwrap(),
+        r#"{"assets":{"web":{"artifact":"web","serving":{}}},"routes":[{"host":"fixture.example","path":"/","target":{"kind":"asset","name":"web"}}]}"#
+    );
     let receipt: Value =
         serde_json::from_slice(&fs::read(root.join("first").join(VALIDATION)).unwrap()).unwrap();
     assert_eq!(
@@ -536,4 +543,36 @@ fn packet_json_build_and_verify_report_exact_digests_and_safe_errors() {
     assert_eq!(result["error"]["code"], "invalid_output");
     let result: Value = serde_json::from_str(&success(komizo(root, &["capabilities"]))).unwrap();
     assert_eq!(result["packet"]["plan"]["local_only"], true);
+}
+
+#[test]
+fn application_validation_reads_the_udp_declaration() {
+    let checkout = checkout(MANIFEST);
+    let root = checkout.path();
+    let declare = |port: u16| {
+        fs::write(
+            root.join("application.toml"),
+            format!(
+                "{APPLICATION}{}",
+                format_args!(
+                    r#"[workload.networks.public]
+[workload.services.api]
+artifact = "api"
+user = "10001:10001"
+networks = ["public"]
+limits = {{ memory_bytes = 134217728, memory_swap_bytes = 134217728, milli_cpus = 250, pids = 128 }}
+[workload.services.api.udp.realtime]
+container_port = {port}
+"#
+                )
+            ),
+        )
+        .unwrap();
+        komizo(root, &["application", "validate", "application.toml"])
+    };
+    success(declare(7000));
+    fails(
+        declare(80),
+        "UDP container port must be between 1024 and 65535",
+    );
 }

@@ -483,3 +483,102 @@ fn long_effect_does_not_suspend_independent_maintenance() {
     release_tx.send(()).unwrap();
     assert!(wait(&c.store, &id).ok);
 }
+
+#[test]
+fn a_conflicting_udp_grant_refuses_start_but_never_stop_and_inspection_shows_the_mapping() {
+    use komizo::deployment::store::{Installed, Resources, UdpBinding};
+    let (directory, c, gate, calls, request) = setup(false);
+    let release = read_release(&serde_json::to_vec(&request["release"]).unwrap()).unwrap();
+    c.store.save_release(&release).unwrap();
+    let mut installed = Installed {
+        kind: "komizo.installed".into(),
+        version: 1,
+        application: "mailroom".into(),
+        instance: "production".into(),
+        release_digest: release.digest.clone(),
+        operation_id: "1".repeat(32),
+        desired_running: true,
+        removed: false,
+        expires_at: None,
+        resources: Resources::default(),
+        secret_snapshots: Default::default(),
+    };
+    let submit = |action: &str, release: &str, nonce: &str| {
+        c.admit(
+            serde_json::to_vec(&json!({"kind":"komizo.request","version":1,"authority":"owner","application":"mailroom","instance":"production","action":action,"release_digest":release,"nonce":nonce.repeat(32),"issued_at":1000,"expires_at":1120,"timeout_seconds":30})).unwrap(),
+            0,
+            1000,
+            &mut |_| panic!(),
+        )
+    };
+    let inspect = |nonce: &str| -> Value {
+        let completion = submit("inspect", "current", nonce).unwrap();
+        let (mut stream, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        completion(&mut stream).unwrap();
+        drop(stream);
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut body).unwrap();
+        serde_json::from_slice(&body).unwrap()
+    };
+    c.store.save_installed(&installed).unwrap();
+    assert_eq!(
+        inspect("2")["installed"],
+        json!({"release_digest":release.digest,"desired_running":true,"operation_id":"1".repeat(32)})
+    );
+    installed.resources.udp.insert(
+        "realtime".into(),
+        UdpBinding {
+            service: "api".into(),
+            container_port: 7000,
+            host_port: 24100,
+            public_addresses: vec!["203.0.113.10".into()],
+        },
+    );
+    c.store.save_installed(&installed).unwrap();
+    assert_eq!(
+        inspect("3")["installed"]["udp"],
+        json!({"realtime":{"service":"api","container_port":7000,"public_port":24100,"public_addresses":["203.0.113.10"]}})
+    );
+
+    let policies = directory.path().join("policies");
+    let own = policies.join("mailroom.json");
+    let mut value: Value = serde_json::from_slice(&fs::read(&own).unwrap()).unwrap();
+    value["udp"] = json!({"public_addresses":["203.0.113.10"],"ports":[24100]});
+    store::atomic(&own, &serde_json::to_vec(&value).unwrap(), 0o600).unwrap();
+    value["application"] = json!("archive");
+    for (body, message, nonce) in [
+        (
+            serde_json::to_vec(&value).unwrap(),
+            "production UDP port 24100 is granted to both",
+            "4",
+        ),
+        (b"{".to_vec(), "every host policy to be readable", "5"),
+    ] {
+        store::atomic(&policies.join("archive.json"), &body, 0o600).unwrap();
+        for action in ["start", "restart"] {
+            let error = submit(action, &release.digest, nonce).err().unwrap();
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        }
+    }
+    // This application's own grant is wrong too: it still loads.
+    value["application"] = json!("mailroom");
+    value["udp"]["public_addresses"] = json!(["2001:db8::10"]);
+    store::atomic(&own, &serde_json::to_vec(&value).unwrap(), 0o600).unwrap();
+    for action in ["start", "restart"] {
+        let error = submit(action, &release.digest, "7").err().unwrap();
+        assert!(
+            format!("{error:#}").contains("UDP grants support only IPv4 public addresses"),
+            "{error:#}"
+        );
+    }
+    assert_eq!(inspect("8")["installed"]["desired_running"], true);
+    assert_eq!(calls.load(Ordering::Acquire), 0);
+    // Both wrong policies are still in place: shutdown must work regardless.
+    gate.send(()).unwrap();
+    drop(submit("stop", &release.digest, "6").unwrap());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while calls.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "stop was not admitted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

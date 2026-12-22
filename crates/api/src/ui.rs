@@ -231,8 +231,42 @@ fn status_valid(value: &Value) -> bool {
                         && instance["services"].as_object().is_some_and(|services| {
                             services.len() <= 64 && services.keys().all(|name| config::name(name))
                         })
+                        && instance.get("udp").is_none_or(udp_valid)
                 })
         })
+}
+fn udp_valid(value: &Value) -> bool {
+    let port = |value: &Value| {
+        value
+            .as_u64()
+            .is_some_and(|port| (1024..=65535).contains(&port))
+    };
+    value.as_object().is_some_and(|mappings| {
+        (1..=16).contains(&mappings.len())
+            && mappings.iter().all(|(name, mapping)| {
+                udp_name(name)
+                    && mapping["service"].as_str().is_some_and(config::name)
+                    && port(&mapping["container_port"])
+                    && port(&mapping["public_port"])
+                    && mapping["public_addresses"]
+                        .as_array()
+                        .is_some_and(|addresses| {
+                            (1..=4).contains(&addresses.len())
+                                && addresses.iter().all(|address| {
+                                    address.as_str().is_some_and(|address| {
+                                        address.parse::<std::net::IpAddr>().is_ok()
+                                    })
+                                })
+                        })
+            })
+    })
+}
+fn udp_name(value: &str) -> bool {
+    value.len() <= 31
+        && value.starts_with(|first: char| first.is_ascii_lowercase())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 fn operation_valid(value: &Value, action: &Action, operation: &str) -> bool {
     value["kind"] == "komizo.operation"

@@ -32,6 +32,8 @@
       <details open><summary>Usage</summary><div class="on-page-subsections" role="group" aria-label="Usage topics"><a href="#usage">Inspect a deployment</a>
 <a href="#operate">Operate a release</a>
 <a href="#declare">Declare an application</a>
+<a href="#udp">Give a service a public UDP port</a>
+<a href="#udp-firewall">Allow UDP through the host firewall</a>
 <a href="#workflows">Deliver from GitHub Actions</a></div></details>
       <details open><summary>Testing</summary><div class="on-page-subsections" role="group" aria-label="Testing topics"><a href="#testing">Validate definitions locally</a>
 <a href="#verify-source">Verify a source checkout</a></div></details>
@@ -73,6 +75,30 @@ komizo logs --host server.example --application mailroom --service migrate</code
 <p>The <code>deploy/application.toml</code> definition describes services, one-shot jobs, static assets, private networks, volumes, routes, and readiness. Dependencies name the condition they require: started, healthy, or completed. Secret references resolve through protected host grants.</p><p>Use the <a href="https://github.com/nicodes/komizo/blob/main/src/deployment/model.rs">source model</a> for the fields supported by your version.</p>
 </section>
 <section>
+  <h3 id="udp">Give a service a public UDP port</h3>
+<p>Container services publish no host ports, with one exception: an application can declare one UDP port on one service. The application names the container port, from 1024 to 65535. The service must be on exactly one network that is not internal.</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Application</strong><button type="button" class="copy" data-copy aria-label="Copy application excerpt" title="Copy" hidden></button></div><pre tabindex="0"><code>[workload.services.api]
+artifact = "api"
+networks = ["app"]
+
+[workload.services.api.udp.realtime]
+container_port = 7000</code></pre></div><p>The owner grants the public address and port in root-owned policy. Production uses the lowest port in <code>ports</code>. Each preview takes a free port from a shared pool and gives it back on removal or expiry.</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Policy members</strong><button type="button" class="copy" data-copy aria-label="Copy policy members" title="Copy" hidden></button></div><pre tabindex="0"><code>{
+  "udp": {"public_addresses": ["203.0.113.10"], "ports": [24100]},
+  "previews": {
+    "udp": {
+      "public_addresses": ["203.0.113.10"],
+      "port_range": [24200, 24299],
+      "max_ports_per_preview": 1
+    }
+  }
+}</code></pre></div><p>Each address must be an IPv4 address assigned on the host itself. Choose ports outside the host’s ephemeral range, 32768 to 60999 by default on Linux, or list them in <code>net.ipv4.ip_local_reserved_ports</code>.</p><p>The service reads its endpoint from <code>KOMIZO_UDP_REALTIME_CONTAINER_PORT</code>, <code>KOMIZO_UDP_REALTIME_PUBLIC_PORT</code> and <code>KOMIZO_UDP_REALTIME_PUBLIC_ADDRESSES</code>. It sees each sender’s real address and port, and its replies leave from the public address and port.</p><p>Stop removes the mapping and keeps the port reserved. Start, Restart and a redeploy bring it back on the same port. A reboot restores it only for instances that were running. Inspect, Status and the owner UI show the port an instance holds.</p>
+</section>
+<section>
+  <h3 id="udp-firewall">Allow UDP through the host firewall</h3>
+<p>Komizo never edits the owner’s firewall. The host forwards these packets to the container’s network, so allow them in the forward path. An input rule has no effect. With nftables, place these rules before the drop in the owner’s forward chain:</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>nftables</strong><button type="button" class="copy" data-copy aria-label="Copy firewall rules" title="Copy" hidden></button></div><pre tabindex="0"><code>ct state established,related accept
+iifname "eth0" meta l4proto udp ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 24100 accept
+iifname "eth0" meta l4proto udp ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 24200-24299 accept</code></pre></div><p>Replace <code>eth0</code> with the host’s public interface. The last rule covers the preview pool. No equivalent for another firewall tool has been tested.</p><p>Upgrade the host and the application’s delivery actions before declaring a port. To drop a port, deploy the release without it first, then remove the grant. The <a href="https://github.com/nicodes/komizo#public-udp-ports">full UDP reference</a> covers the grant rules, lifecycle, limits and refusal messages.</p>
+</section>
+<section>
   <h3 id="workflows">Deliver from GitHub Actions</h3>
 <p>The repository publishes reusable workflows and composite actions that carry a tested release packet to a host. Call each one with a full commit SHA and pass the same SHA as <code>komizo-ref</code>. The host independently checks the approved repository, protected environment, source and action before it accepts effects.</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Workflow</strong><button type="button" class="copy" data-copy aria-label="Copy workflow" title="Copy" hidden></button></div><pre tabindex="0"><code>jobs:
   deploy:
@@ -94,7 +120,8 @@ komizo logs --host server.example --application mailroom --service migrate</code
   <h3 id="validate">Validate definitions locally</h3>
 <p>On a machine with the Linux executor installed, check the application and release before submitting them. Add the policy check if you have the corresponding reviewed host policy.</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Terminal</strong><button type="button" class="copy" data-copy aria-label="Copy commands" title="Copy" hidden></button></div><pre tabindex="0"><code>komizo-box application validate deploy/application.toml
 komizo-box release validate release.json
-komizo-box policy validate policy.json release.json --instance production</code></pre></div><p>These checks read the supplied documents and apply workload constraints before admission.</p>
+komizo-box policy validate policy.json release.json --instance production
+komizo-box policy check mailroom.json website.json</code></pre></div><p>These checks read the supplied documents and apply workload constraints before admission. <code>policy check</code> validates a host’s policy files together and refuses conflicting UDP grants.</p>
 </section>
 <section>
   <h3 id="verify-source">Verify a source checkout</h3>

@@ -205,6 +205,7 @@ fn native_service_configs_preserve_literal_arguments_without_ports_or_repull() {
         environment_files: &env,
         secrets: &BTreeMap::new(),
         ingress: None,
+        udp: &BTreeMap::new(),
     };
     let config = units::service_config(&doc, "api", &bindings, false).unwrap();
     assert_eq!(config.command, doc.release.workload.services["api"].command);

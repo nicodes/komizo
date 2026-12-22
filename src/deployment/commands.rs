@@ -86,11 +86,42 @@ fn policy(args: &[String], out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// Validate explicit policy files alone and as one host's complete set.
+fn policy_set(args: &[String], out: &mut dyn Write) -> Result<()> {
+    ensure!(
+        args.iter().all(|path| !path.starts_with("--")),
+        "policy check takes only policy files"
+    );
+    let mut policies = Vec::new();
+    let mut summary = Vec::new();
+    for path in args {
+        let raw = crate::strict::value(
+            &read_document(path, MAX_DOCUMENT_BYTES)?,
+            MAX_DOCUMENT_BYTES,
+        )?;
+        let policy: Policy = serde_json::from_value(raw.clone())
+            .map_err(|_| anyhow!("selected policy has invalid schema or field types"))?;
+        policy.validate()?;
+        summary.push(serde_json::json!({"application":policy.application,"policy_digest":document_digest(&canonical(&raw)?)}));
+        policies.push(policy);
+    }
+    super::udp::validate_policy_set(&policies)?;
+    serde_json::to_writer(
+        &mut *out,
+        &serde_json::json!({"kind":"komizo.policy-set-validation","version":1,"ok":true,"policies":summary}),
+    )?;
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
 pub fn offline(args: &[String], out: &mut dyn Write) -> Result<()> {
     ensure!(
         args.len() >= 3,
         "expected release validate|render FILE or application validate FILE"
     );
+    if args[0] == "policy" && args[1] == "check" {
+        return policy_set(&args[2..], out);
+    }
     if args[0] == "policy" {
         ensure!(args[1] == "validate", "unsupported offline policy command");
         return policy(args, out);

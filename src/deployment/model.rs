@@ -143,6 +143,14 @@ pub struct Container {
     pub ulimits: BTreeMap<String, Ulimit>,
     #[serde(default)]
     pub sysctls: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub udp: BTreeMap<String, UdpPort>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpPort {
+    pub container_port: u16,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -407,6 +415,24 @@ pub struct Policy {
     pub previews: Option<PreviewPolicy>,
     #[serde(default)]
     pub backup: Option<ProtectedTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<UdpGrant>,
+}
+
+/// Public UDP ports this application's production instance may publish.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpGrant {
+    pub public_addresses: Vec<String>,
+    pub ports: Vec<u16>,
+}
+/// Inclusive port pool, shared by the previews of every application.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewUdpGrant {
+    pub public_addresses: Vec<String>,
+    pub port_range: [u16; 2],
+    pub max_ports_per_preview: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -505,6 +531,8 @@ pub struct PreviewPolicy {
     pub readiness: Vec<Readiness>,
     #[serde(default)]
     pub prepare: Option<ProtectedTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<PreviewUdpGrant>,
 }
 fn default_preview_environment() -> String {
     "preview".into()

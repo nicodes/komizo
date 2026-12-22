@@ -31,7 +31,9 @@ options=dict(zip(args[1::2],args[2::2]))
 assert options['--host']=='host.example.test'
 if args[0]=='status':
  if (root/'offline').exists():sys.exit(3)
- print(json.dumps({{'kind':'komizo.status','version':1,'instances':[{{'application':'mailroom','instance':'production','release_digest':'sha256:'+'a'*64,'desired_running':True,'operation_id':'c'*32,'services':{{'web':{{'state':'running','health':'healthy'}}}}}}]}}))
+ status=({{'kind':'komizo.status','version':1,'instances':[{{'application':'mailroom','instance':'production','release_digest':'sha256:'+'a'*64,'desired_running':True,'operation_id':'c'*32,'services':{{'web':{{'state':'running','health':'healthy'}}}}}}]}})
+ if (root/'udp').exists():status['instances'][0]['udp']=json.loads((root/'udp').read_text())
+ print(json.dumps(status))
 elif args[0]=='request':
  path=Path(options['--file']);assert path.stat().st_mode&0o777==0o600
  request=json.loads(path.read_text())
@@ -233,6 +235,91 @@ async fn local_health_and_remote_status_are_separate_and_history_is_observed_onl
     assert_eq!(value["status"]["instances"][0]["desired_running"], true);
     let history = call(&f.ui, "GET", "/api/history", &[], Value::Null).await.1;
     assert_eq!(history["samples"].as_array().unwrap().len(), 1);
+    f.ui.shutdown().await;
+}
+#[tokio::test]
+async fn public_udp_mappings_are_bounded_forwarded_and_absent_without_a_declaration() {
+    let f = Fixture::new();
+    let (status, value) = call(&f.ui, "GET", "/api/status", &[], Value::Null).await;
+    assert_eq!(status, 200);
+    let plain = value["status"].clone();
+    assert_eq!(
+        plain,
+        json!({"kind":"komizo.status","version":1,"instances":[{
+            "application":"mailroom","instance":"production","release_digest":format!("sha256:{}","a".repeat(64)),
+            "desired_running":true,"operation_id":"c".repeat(32),
+            "services":{"web":{"state":"running","health":"healthy"}}
+        }]})
+    );
+    let udp = json!({"realtime":{"service":"api","container_port":7000,"public_port":24100,
+        "public_addresses":["203.0.113.10","2001:db8::10"]}});
+    std::fs::write(f.root.join("udp"), udp.to_string()).unwrap();
+    let (status, value) = call(&f.ui, "GET", "/api/status", &[], Value::Null).await;
+    assert_eq!(status, 200);
+    let mut expected = plain;
+    expected["instances"][0]["udp"] = udp.clone();
+    assert_eq!(value["status"], expected);
+
+    let mut invalid = vec![Value::Null, json!([]), json!({}), json!({"realtime":null})];
+    for name in [
+        "",
+        "Realtime",
+        "7realtime",
+        "-realtime",
+        "real_time",
+        &"a".repeat(32),
+    ] {
+        invalid.push(json!({name:udp["realtime"].clone()}));
+    }
+    invalid.push(Value::Object(
+        (0..17)
+            .map(|index| (format!("port-{index}"), udp["realtime"].clone()))
+            .collect(),
+    ));
+    for (field, values) in [
+        ("service", vec![Value::Null, json!("../api"), json!("API")]),
+        (
+            "container_port",
+            vec![Value::Null, json!(1023), json!(65536), json!("7000")],
+        ),
+        (
+            "public_port",
+            vec![Value::Null, json!(1023), json!(65536), json!(24100.5)],
+        ),
+        (
+            "public_addresses",
+            vec![
+                Value::Null,
+                json!([]),
+                json!(["host.example.test"]),
+                json!(["203.0.113.10:24100"]),
+                json!([7]),
+                json!([
+                    "203.0.113.10",
+                    "203.0.113.11",
+                    "203.0.113.12",
+                    "203.0.113.13",
+                    "203.0.113.14"
+                ]),
+            ],
+        ),
+    ] {
+        for value in values {
+            let mut changed = udp.clone();
+            changed["realtime"][field] = value;
+            invalid.push(changed);
+        }
+    }
+    for value in invalid {
+        std::fs::write(f.root.join("udp"), value.to_string()).unwrap();
+        assert_eq!(
+            call(&f.ui, "GET", "/api/status", &[], Value::Null).await.0,
+            503,
+            "accepted {value}"
+        );
+    }
+    let history = call(&f.ui, "GET", "/api/history", &[], Value::Null).await.1;
+    assert_eq!(history["samples"].as_array().unwrap().len(), 2);
     f.ui.shutdown().await;
 }
 #[tokio::test]

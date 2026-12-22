@@ -472,7 +472,12 @@ def setup_registry():
         '-CAcreateserial','-out',str(certificate),'-days','2','-extfile',str(extension)])
     key.chmod(0o600)
     (ROOT/'registry').mkdir(exist_ok=True)
-    fixture_tasks.start('native-fixture-registry',['/usr/bin/python3',str(ROOT/'fixture_registry.py'),'--root',str(ROOT/'registry'),'--cert',str(certificate),'--key',str(key)],seconds=1200)
+    start_registry('native-fixture-registry')
+
+
+def start_registry(name):
+    fixture_tasks.start(name,['/usr/bin/python3',str(ROOT/'fixture_registry.py'),'--root',str(ROOT/'registry'),
+        '--cert',str(ROOT/'registry.crt'),'--key',str(ROOT/'registry.key')],seconds=1200)
     def ready():
         try:urllib.request.urlopen('https://registry.fixture.test:5443/v2/',timeout=2)
         except urllib.error.HTTPError as error:return error.code==404

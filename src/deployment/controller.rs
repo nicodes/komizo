@@ -383,6 +383,7 @@ impl Coordinator {
             self.store.reserve(&request, &request_digest, &id)?;
             return self.export(&request, &policy);
         }
+        super::udp::check_host(&self.policies, &policy, &request.action)?;
         let work_remaining = request
             .issued_at
             .checked_add(i64::from(request.timeout_seconds))
@@ -521,7 +522,10 @@ impl Coordinator {
                     .is_some_and(|r| r.release_digest == request.release_digest),
             "instance inspection target changed"
         );
-        let mut response = json!({"kind":"komizo.instance","version":1,"application":request.application,"instance":request.instance,"installed":installed.map(|r|json!({"release_digest":r.release_digest,"desired_running":r.desired_running,"operation_id":r.operation_id}))});
+        let mut response = json!({"kind":"komizo.instance","version":1,"application":request.application,"instance":request.instance,"installed":installed.as_ref().map(|r|json!({"release_digest":r.release_digest,"desired_running":r.desired_running,"operation_id":r.operation_id}))});
+        if let Some(installed) = &installed {
+            super::udp::describe(&mut response["installed"], &installed.resources.udp);
+        }
         if let Some(prepared) = prepared {
             response["prepared"] = json!({"release_digest":prepared.release_digest,"operation_id":prepared.operation_id});
         }
