@@ -17,6 +17,7 @@ class RunnerContract(unittest.TestCase):
             'publish-packet': 'publish',
             'deploy-packet': 'deliver',
             'operations-packet': 'backup',
+            'accept-packet-preview': 'accept',
             'dispatch-packet-preview': 'dispatch',
             'publish-preview-packet': 'publish',
             'preview-packet-effects': 'apply',

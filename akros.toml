@@ -34,6 +34,12 @@ reason = "Reusable delivery workflow. The caller selects a trusted runner throug
 
 [[check.allow]]
 rule = "C-RUNNERS"
+path = ".github/workflows/accept-packet-preview.yml"
+job = "accept"
+reason = "Reusable delivery workflow. The caller selects a trusted runner through a workflow_call input."
+
+[[check.allow]]
+rule = "C-RUNNERS"
 path = ".github/workflows/dispatch-packet-preview.yml"
 job = "dispatch"
 reason = "Reusable delivery workflow. The caller selects a trusted runner through a workflow_call input."

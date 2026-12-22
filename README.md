@@ -168,6 +168,7 @@ This repository publishes the reusable GitHub workflows and composite actions th
 | `nicodes/komizo/.github/workflows/publish-packet.yml@SHA` | Admit the tested packet and upload its verified OCI payloads. Inputs: the packet artifact ID, `komizo-ref` and the application name. |
 | `nicodes/komizo/.github/workflows/deploy-packet.yml@SHA` | Check the current protected source, take an optional encrypted backup, submit the release and check the declared health URLs. Needs the protected environment and the `KOMIZO_DEPLOY_KEY` secret. |
 | `nicodes/komizo/.github/workflows/operations-packet.yml@SHA` | Run an authorized backup from the application's `ops.yml`. Optional object storage uses explicitly named credentials. |
+| `nicodes/komizo/.github/workflows/accept-packet-preview.yml@SHA` | Accept an owner's `/preview` or `/preview down` comment for a queued caller: set or remove the `preview` label and queue the request as a dispatch. |
 | `nicodes/komizo/.github/workflows/dispatch-packet-preview.yml@SHA` | Dispatch a recorded Preview request from its signal to the application's protected `preview.yml`. |
 | `nicodes/komizo/.github/workflows/publish-preview-packet.yml@SHA` | Admit and publish a Preview packet for the exact selected pull request source. |
 | `nicodes/komizo/.github/workflows/preview-packet-effects.yml@SHA` | Submit the Preview host operation, check its HTTPS routes and report the live URLs. |
@@ -178,7 +179,7 @@ This repository publishes the reusable GitHub workflows and composite actions th
 | `nicodes/komizo/actions/health-check@SHA` | Run caller-owned HTTPS health assertions. |
 | `nicodes/komizo/actions/notify-discord@SHA` | Send a Discord notification whatever the deployment outcome. |
 
-The packet publication, deployment, backup, preview dispatch, preview publication and preview effects workflows accept an optional `runner` string. The default is `ubuntu-24.04`. Set the label as a literal in the reviewed caller workflow, under `with`. Choose a runner trusted with the job's credentials, package permissions and protected environment access. The private packet attestation workflow always uses a GitHub-hosted runner.
+The packet publication, deployment, backup, preview acceptance, preview dispatch, preview publication and preview effects workflows accept an optional `runner` string. The default is `ubuntu-24.04`. Set the label as a literal in the reviewed caller workflow, under `with`. Choose a runner trusted with the job's credentials, package permissions and protected environment access. The private packet attestation workflow always uses a GitHub-hosted runner.
 
 ```yaml
 jobs:
@@ -194,6 +195,115 @@ jobs:
 ```
 
 Clone the repository and run `mise run setup` and `mise run test` to exercise the workflows' scripts and actions under `actions/`. Their unit tests run with the rest of the `test:unit` task.
+
+### Queued pull request previews
+
+An owner, member or collaborator comments `/preview` on a ready pull request from this repository. In a queued caller that comment run builds nothing. It sets the `preview` label and queues an activation of the pull request's head as a manual dispatch of `preview.yml`. Every later push to a labelled pull request is queued the same way by the existing `Preview signal` dispatch. `/preview down` removes the label first and then queues the removal. Closing the pull request queues the removal too.
+
+All building and applying happens in those dispatch runs, and every dispatch of one pull request waits in one concurrency group that never cancels a running run. So runs for one pull request never overlap, they apply in the order they started, and an older packet never replaces a newer preview. A queued run previews the head it pinned when it started. Its later checks accept a newer head as long as that commit is still part of the pull request. On a branch that receives commits faster than a build takes, there is one running run and at most one pending run. A newer pending run replaces the older pending one, which shows as cancelled. The preview trails the branch by one or two build times and always shows a commit that is part of the pull request.
+
+A queued run is still refused, and must be requested again, when:
+
+- a commit lands on `main` while it runs, because the controller must still be the current `main`;
+- the previewed commit is no longer part of the pull request, after a force-push;
+- the pull request is closed, becomes a draft, or changes its base;
+- the `preview` label is removed before an activation runs.
+
+A removal is never refused because the head moved.
+
+The caller's `preview.yml` must carry exactly this concurrency, once, at the top level. The plan step proves it by reading the file at the controller commit, so a caller cannot claim the queue without having it:
+
+```yaml
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+```
+
+The caller adds an `accept` job and runs its `plan` job only for manual dispatches, with `--queued`. The build, attest, publish and apply jobs are unchanged.
+
+```yaml
+name: Preview
+'on':
+  issue_comment:
+    types: [created]
+  workflow_run:
+    workflows: [Preview signal]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        options: [up, down]
+        default: up
+      pr:
+        type: string
+        default: ''
+      expected-head:
+        type: string
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('komizo-preview-pr-{0}', inputs.pr) || format('komizo-preview-run-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+jobs:
+  accept:
+    if: github.event_name == 'issue_comment' && github.event.issue.pull_request
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+      pull-requests: read
+    uses: nicodes/komizo/.github/workflows/accept-packet-preview.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      komizo-ref: 0123456789abcdef0123456789abcdef01234567
+      application: mailroom
+
+  dispatch:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success'
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    uses: nicodes/komizo/.github/workflows/dispatch-packet-preview.yml@0123456789abcdef0123456789abcdef01234567
+    with:
+      komizo-ref: 0123456789abcdef0123456789abcdef01234567
+
+  plan:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.pr != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    outputs:
+      action: ${{ steps.select.outputs.action }}
+      enabled: ${{ steps.select.outputs.enabled }}
+      head: ${{ steps.select.outputs.head }}
+      plan: ${{ steps.select.outputs.plan }}
+      pr: ${{ steps.select.outputs.pr }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: 0123456789abcdef0123456789abcdef01234567
+          persist-credentials: false
+          path: _packet_actions
+      - id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B _packet_actions/actions/scripts/packet_preview.py mailroom --queued
+
+  # The build, attest, publish and apply jobs follow unchanged.
+```
+
+The accept job's token can dispatch this workflow and edit issue labels. A label change made with a run's own token starts no workflow, so setting the label does not also start a `Preview signal` run for the same head; only the dispatch starts a run. It runs only Komizo's pinned script, after the comment is admitted.
+
+To migrate an existing caller, move every preview workflow to the same release, add the concurrency block and the `accept` job, and restrict `plan` to manual dispatches with `--queued`. Until a caller does all of this, it keeps its earlier behaviour: a comment run builds the head it selected and is refused if that head moves. It never sets the label.
+
+Once migrated, check three things in the caller. The first `/preview` gives a green comment run that adds the `preview` label and queues one `Preview` dispatch for the pull request's head, and that dispatch applies the preview. The first push after it starts a `Preview signal` run and one queued dispatch for the new head. If a run is already building, the new one waits as pending and starts after it, without either being refused. `/preview down` removes the label, queues one dispatch whose plan action is `down`, removes the instance, and later pushes queue nothing.
 
 ## Public UDP ports
 
