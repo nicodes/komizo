@@ -32,6 +32,78 @@ TERMINAL = {'ready', 'prepared_stopped', 'failed', 'needs_reconciliation'}
 SUCCESS_PHASES = {'deploy': {'ready', 'prepared_stopped'}, 'start': {'ready'},
                   'stop': {'prepared_stopped'}, 'restart': {'ready'},
                   'backup': {'ready'}, 'remove': {'prepared_stopped'}}
+MUTATIONS = set(SUCCESS_PHASES)
+# The host's constant refusal frame. It carries no reason, and the host also
+# sends it when an admitted operation loses its acknowledgment, so for a
+# mutation it never proves that nothing was admitted.
+REFUSAL = b'{"kind":"komizo.error","version":1,"code":"request_refused"}\n'
+MAX_ERROR_OUTPUT = 64 << 10
+MAX_DIAGNOSTIC = 4 << 10
+IDENTIFIER = re.compile(r'[a-z][a-z0-9_]{0,63}\Z')
+FACT_NAME = re.compile(r'[a-z0-9][a-z0-9_.-]{0,63}\Z')
+
+
+class Receipt(dict):
+    """A validated host answer; `diagnostic` explains a failed operation when the host said why."""
+    diagnostic = None
+
+
+class HostRefusal(ValueError):
+    """The host answered with its refusal frame; the message holds only typed, validated facts."""
+
+
+def diagnostic(errors):
+    """The host's one typed `komizo.diagnostic` stderr line, or None.
+
+    Other stderr is never parsed or shown: it can carry arbitrary error text, and
+    workflow logs may be public. Anything but exactly one valid line counts as none."""
+    found = []
+    for line in errors.split(b'\n') if isinstance(errors, bytes) else []:
+        if not line.startswith(b'{') or len(line) > MAX_DIAGNOSTIC:
+            continue
+        try:
+            value = json.loads(line, object_pairs_hook=oci_registry.unique_object)
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if diagnostic_shape(value):
+            found.append(value)
+    return found[0] if len(found) == 1 else None
+
+
+def diagnostic_shape(value):
+    required = {'kind', 'version', 'code', 'reason', 'facts'}
+    if (not isinstance(value, dict) or not required <= set(value) <= required | {'operation_id', 'phase'}
+            or value['kind'] != 'komizo.diagnostic' or type(value['version']) is not int or value['version'] != 1
+            or not all(isinstance(value[key], str) and IDENTIFIER.fullmatch(value[key])
+                       for key in ['code', 'reason', 'phase'] if key in value)
+            or 'operation_id' in value and not (isinstance(value['operation_id'], str)
+                                                and NONCE.fullmatch(value['operation_id']))):
+        return False
+    facts = value['facts']
+    return isinstance(facts, dict) and len(facts) <= 16 and all(
+        IDENTIFIER.fullmatch(key) and (type(fact) is int and 0 <= fact < 1 << 64
+                                       or isinstance(fact, str) and FACT_NAME.fullmatch(fact))
+        for key, fact in facts.items())
+
+
+def describe(value):
+    """`reason (fact=value, ...) [code ...]` from a validated diagnostic; unknown reasons print as sent."""
+    text = value['reason']
+    if value['facts']:
+        text += ' (' + ', '.join(f'{key}={fact}' for key, fact in value['facts'].items()) + ')'
+    if value['code'] != value['reason']:
+        text += ' [code ' + value['code'] + ']'
+    return text
+
+
+def failure(result):
+    """Why a returned operation failed, when the host said so; otherwise None."""
+    value = getattr(result, 'diagnostic', None)
+    if value is None:
+        return None
+    phase = ' in ' + value['phase'] if 'phase' in value else ''
+    ended = '; it ended ' + result['phase'] if result['phase'] != 'failed' else ''
+    return f"Operation {result['operation_id']} failed{phase}: {describe(value)}{ended}"
 
 
 def proposed_operation(submitted):
@@ -310,13 +382,21 @@ def receipt(raw, submitted):
 
 
 def transport(arguments, *, input, timeout, max_output=MAX_REQUEST):
+    status, output, _ = exchange(arguments, input=input, timeout=timeout, max_output=max_output)
+    if status != 0:
+        raise ValueError('submission did not return an authenticated completion')
+    return output
+
+
+def exchange(arguments, *, input, timeout, max_output=MAX_REQUEST):
+    """Run one bounded exchange; return its exit status, stdout and stderr (at most 64 KiB)."""
     if type(max_output) is not int or not 1 <= max_output <= 32 << 20:
         raise ValueError('transport output requires a finite byte bound')
     deadline = time.monotonic() + timeout
     process = subprocess.Popen(arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, start_new_session=True)
     output = bytearray()
-    error_size = 0
+    errors = bytearray()
     offset = 0
     try:
         with selectors.DefaultSelector() as selector:
@@ -345,12 +425,11 @@ def transport(arguments, *, input, timeout, max_output=MAX_REQUEST):
                             if len(output) > max_output:
                                 raise ValueError('submission response exceeds its bound')
                         else:
-                            error_size += len(block)
-                            if error_size > 65536:
+                            errors.extend(block)
+                            if len(errors) > MAX_ERROR_OUTPUT:
                                 raise ValueError('submission error response exceeds its bound')
-            if process.wait(timeout=max(.01, deadline - time.monotonic())) != 0:
-                raise ValueError('submission did not return an authenticated completion')
-        return bytes(output)
+            status = process.wait(timeout=max(.01, deadline - time.monotonic()))
+        return status, bytes(output), bytes(errors)
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
@@ -413,23 +492,55 @@ def ssh_arguments(config):
                  '-o', 'ControlPath=none', 'deploy-target', 'komizo-box submit']
 
 
-def submit(config, submitted, *, timeout=1500, execute=transport):
+def refusal(explained, proposed):
+    """Explain the host's refusal frame without claiming more than it proves."""
+    if explained is None:
+        message = 'Host refused without a reason'
+    elif 'operation_id' in explained:
+        phase = ' in ' + explained['phase'] if 'phase' in explained else ''
+        message = f"Operation {explained['operation_id']} failed{phase}: {describe(explained)}"
+    else:
+        message = 'Host refused: ' + describe(explained)
+    if proposed and explained is not None and explained.get('operation_id') == proposed:
+        message += '; inspect it before retrying'
+    elif proposed:
+        # The same frame follows an admitted operation whose acknowledgment was lost.
+        message += ('; proposed operation ' + proposed + ' is not confirmed admitted;'
+                    ' inspect before retrying')
+    return message
+
+
+def submit(config, submitted, *, timeout=1500, execute=exchange):
+    """Submit once. `execute` returns (status, stdout, stderr), or stdout bytes for a clean exit."""
     if type(timeout) is not int or not 1 <= timeout <= 1500:
         raise ValueError('submission timeout must be between one second and twenty-five minutes')
     encoded = oci_registry.canonical(submitted) + b'\n'
     if len(encoded) > MAX_REQUEST:
         raise ValueError('submission exceeds its byte bound')
     arguments = ssh_arguments(config)
-    proposed = proposed_operation(submitted) if submitted['action'] in {'deploy', 'start', 'stop', 'restart', 'backup', 'remove'} else None
+    proposed = proposed_operation(submitted) if submitted['action'] in MUTATIONS else None
     if proposed and os.environ.get('GITHUB_OUTPUT'):
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
             output.write('proposed-operation-id=' + proposed + '\n')
+    suffix = '; proposed operation ' + proposed + ' is not confirmed admitted' if proposed else ''
     try:
-        raw = execute(arguments, input=encoded, timeout=min(timeout, submitted['timeout_seconds']))
-        return receipt(raw, submitted)
+        answer = execute(arguments, input=encoded, timeout=min(timeout, submitted['timeout_seconds']))
+        status, raw, errors = (0, answer, b'') if isinstance(answer, bytes) else answer
+        if status != 0:
+            if raw == REFUSAL:
+                raise HostRefusal(refusal(diagnostic(errors), proposed))
+            raise ValueError('submission did not return an authenticated completion')
+        result = Receipt(receipt(raw, submitted))
+    except HostRefusal:
+        raise
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-        suffix = '; proposed operation ' + proposed + ' is not confirmed admitted' if proposed else ''
         raise ValueError('submission outcome is unknown; inspect before retrying' + suffix) from None
+    explained = diagnostic(errors)
+    if (explained is not None and result['kind'] == 'komizo.operation'
+            and result['phase'] in {'failed', 'needs_reconciliation'}
+            and explained.get('operation_id', result['operation_id']) == result['operation_id']):
+        result.diagnostic = explained
+    return result
 
 
 def main():
@@ -469,9 +580,13 @@ def main():
                 os.fchmod(record.fileno(), 0o600); record.write(oci_registry.canonical(result).decode())
         print(oci_registry.canonical(result).decode())
         if result['kind'] == 'komizo.operation' and not result['ok']:
+            if failure(result):
+                print(failure(result) + '.', file=sys.stderr)
             raise SystemExit(1)
+    except HostRefusal as refused:
+        parser.exit(1, str(refused) + '.\n')
     except (KeyError, OSError, ValueError, TypeError):
-        proposed = proposed_operation(body) if 'body' in locals() and body['action'] in {'deploy', 'start', 'stop', 'restart', 'backup', 'remove'} else None
+        proposed = proposed_operation(body) if 'body' in locals() and body['action'] in MUTATIONS else None
         detail = ' Proposed operation ' + proposed + ' is not confirmed admitted.' if proposed else ''
         parser.exit(1, 'Komizo submission refused or outcome unknown; inspect before retrying.' + detail + '\n')
 

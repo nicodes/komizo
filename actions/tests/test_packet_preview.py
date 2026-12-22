@@ -156,6 +156,31 @@ class PacketPreviewTests(unittest.TestCase):
             self.assertEqual(packet_preview_effects.apply(plan, environment, submit=checked), receipt)
             self.assertEqual(submitted, [('inspect', 'current'), ('remove', digest)])
 
+    def test_failed_removal_names_the_host_reason_only_when_the_host_gave_one(self):
+        digest = 'sha256:' + '8' * 64
+        environment = dict(self.environment, KOMIZO_SSH_CONFIG='test')
+        plan = dict(self.select(), action='down')
+        live = {'kind': 'komizo.instance', 'version': 1, 'application': 'fixture', 'instance': 'pr-7',
+                'installed': {'release_digest': digest, 'desired_running': True, 'operation_id': 'a' * 32}}
+        failed = packet_preview_effects.submission.Receipt(
+            {'ok': False, 'phase': 'failed', 'release_digest': digest, 'operation_id': 'c' * 32})
+
+        def submit(config, body):
+            return live if body[0] == 'inspect' else failed
+
+        with patch.object(packet_preview_effects.submission, 'request',
+                          side_effect=lambda application, instance, action, values, **options:
+                          (action, options['release_digest'])):
+            with self.assertRaisesRegex(ValueError, '^Preview removal did not complete$'):
+                packet_preview_effects.apply(plan, environment, submit=submit)
+            failed.diagnostic = {'kind': 'komizo.diagnostic', 'version': 1, 'code': 'operation_failed',
+                                 'phase': 'installing', 'reason': 'capacity',
+                                 'facts': {'pool': 'disk', 'required_bytes': 9, 'available_bytes': 2}}
+            with self.assertRaisesRegex(ValueError, '^Preview removal did not complete; Operation ' + 'c' * 32
+                                        + r' failed in installing: capacity \(pool=disk, required_bytes=9, '
+                                        r'available_bytes=2\) \[code operation_failed\]$'):
+                packet_preview_effects.apply(plan, environment, submit=submit)
+
 
 if __name__ == '__main__':
     unittest.main()

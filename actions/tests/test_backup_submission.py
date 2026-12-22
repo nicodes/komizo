@@ -93,5 +93,22 @@ class CiphertextTransfer(unittest.TestCase):
             self.assertFalse((root / 'export').exists())
             self.assertFalse((root / 'first-deployment.json').exists())
 
+    def test_failed_backup_names_the_host_reason_only_when_the_host_gave_one(self):
+        inspection = {'kind': 'komizo.instance', 'version': 1, 'application': 'mailroom', 'instance': 'production',
+                      'installed': {'release_digest': 'sha256:'+'a'*64, 'desired_running': True, 'operation_id': 'c'*32}}
+        failed = submission.Receipt({'kind': 'komizo.operation', 'operation_id': 'd'*32, 'phase': 'failed', 'ok': False})
+        explained = {'kind': 'komizo.diagnostic', 'version': 1, 'operation_id': 'd'*32, 'phase': 'jobs',
+                     'code': 'operation_failed', 'reason': 'task_failed', 'facts': {'task': 'backup', 'exit_code': 2}}
+        for diagnostic, message in [(None, '^protected encrypted backup did not complete$'),
+                                    (explained, '^protected encrypted backup did not complete; Operation ' + 'd'*32
+                                     + r' failed in jobs: task_failed \(task=backup, exit_code=2\) \[code operation_failed\]$')]:
+            failed.diagnostic = diagnostic
+            with self.subTest(diagnostic=diagnostic), tempfile.TemporaryDirectory() as temporary, \
+                    patch.object(submission, 'request', return_value={}), \
+                    patch.object(submission, 'submit', side_effect=[inspection, failed]), \
+                    patch.object(backup, 'download') as download, self.assertRaisesRegex(ValueError, message):
+                backup.capture('mailroom', Path(temporary), {'KOMIZO_SSH_CONFIG': 'owned-config'})
+            download.assert_not_called()
+
 
 if __name__ == '__main__': unittest.main()
