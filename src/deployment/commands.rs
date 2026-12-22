@@ -47,6 +47,56 @@ fn read_document(path: &str, maximum: usize) -> Result<Vec<u8>> {
     Ok(body)
 }
 
+/// Decode an owner-supplied document, naming the field that does not fit.
+/// The path holds only object keys and array indexes; the reason never
+/// repeats a supplied value.
+fn typed<T: serde::de::DeserializeOwned>(value: serde_json::Value, document: &str) -> Result<T> {
+    serde_path_to_error::deserialize(value).map_err(|error| {
+        anyhow!(
+            "selected {document} has invalid schema or field types: field {}: {}",
+            error.path(),
+            schema_reason(&error.inner().to_string())
+        )
+    })
+}
+
+/// Keep serde's expectation and drop the rejected value it quotes.
+fn schema_reason(message: &str) -> String {
+    for kind in ["invalid type", "invalid value", "unknown variant"] {
+        if message.starts_with(kind) {
+            // The expectation follows the quoted value, so split at the last
+            // separator in case the value itself contains one.
+            return match message.rsplit_once(", expected ") {
+                Some((_, expected)) => format!("{kind}, expected {expected}"),
+                None => kind.into(),
+            };
+        }
+    }
+    if [
+        "missing field `",
+        "unknown field `",
+        "duplicate field `",
+        "invalid length ",
+    ]
+    .iter()
+    .any(|prefix| message.starts_with(prefix))
+    {
+        message.into()
+    } else {
+        "invalid content".into()
+    }
+}
+
+fn release(body: &[u8]) -> Result<ReleaseDocument> {
+    let document = read_release(body);
+    if let Err(error) = &document
+        && error.downcast_ref::<serde_json::Error>().is_some()
+    {
+        typed::<Release>(bounded_value(body, MAX_DOCUMENT_BYTES)?, "release")?;
+    }
+    document
+}
+
 fn policy(args: &[String], out: &mut dyn Write) -> Result<()> {
     ensure!(
         args.len() == 4 || (args.len() == 6 && args[4] == "--instance"),
@@ -68,15 +118,8 @@ fn policy(args: &[String], out: &mut dyn Write) -> Result<()> {
         &read_document(&args[2], MAX_DOCUMENT_BYTES)?,
         MAX_DOCUMENT_BYTES,
     )?;
-    let policy: Policy = serde_json::from_value(raw.clone())
-        .map_err(|_| anyhow!("selected policy has invalid schema or field types"))?;
-    let release = read_release(&read_document(&args[3], MAX_DOCUMENT_BYTES)?).map_err(|error| {
-        if error.downcast_ref::<serde_json::Error>().is_some() {
-            anyhow!("selected release has invalid schema or field types")
-        } else {
-            error
-        }
-    })?;
+    let policy: Policy = typed(raw.clone(), "policy")?;
+    let release = release(&read_document(&args[3], MAX_DOCUMENT_BYTES)?)?;
     policy.admit(&release.release, instance)?;
     serde_json::to_writer(
         &mut *out,
@@ -99,8 +142,7 @@ fn policy_set(args: &[String], out: &mut dyn Write) -> Result<()> {
             &read_document(path, MAX_DOCUMENT_BYTES)?,
             MAX_DOCUMENT_BYTES,
         )?;
-        let policy: Policy = serde_json::from_value(raw.clone())
-            .map_err(|_| anyhow!("selected policy has invalid schema or field types"))?;
+        let policy: Policy = typed(raw.clone(), "policy")?;
         policy.validate()?;
         summary.push(serde_json::json!({"application":policy.application,"policy_digest":document_digest(&canonical(&raw)?)}));
         policies.push(policy);
@@ -137,7 +179,10 @@ pub fn offline(args: &[String], out: &mut dyn Write) -> Result<()> {
             let application: Application = if args[2].ends_with(".toml") {
                 toml::from_str(std::str::from_utf8(&body)?)?
             } else {
-                serde_json::from_value(crate::strict::value(&body, MAX_DOCUMENT_BYTES)?)?
+                typed(
+                    crate::strict::value(&body, MAX_DOCUMENT_BYTES)?,
+                    "application",
+                )?
             };
             ensure!(
                 application.kind == "komizo.application"
@@ -150,7 +195,7 @@ pub fn offline(args: &[String], out: &mut dyn Write) -> Result<()> {
         }
         ("release", "validate") => {
             ensure!(args.len() == 3, "unexpected validation arguments");
-            let document = read_release(&body)?;
+            let document = release(&body)?;
             writeln!(
                 out,
                 "{{\"ok\":true,\"release_digest\":\"{}\"}}",
@@ -158,7 +203,7 @@ pub fn offline(args: &[String], out: &mut dyn Write) -> Result<()> {
             )?;
         }
         ("release", "render") => {
-            let document = read_release(&body)?;
+            let document = release(&body)?;
             let mut root = None;
             let mut upstreams = BTreeMap::new();
             let mut http = false;
@@ -173,10 +218,10 @@ pub fn offline(args: &[String], out: &mut dyn Write) -> Result<()> {
                             ensure!(root.is_none(), "duplicate assets root");
                             root = Some(value.clone());
                         } else {
-                            upstreams = serde_json::from_value(crate::strict::value(
-                                &read_document(value, 64 << 10)?,
-                                64 << 10,
-                            )?)?;
+                            upstreams = typed(
+                                crate::strict::value(&read_document(value, 64 << 10)?, 64 << 10)?,
+                                "upstreams",
+                            )?;
                         }
                         i += 2;
                     }
@@ -298,6 +343,98 @@ mod tests {
         fs::write(&args[2], b"{\"version\":1,\"version\":1}").unwrap();
         assert!(offline(&args, &mut output).is_err());
         assert!(output.is_empty());
+    }
+
+    #[test]
+    fn offline_schema_refusals_name_the_field_without_repeating_values() {
+        let (_directory, args, value) = selected();
+        let marker = "private-value-not-a-limit";
+        let refusal = |change: &dyn Fn(&mut Value)| {
+            let mut changed = value.clone();
+            change(&mut changed);
+            fs::write(&args[2], serde_json::to_vec(&changed).unwrap()).unwrap();
+            let mut output = Vec::new();
+            let error = offline(&args, &mut output).unwrap_err().to_string();
+            assert!(output.is_empty());
+            let check = vec!["policy".into(), "check".into(), args[2].clone()];
+            assert_eq!(offline(&check, &mut output).unwrap_err().to_string(), error);
+            assert!(!error.contains(marker), "{error}");
+            error
+        };
+        assert_eq!(
+            refusal(&|policy| policy["limits"]["pids"] = json!(marker)),
+            "selected policy has invalid schema or field types: field limits.pids: invalid type, expected u32"
+        );
+        assert_eq!(
+            refusal(&|policy| policy["limits"]["swap"] = json!(marker)),
+            "selected policy has invalid schema or field types: field limits.swap: unknown field `swap`, expected one of `memory_bytes`, `memory_swap_bytes`, `milli_cpus`, `pids`"
+        );
+        assert_eq!(
+            refusal(&|policy| {
+                policy["limits"].as_object_mut().unwrap().remove("pids");
+            }),
+            "selected policy has invalid schema or field types: field limits: missing field `pids`"
+        );
+        let unknown = refusal(&|policy| policy["authority"]["kind"] = json!(marker));
+        assert!(
+            unknown.starts_with(
+                "selected policy has invalid schema or field types: field authority.kind: unknown variant, expected "
+            ),
+            "{unknown}"
+        );
+        let indexed = refusal(&|policy| policy["hostnames"][1] = json!(7));
+        assert!(
+            indexed.contains("field hostnames[1]: invalid type, expected "),
+            "{indexed}"
+        );
+
+        fs::write(&args[2], serde_json::to_vec(&value).unwrap()).unwrap();
+        let mut release: Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/deployment/release.json"
+        ))
+        .unwrap();
+        release["source"]["revision"] = json!(7);
+        fs::write(&args[3], serde_json::to_vec(&release).unwrap()).unwrap();
+        let expected = "selected release has invalid schema or field types: field source.revision: invalid type, expected a string";
+        let mut output = Vec::new();
+        assert_eq!(
+            offline(&args, &mut output).unwrap_err().to_string(),
+            expected
+        );
+        let validate = vec!["release".into(), "validate".into(), args[3].clone()];
+        assert_eq!(
+            offline(&validate, &mut output).unwrap_err().to_string(),
+            expected
+        );
+        fs::write(&args[3], b"{").unwrap();
+        assert!(
+            !offline(&args, &mut output)
+                .unwrap_err()
+                .to_string()
+                .contains("schema")
+        );
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn schema_reasons_keep_expectations_and_drop_quoted_values() {
+        assert_eq!(
+            schema_reason("invalid type: string \"a, expected b\", expected u64"),
+            "invalid type, expected u64"
+        );
+        assert_eq!(
+            schema_reason("invalid value: integer `7`, expected a digest"),
+            "invalid value, expected a digest"
+        );
+        assert_eq!(
+            schema_reason("unknown variant `private`, there are no variants"),
+            "unknown variant"
+        );
+        assert_eq!(
+            schema_reason("missing field `kind`"),
+            "missing field `kind`"
+        );
+        assert_eq!(schema_reason("private custom message"), "invalid content");
     }
 
     #[test]
