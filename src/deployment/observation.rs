@@ -430,6 +430,17 @@ pub(crate) fn redact(
     Ok(text)
 }
 
+/// Redact one captured stream; `truncated_prefix` marks a discarded front
+/// that may begin inside a secret value.
+pub(crate) fn redact_capture(
+    installed: &Installed,
+    document: &ReleaseDocument,
+    text: &str,
+    truncated_prefix: bool,
+) -> Result<String> {
+    redact_all(installed, document, text, truncated_prefix)
+}
+
 const LOG_BYTES: usize = 256 << 10;
 const LOG_LINES: usize = 200;
 

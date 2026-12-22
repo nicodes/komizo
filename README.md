@@ -31,6 +31,8 @@ komizo start --host server.example --application mailroom
 komizo restart --host server.example --application mailroom
 komizo backup --host server.example --application mailroom
 komizo logs --host server.example --application mailroom --service migrate
+komizo operations --host server.example --application mailroom --failed
+komizo operation show OPERATION_ID --host server.example
 komizo ui --host server.example
 ```
 
@@ -43,6 +45,10 @@ komizo request --host server.example --file request.json
 ```
 
 Request files can contain credentials. Keep them private. Requests travel over SSH stdin; secrets and bearer proofs are never command arguments.
+
+`operations` lists the host's operations as a `komizo.operations` document, newest admission first and at most 200, including failed first deploys and previews that `status` does not show. `--unresolved` selects operations that are still running or await owner reconciliation; `--failed` selects operations that ended without success. `operation show` prints one operation's record, admission, failure, protected task evidence, retention records and reconciliation as a `komizo.operation-evidence` document. Both are read-only and take no locks. As root on the host, `komizo-box operations` and `komizo-box operation show OPERATION_ID` print the same documents.
+
+When a protected task such as a backup program or preview preparation exits unsuccessfully, the host keeps its exit status and the last 16 KiB of its standard error in a root-only journal file. Before the file is written, the text is redacted against the instance's installed secret values. Redaction is best effort: it cannot catch values that are not installed secrets, such as credentials the program derives, encodes or receives elsewhere. If an installed secret cannot be read and verified, the text is withheld. A task with no installed instance has nothing to redact against. This evidence appears only in `operation show` and never in receipts or workflow output.
 
 ## Prepare the host
 

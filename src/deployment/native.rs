@@ -808,11 +808,35 @@ pub fn task_run(operation_id: &str, kind: &str) -> Result<()> {
     let mut input = tempfile::tempfile()?;
     input.write_all(&request)?;
     input.seek(SeekFrom::Start(0))?;
-    let status = std::process::Command::new(&intent.program)
+    let mut command = std::process::Command::new(&intent.program);
+    command
         .env_clear()
         .envs(&intent.environment)
-        .stdin(std::process::Stdio::from(input))
-        .status()?;
+        .stdin(std::process::Stdio::from(input));
+    let (mut child, stderr) = super::evidence::spawn(&mut command)?;
+    drop(command);
+    let status = child.wait()?;
+    if !status.success() {
+        // Evidence is best effort and never changes the task outcome. The
+        // armed kernel deadline still bounds this wait; leave it a margin so
+        // the diagnostic can be written before expiry.
+        let left = Duration::from_nanos(
+            intent
+                .deadline_monotonic_ns
+                .saturating_sub(task_lifetime::monotonic_ns().unwrap_or(u64::MAX)),
+        );
+        let wait = super::evidence::EOF_WAIT.min(left.saturating_sub(Duration::from_millis(500)));
+        let capture = stderr.map(|tail| tail.sample(wait));
+        let _ = super::evidence::record(
+            &store,
+            &intent.application,
+            &intent.instance,
+            operation_id,
+            kind,
+            status,
+            capture.as_ref(),
+        );
+    }
     ensure!(
         status.success(),
         "protected task program did not complete successfully"

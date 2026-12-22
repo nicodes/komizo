@@ -420,7 +420,7 @@ impl Store {
         digests.sort();
         Ok(digests)
     }
-    fn reconciled(&self, id: &str, operation: &Operation) -> Result<bool> {
+    pub(crate) fn reconciled(&self, id: &str, operation: &Operation) -> Result<bool> {
         let path = self.root.join("reconciliations").join(format!("{id}.json"));
         if !path.try_exists()? {
             return Ok(false);

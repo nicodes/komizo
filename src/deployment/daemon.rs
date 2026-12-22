@@ -2,7 +2,7 @@
 use super::{
     authority, bootstrap, commands,
     controller::{self, Coordinator},
-    native, observation, proxy,
+    evidence, native, observation, proxy,
     store::Store,
     transport,
     validation::name,
@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-pub const USAGE: &str = "komizo-box -- native Komizo host\n\n  komizo-box install --authorized-keys /absolute/owner/public-keys\n  komizo-box daemon\n  komizo-box submit\n  komizo-box status\n  komizo-box proxy-guard\n  komizo-box publish-ssh-host-keys\n  komizo-box guard|health|resource --application APP --instance INST --service SVC\n  komizo-box expire\n  komizo-box gc [--dry-run]\n  komizo-box release validate|render FILE [render flags]\n  komizo-box application validate FILE\n  komizo-box policy validate POLICY RELEASE [--instance INST]\n  komizo-box policy check POLICY...\n  komizo-box version\n";
+pub const USAGE: &str = "komizo-box -- native Komizo host\n\n  komizo-box install --authorized-keys /absolute/owner/public-keys\n  komizo-box daemon\n  komizo-box submit\n  komizo-box status\n  komizo-box operation show OPERATION_ID\n  komizo-box operations [--application APP] [--unresolved|--failed]\n  komizo-box proxy-guard\n  komizo-box publish-ssh-host-keys\n  komizo-box guard|health|resource --application APP --instance INST --service SVC\n  komizo-box expire\n  komizo-box gc [--dry-run]\n  komizo-box release validate|render FILE [render flags]\n  komizo-box application validate FILE\n  komizo-box policy validate POLICY RELEASE [--instance INST]\n  komizo-box policy check POLICY...\n  komizo-box version\n";
 
 fn scope(args: &[String]) -> Result<(&str, &str, &str)> {
     ensure!(
@@ -177,6 +177,21 @@ pub fn run(args: &[String], input: &mut dyn Read, output: &mut dyn Write) -> Res
                     Ok(())
                 }
             }
+        }
+        "operation" => {
+            ensure!(
+                flags.len() == 2 && flags[0] == "show",
+                "operation requires show and its exact operation identity"
+            );
+            serde_json::to_writer(&mut *output, &evidence::show(&flags[1])?)?;
+            output.write_all(b"\n")?;
+            Ok(())
+        }
+        "operations" => {
+            let (application, selection) = evidence::selection(flags)?;
+            serde_json::to_writer(&mut *output, &evidence::list(application, selection)?)?;
+            output.write_all(b"\n")?;
+            Ok(())
         }
         "gc" => {
             ensure!(
