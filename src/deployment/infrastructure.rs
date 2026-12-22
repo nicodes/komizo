@@ -710,7 +710,7 @@ pub fn active(role: Role) -> Result<bool> {
     Ok(supervisor_pid(role)?.is_some())
 }
 
-fn parent(pid: u32) -> Result<u32> {
+pub(crate) fn parent(pid: u32) -> Result<u32> {
     let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
     let rows = status
         .lines()
