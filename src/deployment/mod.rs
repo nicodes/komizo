@@ -9,6 +9,21 @@ pub mod bootstrap;
 pub mod capacity;
 pub mod cgroups;
 pub mod commands;
+#[cfg(target_os = "linux")]
+mod conntrack;
+/// The host is Linux; the client only has to compile elsewhere.
+#[cfg(not(target_os = "linux"))]
+mod conntrack {
+    use anyhow::{Result, anyhow};
+    use std::{collections::BTreeSet, net::SocketAddrV4, time::Instant};
+
+    pub(super) fn probe(_: Instant) -> Result<()> {
+        Err(anyhow!("connection tracking requires the Linux host"))
+    }
+    pub(super) fn forget(_: &BTreeSet<SocketAddrV4>, _: Instant) -> Result<usize> {
+        Err(anyhow!("connection tracking requires the Linux host"))
+    }
+}
 pub mod controller;
 pub mod daemon;
 pub mod data;
@@ -30,6 +45,7 @@ pub mod store;
 pub mod system;
 pub mod tls;
 pub mod transport;
+pub mod udp;
 pub mod units;
 pub mod validation;
 mod workload_guard;

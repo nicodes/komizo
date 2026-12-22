@@ -12,6 +12,7 @@ export type Maintenance = {
   stuck_reason?: string | null; restarts?: number[]; epoch?: string | null;
 };
 export type Service = {container_id?: string | null; state?: string | null; health?: string | null; resources?: Resources; maintenance?: Maintenance | null};
+export type UdpMapping = {service: string; container_port: number; public_port: number; public_addresses: string[]};
 export type Instance = {
   application: string; instance: string; release_digest: string; desired_running: boolean; removed?: boolean;
   operation_id: string; expires_at?: number | null;
@@ -20,7 +21,7 @@ export type Instance = {
   actions?: Partial<Record<ActionName, {release_digest: string}>>;
   services: Record<string, Service>; log_targets?: string[]; operations?: Operation[]; unresolved_operations?: Operation[];
   resources?: Resources | null; secret_generations?: Record<string, string>;
-  routes?: {host: string; path: string}[]; volumes?: string[];
+  routes?: {host: string; path: string}[]; volumes?: string[]; udp?: Record<string, UdpMapping>;
 };
 export type HostStatus = {
   kind: "komizo.status"; version: 1; observed_at?: string;

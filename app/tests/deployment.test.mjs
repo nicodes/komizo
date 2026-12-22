@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {actionable, deploymentStatus, operationID, propose, resourceNumber} from '../src/lib/deployment.ts';
+import {actionable, deploymentStatus, operationID, propose, resourceNumber, udpEndpoints} from '../src/lib/deployment.ts';
 
 const installed='sha256:'+'a'.repeat(64), prepared='sha256:'+'d'.repeat(64);
 const instance={application:'mailroom',instance:'production',release_digest:installed,
@@ -50,4 +50,14 @@ test('removed previews do not expose start or backup as stopped-owner actions', 
   assert.equal(deploymentStatus(removed),'Removed');
   for(const action of ['start','stop','restart','backup'])assert.equal(actionable(removed,action),false);
   await assert.rejects(propose(removed,'start'),/Refresh and inspect/);
+});
+
+test('public UDP mappings show one endpoint for each address', () => {
+  const mapping={service:'api',container_port:7000,public_port:24100,public_addresses:['203.0.113.10']};
+  assert.deepEqual(udpEndpoints({realtime:mapping}),[{name:'realtime',endpoint:'203.0.113.10:24100 -> api:7000'}]);
+  assert.deepEqual(udpEndpoints({realtime:{...mapping,public_addresses:['2001:db8::10']}}),
+    [{name:'realtime',endpoint:'[2001:db8::10]:24100 -> api:7000'}]);
+  assert.deepEqual(udpEndpoints({realtime:{...mapping,public_addresses:['203.0.113.10','2001:db8::10']}}).map(value=>value.endpoint),
+    ['203.0.113.10:24100 -> api:7000','[2001:db8::10]:24100 -> api:7000']);
+  assert.deepEqual(udpEndpoints(instance.udp),[]);
 });

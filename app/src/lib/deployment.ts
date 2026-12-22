@@ -1,4 +1,4 @@
-import type {ActionName, ActionRequest, Instance, Operation} from "./types";
+import type {ActionName, ActionRequest, Instance, Operation, UdpMapping} from "./types";
 
 export function currentOperation(instance: Instance): Operation | undefined {
   return [...(instance.operations ?? []), ...(instance.unresolved_operations ?? [])].find(operation =>
@@ -28,6 +28,10 @@ export async function propose(instance: Instance, action: ActionName): Promise<{
   const nonce = crypto.randomUUID().replaceAll("-", "");
   const request = {application: instance.application, instance: instance.instance, action, release_digest: release, nonce};
   return {request, operation_id: await operationID(instance.application, instance.instance, nonce)};
+}
+export function udpEndpoints(udp?: Record<string, UdpMapping>): {name: string; endpoint: string}[] {
+  return Object.entries(udp ?? {}).flatMap(([name, mapping]) => mapping.public_addresses.map(address => ({name,
+    endpoint: `${address.includes(":") ? `[${address}]` : address}:${mapping.public_port} -> ${mapping.service}:${mapping.container_port}`})));
 }
 export function resourceNumber(resources: Record<string, unknown> | null | undefined, ...names: string[]): number | undefined {
   for (const name of names) {

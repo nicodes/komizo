@@ -248,6 +248,16 @@ fn cleanup_identity(actual: &Value, expected: &Value) -> Result<String> {
     Ok(id.to_owned())
 }
 
+/// `stopped` is an ended payload whose network was not cleaned up yet.
+fn network_released(value: &Value) -> bool {
+    let state = &value["State"];
+    state["Running"] == false
+        && state["Paused"] == false
+        && state["Pid"] == 0
+        && ["exited", "created", "configured"]
+            .iter()
+            .any(|status| state["Status"] == *status)
+}
 fn cleanup_signal_needed(value: &Value) -> Result<bool> {
     use super::workload_guard::{NativeStatus, native_status};
     super::workload_guard::same_execution(value, value)?;
@@ -545,6 +555,28 @@ impl Engine {
     }
     pub fn run(&self, arguments: &[&str]) -> Result<Vec<u8>> {
         Ok(checked_output(self.capture(arguments)?)?.stdout)
+    }
+    /// Have the engine drop the port mapping of a container whose payload has
+    /// ended. Its monitor normally does so, but may be killed first. `cleanup`
+    /// succeeds without effect while the engine still believes the container
+    /// runs, so only the state afterwards counts, never a command's status.
+    pub fn release_network(&self, id: &str) -> Result<()> {
+        ensure!(
+            hex(id, 64),
+            "network release requires an exact owned container ID"
+        );
+        let released =
+            || -> Result<bool> { Ok(network_released(&self.inspection("container", id)?)) };
+        let _ = self.capture(&["container", "cleanup", "--", id]);
+        if released()? {
+            return Ok(());
+        }
+        let _ = self.capture(&["stop", "--time", "0", "--", id]);
+        ensure!(
+            released()?,
+            "ended container still holds its published ports"
+        );
+        Ok(())
     }
     pub fn health(&self, id: &str) -> Result<()> {
         ensure!(
@@ -974,6 +1006,7 @@ fn container_metadata_from(
 #[cfg(test)]
 mod host_tests {
     use super::*;
+    use serde_json::json;
     #[test]
     fn a_failed_inspection_followed_by_an_uncertain_existence_is_no_reading() {
         let (record, _) = metadata_fixture();
@@ -1435,6 +1468,26 @@ mod host_tests {
             assert!(health_probe_status(status).is_err());
         }
     }
+    #[test]
+    fn only_a_cleaned_up_container_has_released_its_ports() {
+        let state = |status: &str, running: bool, pid: u32| {
+            network_released(
+                &json!({"State":{"Status":status,"Running":running,"Paused":false,"Pid":pid}}),
+            )
+        };
+        assert!(state("exited", false, 0) && state("created", false, 0));
+        assert!(!state("stopped", false, 0));
+        assert!(!state("running", true, 41));
+        assert!(!state("exited", false, 41));
+        assert!(!network_released(&json!({})));
+        let error = Engine {
+            deadline: Instant::now(),
+        }
+        .release_network("mailroom")
+        .unwrap_err();
+        assert!(error.to_string().contains("exact owned container ID"));
+    }
+
     #[test]
     fn scoped_start_refuses_names_and_delegated_branches_before_execution() {
         let engine = Engine {

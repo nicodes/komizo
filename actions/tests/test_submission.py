@@ -91,6 +91,35 @@ class FixedSubmission(unittest.TestCase):
             with self.subTest(installed=candidate), self.assertRaises(ValueError):
                 submission.receipt(registry.canonical(inspection | {'installed': candidate}), body)
 
+    def test_inspection_accepts_only_the_exact_public_udp_mapping_shape(self):
+        body = {'action': 'inspect', 'release_digest': 'current', 'application': 'mailroom', 'instance': 'production'}
+        mapping = {'service': 'api', 'container_port': 7000, 'public_port': 24100, 'public_addresses': ['203.0.113.10']}
+
+        def inspection(udp):
+            return {'kind': 'komizo.instance', 'version': 1, 'application': 'mailroom', 'instance': 'production',
+                    'installed': {'release_digest': 'sha256:'+'a'*64, 'desired_running': True,
+                                  'operation_id': 'b'*32, 'udp': udp}}
+
+        for accepted in [{'realtime': mapping},
+                         {'r' + 'a'*30: mapping | {'public_addresses': ['203.0.113.10', '198.51.100.7']}},
+                         {'entry-' + str(number): mapping for number in range(16)}]:
+            with self.subTest(accepted=accepted):
+                self.assertEqual(submission.receipt(registry.canonical(inspection(accepted)), body), inspection(accepted))
+        refused = [None, {}, [], 'realtime', {'realtime': None}, {'realtime': {}},
+                   {'entry-' + str(number): mapping for number in range(17)},
+                   {'Realtime': mapping}, {'1st': mapping}, {'r' + 'a'*31: mapping}, {'realtime\n': mapping},
+                   {'realtime': mapping | {'protocol': 'udp'}}]
+        refused += [{'realtime': {key: value for key, value in mapping.items() if key != missing}} for missing in mapping]
+        refused += [{'realtime': mapping | change} for change in [
+            {'service': 'Api'}, {'service': None}, {'service': ''},
+            *[{key: value} for key in ['container_port', 'public_port'] for value in [1023, 65536, True, '7000', 7000.0, None]],
+            *[{'public_addresses': value} for value in [
+                [], None, '203.0.113.10', ['203.0.113.10']*2, ['203.0.113.' + str(n) for n in range(5)], ['203.0.113.010'],
+                ['203.0.113'], ['2001:db8::10'], ['example.test'], ['203.0.113.10 '], [3405803786], [True], [None]]]]]
+        for udp in refused:
+            with self.subTest(refused=udp), self.assertRaisesRegex(ValueError, 'invalid installed state'):
+                submission.receipt(registry.canonical(inspection(udp)), body)
+
     def test_ssh_uses_fixed_command_stdin_private_config_and_never_retries(self):
         body = self.request(); calls = []
         def execute(arguments, **options):

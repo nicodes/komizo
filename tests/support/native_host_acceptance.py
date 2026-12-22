@@ -200,7 +200,7 @@ def capacity():
         'limits':{'memory_bytes':physical-512*MiB,'memory_swap_bytes':physical-512*MiB,'milli_cpus':cpus-250,'pids':1024},
         'production':limits(768,1000,256),'previews':limits(256,500,128),
         'control':infrastructure(256,96,500,256),'proxy':infrastructure(256,64,500,128),
-        'infrastructure_reserve_bytes':192*MiB,'startup_memory_bytes':128*MiB,'disk_reserve_bytes':512*MiB,'max_instances':8}
+        'infrastructure_reserve_bytes':192*MiB,'startup_memory_bytes':128*MiB,'disk_reserve_bytes':512*MiB,'max_instances':12}
 
 
 def policy():
@@ -554,7 +554,7 @@ def fixture_failure_observation(selected, deadline):
 def evidence():
     deadline=time.monotonic()+12  # Existing SSH observer cap is 15s, not a fresh budget per CID.
     files={}
-    for pattern in ['capacity-observation.json','readiness-*.json','proxy-active-*.caddy','proxy-refresh-observation.json','shared-dns.json','postgres-wrapper.json','postgres-diagnostic.json','postgres-initial.json','apparmor-boundary.json','deadline-observation.json','interrupted-deadline-observation.json','log-observation.json','task-deadline.json','task-helper-cleanup.json','task-start-observation.json','resource-stress.json']:
+    for pattern in ['capacity-observation.json','readiness-*.json','proxy-active-*.caddy','proxy-refresh-observation.json','shared-dns.json','postgres-wrapper.json','postgres-diagnostic.json','postgres-initial.json','apparmor-boundary.json','deadline-observation.json','interrupted-deadline-observation.json','log-observation.json','task-deadline.json','task-helper-cleanup.json','task-start-observation.json','resource-stress.json','udp-observation.json']:
         for path in list(ROOT.glob(pattern))[:16]:
             if path.is_file() and not path.is_symlink() and path.stat().st_size<=65536:files[path.name]=path.read_text()
     operations=[]

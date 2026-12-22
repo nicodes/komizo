@@ -247,6 +247,7 @@ fn container(value: &Container, job: bool, workload: &Workload) -> Result<()> {
                 .all(|n| workload.networks.contains_key(n) && networks.insert(n)),
         "unknown or duplicate network"
     );
+    super::udp::container(value, job, workload)?;
     if let Some(h) = &value.health {
         arguments(&h.command)?;
         ensure!(
@@ -405,6 +406,7 @@ impl Workload {
         for value in self.jobs.values() {
             container(value, true, self)?;
         }
+        super::udp::workload(self)?;
         dependency_order(self)?;
         for asset in self.assets.values() {
             ensure!(name(&asset.artifact), "invalid static artifact name");
@@ -926,6 +928,7 @@ impl Policy {
                 "backup policy must declare the required data services"
             );
         }
+        // UDP grants are checked where they are used, never at load.
         Ok(())
     }
     pub fn admit(&self, release: &Release, instance: &str) -> Result<()> {
@@ -951,6 +954,7 @@ impl Policy {
         } else {
             (&self.limits, &self.secrets)
         };
+        super::udp::admit(self, release, preview)?;
         for artifact in release.artifacts.values() {
             let repository = artifact.reference().split('@').next().unwrap();
             ensure!(

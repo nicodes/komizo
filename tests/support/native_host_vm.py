@@ -21,11 +21,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / 'tests/fixtures/native_host'
+# Guest ports of the public UDP scenario: production, then the preview pool.
+UDP_PORTS = (24100, 24200, 24201)
 
 
 def run(argv, *, timeout=60, **options):
@@ -337,6 +340,111 @@ def port():
         return listener.getsockname()[1]
 
 
+def udp_ports():
+    # Hold every selection until all are made, so no two forwards coincide.
+    listeners = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in UDP_PORTS]
+    try:
+        for listener in listeners: listener.bind(('127.0.0.1', 0))
+        return {guest: listener.getsockname()[1] for guest, listener in zip(UDP_PORTS, listeners)}
+    finally:
+        for listener in listeners: listener.close()
+
+
+def user_network(ssh_port, udp):
+    return ('user,id=net0,hostfwd=tcp:127.0.0.1:' + str(ssh_port) + '-:22'
+        + ''.join(',hostfwd=udp:127.0.0.1:' + str(host) + '-:' + str(guest) for guest, host in udp.items()))
+
+
+def udp_echo(udp, request):
+    """Send one requested payload from outside the guest until it is answered."""
+    if set(request) != {'port', 'payload', 'seconds'} or request['port'] not in udp or not 0 < request['seconds'] <= 60:
+        raise ValueError('guest requested an unknown external datagram')
+    deadline = time.monotonic() + request['seconds']
+    while (remaining := deadline - time.monotonic()) > 0:
+        # A fresh source port makes every attempt a new unsolicited flow.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.connect(('127.0.0.1', udp[request['port']]))
+            client.settimeout(min(.5, remaining))
+            try:
+                client.send(request['payload'].encode())
+                return {'reply': client.recv(2048).decode(errors='replace')}
+            except TimeoutError: pass
+            except ConnectionRefusedError: time.sleep(min(.1, remaining))
+    return {'reply': None}
+
+
+class UdpStream:
+    """One socket that sends one datagram per second without ever pausing."""
+    def __init__(self, port):
+        self.client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.client.connect(('127.0.0.1', port))
+        self.name = 'stream-' + secrets.token_hex(4) + '-'
+        self.sent = 0
+        self.replies = {}
+        self.changed = threading.Condition()
+        self.stopping = threading.Event()
+        self.worker = threading.Thread(target=self.run, daemon=True)
+        self.worker.start()
+
+    def run(self):
+        due = time.monotonic()
+        while not self.stopping.is_set():
+            with self.changed:
+                number = self.sent
+                self.sent += 1
+            try: self.client.send((self.name + str(number)).encode())
+            except ConnectionRefusedError: pass
+            due += 1
+            while (remaining := due - time.monotonic()) > 0 and not self.stopping.is_set():
+                self.client.settimeout(min(.2, remaining))
+                try: text = self.client.recv(2048).decode(errors='replace')
+                except (TimeoutError, ConnectionRefusedError): continue
+                suffix = text.rpartition(self.name)[2]
+                if self.name in text and suffix.isdecimal():
+                    with self.changed:
+                        self.replies[int(suffix)] = text
+                        self.changed.notify_all()
+
+    def answer(self, seconds):
+        """The first reply to a datagram that is sent after this call."""
+        with self.changed:
+            first = self.sent
+            self.changed.wait_for(lambda: any(number >= first for number in self.replies), timeout=seconds)
+            numbers = [number for number in self.replies if number >= first]
+            return self.replies[min(numbers)] if numbers else None
+
+    def close(self):
+        self.stopping.set()
+        self.worker.join(timeout=5)
+        self.client.close()
+
+
+class External:
+    """Answer the guest's bounded requests for traffic from outside it."""
+    def __init__(self, udp):
+        self.udp = udp
+        self.stream = None
+
+    def __call__(self, request):
+        if 'stream' not in request:
+            return udp_echo(self.udp, request)
+        action = request['stream']
+        if action == 'start' and set(request) == {'stream', 'port'} and self.stream is None and request['port'] in self.udp:
+            self.stream = UdpStream(self.udp[request['port']])
+            return {'started': True}
+        if action == 'answer' and set(request) == {'stream', 'seconds'} and self.stream and 0 < request['seconds'] <= 60:
+            return {'reply': self.stream.answer(request['seconds'])}
+        if action == 'stop' and set(request) == {'stream'} and self.stream:
+            self.close()
+            return {'stopped': True}
+        raise ValueError('guest requested an unknown external stream')
+
+    def close(self):
+        if self.stream is not None:
+            self.stream.close()
+            self.stream = None
+
+
 class OwnedDirectory:
     """The evidence records cleanup of this guest, never shared host objects."""
     def __init__(self,output):self.output=output;self.process=None
@@ -382,6 +490,25 @@ class Guest:
         arguments = self.arguments.copy()
         arguments[arguments.index('-p')] = '-P'
         run(['scp', '-q', *arguments, 'root@127.0.0.1:' + source, str(target)], timeout=120)
+
+    def converse(self, command, answer, *, timeout):
+        """Run one guest command that asks this side for bounded observations."""
+        process = subprocess.Popen(['ssh', *self.arguments, 'root@127.0.0.1', command],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+        timer = threading.Timer(timeout, process.kill)
+        timer.start()
+        try:
+            while line := process.stdout.readline(4097):
+                if len(line) > 4096: raise ValueError('guest request exceeded its bound')
+                process.stdin.write(json.dumps(answer(json.loads(line))) + '\n')
+                process.stdin.flush()
+            if process.wait(timeout=5): raise ValueError('interactive guest acceptance failed: ' + command)
+        finally:
+            timer.cancel()
+            if process.poll() is None: process.kill(); process.wait(timeout=5)
+            process.stdout.close()
+            try: process.stdin.close()
+            except BrokenPipeError: pass
 
     def ready(self, process, deadline, *, evidence=None):
         observation = {'state': 'no authenticated SSH response'}
@@ -774,6 +901,7 @@ def main():
         overlay = directory / 'guest.qcow2'
         run(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b', str(base), str(overlay), '16G'])
         ssh_port = port()
+        udp = udp_ports() if args.profile == 'functional' else {}
         guest = Guest(directory, owner, host.with_suffix('.pub'), ssh_port)
         console = args.output / 'console.log'
         with console.open('wb') as log:
@@ -783,7 +911,7 @@ def main():
                 '-machine', 'q35,accel=kvm', '-cpu', 'host', '-m', '1024' if args.profile=='bounded' else '2048', '-smp', '1' if args.profile=='bounded' else '2',
                 '-drive', 'file=' + str(overlay) + ',if=virtio,format=qcow2',
                 '-drive', 'file=' + str(seed) + ',if=virtio,format=raw,readonly=on',
-                '-netdev', 'user,id=net0,hostfwd=tcp:127.0.0.1:' + str(ssh_port) + '-:22',
+                '-netdev', user_network(ssh_port, udp),
                 '-device', 'virtio-net-pci,netdev=net0', '-serial', 'stdio', '-monitor', 'none',
                 '-device', 'virtio-rng-pci'], stdout=log, stderr=log, start_new_session=True,preexec_fn=lambda:parent_lifetime(owner_pid))
             disposable.process=process
@@ -841,6 +969,7 @@ def main():
                 guest.copy(ROOT / 'tests/support/native_host_backup.py', '/root/native-host/fixture_backup.py')
                 guest.copy(ROOT / 'tests/support/native_host_postgres.py', '/root/native-host/fixture_postgres.py')
                 guest.copy(ROOT / 'tests/support/native_host_preview.py', '/root/native-host/fixture_preview.py')
+                guest.copy(ROOT / 'tests/support/native_host_udp.py', '/root/native-host/fixture_udp.py')
                 guest.copy(ROOT / 'tests/support/native_host_performance.py','/root/native-host/fixture_performance.py')
                 guest.copy(FIXTURES / 'baseline.json', '/root/native-host/baseline.json')
                 print('Running native bootstrap and authority boundaries',flush=True)
@@ -857,6 +986,12 @@ def main():
                     measured,onboarding=performance(guest,directory,args.cli.absolute(),setup_seconds)
                     (args.output/'performance.json').write_text(json.dumps(measured,sort_keys=True)+'\n')
                     (args.output/'onboarding.json').write_text(json.dumps(onboarding,sort_keys=True)+'\n')
+                def public_udp(stage):
+                    print('Running public UDP ' + stage + ' with datagrams from outside the guest',flush=True)
+                    external = External(udp)
+                    try: guest.converse('python3 /root/native-host/fixture_udp.py ' + stage, external, timeout=600)
+                    finally: external.close()
+                if args.profile=='functional':public_udp('scenario')
                 before = guest.command('cat /proc/sys/kernel/random/boot_id', capture_output=True).stdout.strip()
                 print('Rebooting the real guest with the artifact registry offline',flush=True)
                 guest.command('reboot', timeout=15, check=False)
@@ -865,6 +1000,7 @@ def main():
                 after = guest.command('cat /proc/sys/kernel/random/boot_id', capture_output=True).stdout.strip()
                 if not before or before == after:
                     raise ValueError('native host acceptance did not observe a real guest reboot')
+                if args.profile=='functional':public_udp('boot')
                 guest.command('python3 /root/native-host/acceptance.py verify-reboot', timeout=180)
                 guest.command('python3 /root/native-host/acceptance.py verify-ssh-discovery', timeout=30)
                 result = guest.command('cat /root/native-host/report.json', capture_output=True).stdout

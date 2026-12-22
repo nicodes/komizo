@@ -59,6 +59,7 @@ pub struct Bindings<'a> {
     pub environment_files: &'a BTreeMap<String, String>,
     pub secrets: &'a BTreeMap<String, String>,
     pub ingress: Option<&'a str>,
+    pub udp: &'a BTreeMap<String, UdpBinding>,
 }
 
 /// The same finite native argv contract drives jobs and protected service configuration.
@@ -138,6 +139,9 @@ pub fn options(
     }
     for (key, val) in &value.environment {
         args.extend(["--env".into(), format!("{key}={val}")]);
+    }
+    if matches!(kind, super::cgroups::WorkloadKind::Service) {
+        args.extend(super::udp::options(service, value, bindings.udp)?);
     }
     for alias in &value.environment_files {
         let path = bindings

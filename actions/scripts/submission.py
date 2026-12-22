@@ -2,6 +2,7 @@
 """Submit an app-scoped request through the fixed private SSH transport."""
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ import release_packet
 MAX_REQUEST = 4 << 20
 ACTIONS = {'deploy', 'start', 'stop', 'restart', 'inspect', 'backup', 'export', 'remove'}
 NONCE = re.compile(r'[a-f0-9]{32}\Z')
+UDP_NAME = re.compile(r'[a-z][a-z0-9-]{0,30}\Z')
 # The native controller returns these phases; only operation inspection may
 # observe work in progress. A stopped or removed instance does not report ready.
 IN_PROGRESS = {'admitted', 'staging', 'jobs', 'installing', 'activating', 'readiness'}
@@ -185,6 +187,28 @@ def request(application, instance, action, environment, *, descriptor=None, rele
     return body
 
 
+def udp_mappings(value):
+    """The host reports an instance's public UDP ports only when it has any."""
+    def port(number):
+        return type(number) is int and 1024 <= number <= 65535
+
+    def address(text):
+        try:
+            return isinstance(text, str) and str(ipaddress.IPv4Address(text)) == text
+        except ValueError:
+            return False
+
+    return (isinstance(value, dict) and 1 <= len(value) <= 16
+            and all(UDP_NAME.fullmatch(name) and isinstance(mapping, dict)
+                    and set(mapping) == {'service', 'container_port', 'public_port', 'public_addresses'}
+                    and isinstance(mapping['service'], str) and release_packet.NAME.fullmatch(mapping['service'])
+                    and port(mapping['container_port']) and port(mapping['public_port'])
+                    and isinstance(mapping['public_addresses'], list) and 1 <= len(mapping['public_addresses']) <= 4
+                    and all(address(entry) for entry in mapping['public_addresses'])
+                    and len(set(mapping['public_addresses'])) == len(mapping['public_addresses'])
+                    for name, mapping in value.items()))
+
+
 def receipt(raw, submitted):
     if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_REQUEST:
         raise ValueError('submission outcome is unknown; inspect the durable operation before retrying')
@@ -204,7 +228,8 @@ def receipt(raw, submitted):
             raise ValueError('instance inspection returned an invalid identity')
         installed = value['installed']
         if installed is not None and (not isinstance(installed, dict)
-                or set(installed) != {'release_digest', 'desired_running', 'operation_id'}
+                or set(installed) - {'udp'} != {'release_digest', 'desired_running', 'operation_id'}
+                or 'udp' in installed and not udp_mappings(installed['udp'])
                 or not isinstance(installed['release_digest'], str) or not oci_registry.DIGEST.fullmatch(installed['release_digest'])
                 or type(installed['desired_running']) is not bool
                 or not isinstance(installed['operation_id'], str) or not NONCE.fullmatch(installed['operation_id'])):

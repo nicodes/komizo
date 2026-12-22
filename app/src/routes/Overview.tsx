@@ -38,7 +38,7 @@ export default function Overview() {
       </Section>
       <Section title="Applications"><Show when={value().status.instances.length === 0}><Dim>No accepted application instances.</Dim></Show>
         <For each={value().status.instances}>{instance => <a class="flex justify-between gap-3 rounded-lg border border-edge p-3" href={`/app/${encodeURIComponent(instance.application)}/${encodeURIComponent(instance.instance)}`}>
-          <span><span class="text-ink font-semibold">{instance.application}</span><Dim>{instance.instance} · {instance.source?.revision.slice(0, 12) ?? instance.release_digest.slice(7, 19)}</Dim></span>
+          <span><span class="text-ink font-semibold">{instance.application}</span><Dim>{instance.instance} · {instance.source?.revision.slice(0, 12) ?? instance.release_digest.slice(7, 19)}{instance.udp ? " · UDP" : ""}</Dim></span>
           <Badge word={deploymentStatus(instance)}/>
         </a>}</For>
       </Section>

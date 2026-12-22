@@ -35,6 +35,10 @@ REQUIRED_STEPS={
     'source_bound_authenticated_snapshot',
     'protected_task_absolute_deadline','protected_task_survives_controller_death','protected_task_descendant_deadline','protected_task_native_helper_deadline','protected_task_preserves_shared_control_helper',
     'application_pid_stress','application_memory_stress','other_application_survives_stress',
+    'udp_ungranted_refused','udp_external_echo','udp_owner_allowance_exact','udp_owner_firewall_preserved','udp_variables_scoped','udp_owner_projection',
+    'udp_preview_ports_isolated','udp_preview_pool_refused','udp_preview_release_exact','udp_lifecycle_mapping','udp_redeploy_keeps_port','udp_reboot_restores_running_only',
+    'udp_sender_preserved','udp_continuous_sender_recovers','udp_stopped_port_unreached',
+    'udp_revoked_grant_refused','udp_prepared_start_keeps_port','udp_failed_start_unmapped',
     'registry_offline_reboot','stopped_reboot_no_replay','uncertain_job_reboot_no_replay','real_reboot',
 }
 

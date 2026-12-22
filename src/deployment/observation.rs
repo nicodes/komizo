@@ -173,6 +173,7 @@ fn guard_with(application: &str, instance: &str, service: &str, dependencies: bo
     );
     let document = store.release(&installed.release_digest)?;
     policy.admit(&document.release, instance)?;
+    super::udp::authorize(&policy, &document.release, &installed, Some(service))?;
     super::data::require(
         &store,
         &installed,

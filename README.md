@@ -1,10 +1,10 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 773ffaa0ef3c753c0ef46a6c795990d553ffd61bb77f7f9ec85ae7832deae6d1 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 53df85f206451c0d93a0a27d3ffe98f1176ee31f7e33f5053688dc907fdf5a93 -->
 
 # komizo
 
 Komizo installs immutable application releases on an Alpine Linux host using rootful Podman, OpenRC and cgroup v2. Applications declare services, one-shot jobs, static assets, private networks, retained volumes, routes and readiness. Protected host policy grants artifact, resource, hostname and secret authority.
 
-A host Caddy service serves installed static files and routes to private application addresses. Static applications require no application containers. Container services publish no host ports. Workload processes use the numeric identities and capabilities declared by their application.
+A host Caddy service serves installed static files and routes to private application addresses. Static applications require no application containers. Container services publish no host ports, except one [public UDP port](#public-udp-ports) that an application declares and host policy grants. Workload processes use the numeric identities and capabilities declared by their application.
 
 ## Install the owner client
 
@@ -56,6 +56,8 @@ komizo-box install --authorized-keys /absolute/path/submission-public-keys
 
 Bootstrap verifies the Caddy executable and provenance receipt, manages fixed OpenRC infrastructure services and creates the restricted `komizo-submit` account and independent unprivileged `komizo-proxy` account. Individual applications do not receive host SSH accounts. GitHub application/action authorization is checked independently inside the protected controller; possession of a submission key grants no application authority.
 
+Komizo does not edit the host firewall. If an application uses a public UDP port, [allow it in the forward path](#allow-the-traffic-through-the-owners-firewall).
+
 To enable SSH host key discovery for CI, add `"ssh_host_keys": {"hostname": "server.example", "port": 22}` to `/etc/komizo/proxy.json`. Assign that hostname to the host's public ingress and reserve it for the platform. Caddy manages TLS and serves the public key document at `https://server.example/.well-known/komizo-ssh-host-keys`. Bootstrap publishes the document from the system `sshd` configuration. When enabling discovery on an installed host or after reloading `sshd` with rotated keys, run `komizo-box publish-ssh-host-keys` as root and verify a fresh HTTPS fetch and strict SSH connection before relying on discovery.
 
 Policy types and finite constraints are defined in [the deployment model](src/deployment/model.rs) and [validation](src/deployment/validation.rs). Protected policy, state and secret files remain private. Installed public assets use a separate readable, immutable serving cache.
@@ -75,7 +77,7 @@ komizo-box policy validate policy.json release.json --instance production
 
 Rendering prints the native Caddy configuration. Use `--http` for a local HTTP fixture, and `--upstreams FILE` to supply the service upstream map when rendering proxy routes.
 
-Policy validation reads only the explicitly supplied local documents. It checks the workload against host grants and limits without reading secret files or changing the host.
+Policy validation reads only the explicitly supplied local documents. It checks the workload against host grants and limits without reading secret files or changing the host. `komizo-box policy check POLICY...` checks a host's policy files together; see [public UDP ports](#grant-the-port-on-the-host).
 
 ### Plan, build, and verify a packet
 
@@ -183,6 +185,162 @@ jobs:
 
 Clone the repository and run `mise run setup` and `mise run test` to exercise the workflows' scripts and actions under `actions/`. Their unit tests run with the rest of the `test:unit` task.
 
+## Public UDP ports
+
+HTTP reaches an application only through Caddy. A service that needs datagrams from the internet can also declare one public UDP port. The application names the port its process binds. Root-owned host policy decides which public port, on which public address, the instance gets. Applications without a UDP entry are unchanged, including their release digests.
+
+### Declare a UDP port
+
+```toml
+[workload.networks.app]
+
+[workload.networks.private]
+internal = true
+
+[workload.services.api]
+artifact = "api"
+networks = ["app", "private"]
+
+[workload.services.api.udp.realtime]
+container_port = 7000
+```
+
+This excerpt shows only the fields that matter here; the service keeps its other settings.
+
+- An application declares at most one UDP entry, on one service. Jobs cannot declare one.
+- The entry name matches `[a-z][a-z0-9-]{0,30}`.
+- `container_port` is a single port from 1024 to 65535. The process binds it on the container's network interface, not only on loopback.
+- The service is attached to exactly one network that is not internal. It can also use any number of internal networks.
+- The application cannot choose the public port. It is not part of the release.
+- In an application with a UDP entry, no container may set an environment variable whose name starts with `KOMIZO_UDP_`.
+
+### Grant the port on the host
+
+The owner adds the grant to the application's root-owned policy file. Production and previews have separate grants:
+
+```json
+{
+  "udp": {
+    "public_addresses": ["203.0.113.10"],
+    "ports": [24100]
+  },
+  "previews": {
+    "udp": {
+      "public_addresses": ["203.0.113.10"],
+      "port_range": [24200, 24299],
+      "max_ports_per_preview": 1
+    }
+  }
+}
+```
+
+These are the members to add; the rest of the policy stays as it is.
+
+| Field | Rule |
+| --- | --- |
+| `public_addresses` | One to four distinct IPv4 addresses, each assigned on the host itself. IPv6 addresses are refused in this version. |
+| `ports` | One to sixteen distinct ports from 1024 to 65535. |
+| `port_range` | Lowest and highest port of the preview pool, from 1024 to 65535 and at most 4096 ports wide. |
+| `max_ports_per_preview` | One to sixteen. One is enough, because an application declares one entry. |
+
+Two rules apply across all policies on a host. A production port belongs to one application, and no production port lies inside any preview range. Preview ranges of different applications may overlap or be identical; they form one shared pool.
+
+Check the complete set of policy files before installing a change:
+
+```sh
+komizo-box policy check mailroom.json website.json
+```
+
+The command reads only the files you name. It validates each policy, then the rules across them, and prints one JSON line:
+
+```json
+{"kind":"komizo.policy-set-validation","version":1,"ok":true,"policies":[{"application":"mailroom","policy_digest":"sha256:..."},{"application":"website","policy_digest":"sha256:..."}]}
+```
+
+A problem exits nonzero with the reason. The host repeats these checks before it deploys, starts or restarts an application that has a UDP grant, and refuses if any policy file on the host cannot be read or is invalid. A mistake in an application's own UDP grant refuses these actions, even for a release without a UDP entry. It never blocks stop, removal, preview expiry, recovery, status, inspect or `secret-set`.
+
+Choose ports outside the host's ephemeral range, which is 32768 to 60999 by default on Linux, or list them in `net.ipv4.ip_local_reserved_ports`. Otherwise an unrelated process can already be using the port.
+
+### What the service receives
+
+Komizo sets three variables in the declaring service only. The entry name is in upper case with `-` replaced by `_`:
+
+| Variable | Example |
+| --- | --- |
+| `KOMIZO_UDP_REALTIME_CONTAINER_PORT` | `7000` |
+| `KOMIZO_UDP_REALTIME_PUBLIC_PORT` | `24100` |
+| `KOMIZO_UDP_REALTIME_PUBLIC_ADDRESSES` | `203.0.113.10` (comma-separated if there are several) |
+
+The service sees each sender's real source address and port. Its replies leave from the public address and public port that the sender used. Komizo does not rate-limit or probe the port: readiness stays on HTTP, and the application handles unwanted senders.
+
+### Allow the traffic through the owner's firewall
+
+Komizo never edits the owner's firewall. The packet's destination is translated before filtering, so the host forwards it to the container's network. Allow it in the forward path; an input rule has no effect. With nftables, put this rule in the owner's forward chain, before its drop:
+
+```text
+ct state established,related accept
+iifname "eth0" meta l4proto udp ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 24100 accept
+```
+
+Replace `eth0` with the host's public interface. The rule matches the public address and port, so it does not depend on the container's address or port. The `established,related` rule lets replies out. For the preview pool, use the range:
+
+```text
+iifname "eth0" meta l4proto udp ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 24200-24299 accept
+```
+
+Host acceptance tests this nftables form. No equivalent for another firewall tool has been tested.
+
+### Lifecycle
+
+- **Allocation.** Production gets the lowest port in its grant. A preview gets the lowest free port in its pool. Each public port belongs to at most one instance on the host.
+- **Redeploy.** The new container gets the same port while the grant still includes it. A changed grant takes effect at the next deploy.
+- **Stop.** The mapping goes away and the reservation stays. Datagrams to the port reach no container.
+- **Start and restart.** The mapping returns with the same port. Both keep the same container, unless Start activates a prepared release. A redeploy replaces the container.
+- **Reboot.** Mappings return only for instances that were running. A deliberately stopped instance stays stopped.
+- **Removal and expiry.** The mapping goes away and the port is free for another instance.
+
+Datagrams sent while the service is down are lost. Komizo clears the kernel's tracked connections for the port when a mapping goes away and again when it returns. A client that keeps sending is therefore answered by the new container without changing its source port. A start fails if Komizo cannot clear those connections.
+
+`komizo inspect` and `komizo status` show the port an instance holds, and the owner UI lists it under **Public UDP** as `203.0.113.10:24100 -> api:7000`. In `inspect` it is part of `installed`:
+
+```json
+{"udp": {"realtime": {"service": "api", "container_port": 7000, "public_port": 24100, "public_addresses": ["203.0.113.10"]}}}
+```
+
+A stopped instance still shows the port it holds. The entry does not prove that the port can be reached from the internet; test that from outside the host.
+
+### Add or drop a port
+
+Before you declare a port, upgrade the host and move the application's workflows to the delivery actions from the release that introduced UDP ports, or a later one. Older actions reject the new `udp` member in the inspect response.
+
+To drop a port, first deploy the release without the UDP entry, then remove the grant. If the grant goes first, the host refuses to start or restart the installed release, also after a crash or a reboot. Restore the grant until the release without the entry is running.
+
+### Refusals
+
+| Message | What to do |
+| --- | --- |
+| `only one UDP entry is supported per application` | Keep one entry. |
+| `UDP entry names must match [a-z][a-z0-9-]{0,30}` | Rename the entry. |
+| `jobs cannot declare UDP ports` | Move the entry to a service. |
+| `UDP service requires a network that is not internal` | Attach the service to one network that is not internal. |
+| `UDP service must join only one network that is not internal` | Mark the service's other networks `internal = true`, or detach it from them. |
+| `UDP container port must be between 1024 and 65535` | Use an unprivileged port. |
+| `environment names starting with KOMIZO_UDP_ are reserved` | Rename the variable. |
+| `release declares a UDP port that host policy does not grant` | Add the `udp` grant to the policy. |
+| `release declares a UDP port that preview policy does not grant` | Add the `udp` grant under `previews`. |
+| `UDP grants support only IPv4 public addresses` | Remove the IPv6 address. |
+| `UDP grants require one to four distinct canonical public addresses` | List real public IPv4 addresses, each once and without a port or prefix. |
+| `production UDP port lies inside this policy's preview range` | Move the port or the range. |
+| `production UDP port 24100 is granted to both mailroom and website` | Give each application its own port. |
+| `production UDP port 24250 of mailroom lies inside the preview range of website` | Move the port or the range. |
+| `UDP grants require every host policy to be readable and valid` | Run `policy check` on each file to find the invalid one. |
+| `recorded UDP port or address is no longer granted by policy` | Restore the previous grant, or redeploy the instance to use the new one. A stopped production instance with volumes needs the previous grant until its next start completes. |
+| `current policy no longer admits the installed release, whose data services must start for the backup before it is replaced` | Restore the previous grant until this start completes, then change it. The cause follows the message. |
+| `granted UDP port is held by another instance` | Remove the instance that still holds it, or redeploy that instance under its new grant. |
+| `host preview UDP port pool is exhausted; remove a preview first` | Remove a preview or widen the range. |
+| `UDP ports require the host kernel's connection tracking interface` | Enable connection tracking with netlink support in the host kernel. |
+
+This version has no TCP publishing, port ranges for a service, or IPv6. A host whose public address exists only at its provider's NAT is not supported.
 
 ## State, secrets and recovery
 

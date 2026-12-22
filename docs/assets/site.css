@@ -458,6 +458,54 @@ kbd { padding: .13em .35em; border: 1px solid var(--line); border-radius: .25rem
   clip-path: inset(50%);
 }
 
+/* Guides, tables and the generated API reference. Additive: new selectors only. */
+.table-wrap { overflow-x: auto; margin: 1.22rem 0; border: 1px solid var(--line); border-radius: .65rem; background: var(--panel); }
+.table-wrap table { width: 100%; border-collapse: collapse; font-size: .93rem; }
+.table-wrap th, .table-wrap td { padding: .62rem .85rem; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; color: var(--muted); }
+.table-wrap th { color: var(--text); background: var(--raised); font-weight: 650; white-space: nowrap; }
+.table-wrap tr:last-child td { border-bottom: 0; }
+.table-wrap td code, .table-wrap th code { color: var(--text); background: var(--raised); border-radius: .2em; padding: .1em .25em; font-size: .92em; overflow-wrap: normal; }
+.article.rich li code, .article.rich dd code { color: var(--text); background: var(--raised); border-radius: .2em; padding: .1em .25em; font-size: .92em; }
+.article.rich ul, .article.rich ol { max-width: 75ch; padding-left: 1.3rem; color: var(--muted); }
+.article.rich li + li { margin-top: .4rem; }
+.article.rich > section > h3 { font-size: clamp(1.2rem, 1.8vw, 1.45rem); letter-spacing: -.02em; margin: 2rem 0 .7rem; }
+.guide-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: 1rem; margin: 1.4rem 0; }
+.guide-cards a { display: block; padding: 1rem 1.1rem; border: 1px solid var(--line); border-radius: .65rem; background: var(--panel); color: var(--text); text-decoration: none; }
+.guide-cards a:hover { border-color: var(--mint); }
+.guide-cards strong { display: block; margin-bottom: .3rem; }
+.guide-cards span { color: var(--muted); font-size: .92rem; }
+.feature-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1rem 1.4rem; margin: 1.6rem 0; padding: 0; list-style: none; }
+.feature-grid li { margin: 0; padding: 1rem 1.1rem; border: 1px solid var(--line); border-radius: .65rem; background: var(--panel); color: var(--muted); }
+.feature-grid li + li { margin-top: 0; }
+.feature-grid strong { display: block; color: var(--text); margin-bottom: .25rem; }
+.home-section { padding-block: 3rem; border-top: 1px solid var(--line); }
+.home-section h2 { margin-bottom: .8rem; font-size: clamp(1.7rem, 3vw, 2.28rem); letter-spacing: -.044em; }
+.home-section > p { max-width: 70ch; color: var(--muted); }
+.api-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem .8rem; margin: 1.2rem 0; }
+.api-filter label { font-weight: 650; }
+.api-filter input { flex: 1 1 16rem; max-width: 26rem; padding: .55rem .75rem; border: 1px solid var(--line); border-radius: .45rem; color: var(--text); background: var(--panel); font: .93rem var(--mono); }
+.api-filter input:focus-visible { outline-offset: 2px; }
+#api-count { color: var(--muted); font-size: .9rem; }
+.api-module > h3 { margin-bottom: .3rem; }
+.api-file { margin-bottom: 1rem; font-size: .9rem; }
+.api-item { padding: 1rem 0; border-top: 1px solid var(--line); }
+.api-item h4 { display: flex; flex-wrap: wrap; align-items: baseline; gap: .15rem .6rem; margin: 0 0 .5rem; font-size: 1.05rem; }
+.api-item h4 a { color: var(--text); text-decoration: none; }
+.api-item h4 a:hover { color: var(--mint); }
+.api-kind, .api-ns { color: var(--muted); font: .78rem var(--mono); }
+.api-kind { color: var(--lavender); }
+.api-sig { overflow-x: auto; margin: 0 0 .6rem; padding: .65rem .85rem; border: 1px solid var(--line); border-radius: .45rem; background: var(--panel); font: .86rem/1.6 var(--mono); }
+.api-sig code { overflow-wrap: normal; white-space: pre; }
+.api-sig a { color: var(--gold); }
+.api-item p { margin-top: .5rem; }
+.api-source { font-size: .85rem; }
+.api-fields { margin-top: .6rem; color: var(--muted); }
+.api-fields summary { cursor: pointer; font-size: .9rem; }
+.api-fields pre { overflow-x: auto; margin-top: .5rem; padding: .65rem .85rem; border: 1px solid var(--line); border-radius: .45rem; background: var(--panel); font: .84rem/1.55 var(--mono); }
+.api-group > p { margin-bottom: 1.4rem; }
+.api-group + .api-group, .api-module + .api-module { margin-top: 2.5rem; }
+.on-page a[aria-current="page"] { color: var(--mint); }
+
 @media (min-width: 801px) {
   .on-page nav {
     max-height: calc(100dvh - var(--masthead-height) - var(--masthead-border-width) - var(--docs-top-gap) - 1rem);

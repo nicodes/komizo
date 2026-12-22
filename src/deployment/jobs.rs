@@ -616,6 +616,7 @@ fn run_with(
         environment_files: &environment_files,
         secrets: &secrets,
         ingress: None,
+        udp: &installed.resources.udp,
     };
     let mut arguments = vec![
         "create".to_owned(),

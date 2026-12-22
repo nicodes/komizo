@@ -1,7 +1,7 @@
 import type {RouteProps} from "@solidjs/router";
 import {createMemo, createSignal, For, isPending, Loading, Show} from "solid-js";
 import {readLogs, readOperation, readStatus, runAction} from "@/lib/api";
-import {actionable, deploymentStatus, propose, resourceNumber} from "@/lib/deployment";
+import {actionable, deploymentStatus, propose, resourceNumber, udpEndpoints} from "@/lib/deployment";
 import {formatBytes} from "@/lib/format";
 import type {ActionName, ActionRequest, Instance, Operation} from "@/lib/types";
 import {Badge, Dim, Row, Section} from "@/components";
@@ -85,6 +85,7 @@ function InstanceDetail(props: {scope: {application: string; instance: string}})
         <For each={Object.entries(value().services)}>{([name, current]) => <Row label={name}><Badge word={current.health || current.state || "unavailable"}/><span>{formatBytes(resourceNumber(current.resources, "memory_current_bytes", "memory_current"))}</span></Row>}</For>
       </Section>
       <Section title="Routes"><Show when={(value().routes?.length ?? 0) === 0}><Dim>No route observation is available.</Dim></Show><For each={value().routes}>{route => <Dim>{route.host}{route.path}</Dim>}</For></Section>
+      <Show when={udpEndpoints(value().udp).length > 0}><Section title="Public UDP"><For each={udpEndpoints(value().udp)}>{mapping => <Row label={`UDP ${mapping.name}`}><span class="break-all font-mono text-xs">{mapping.endpoint}</span></Row>}</For></Section></Show>
       <Section title="Operation history"><Show when={(value().operations?.length ?? 0) === 0}><Dim>No retained operation observations are available.</Dim></Show><For each={value().operations}>{operation => <Row label={operation.operation_id.slice(0, 12)}><Badge word={operation.phase}/></Row>}</For></Section>
       <Section title="Logs"><div class="flex gap-2"><select class="rounded border border-edge bg-bg p-2 text-ink" value={service()} onChange={event => setService(event.currentTarget.value)}><option value="">select service or job</option><For each={value().log_targets ?? Object.keys(value().services)}>{name => <option value={name}>{name}</option>}</For></select><button type="button" class="text-accent text-sm" disabled={!service()} onClick={() => void showLogs()}>read logs</button></div><Show when={logs()}><pre class="overflow-auto max-h-96 whitespace-pre-wrap break-words text-xs text-ink">{logs()}</pre></Show></Section>
     </>}</Show>

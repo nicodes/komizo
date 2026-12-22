@@ -171,10 +171,11 @@ impl Installed {
                         && self.expires_at.is_none()
                         && self.resources.containers.is_empty()
                         && self.resources.networks.is_empty()
-                        && self.resources.volumes.is_empty())),
+                        && self.resources.volumes.is_empty()
+                        && self.resources.udp.is_empty())),
             "invalid installed or removed instance state"
         );
-        Ok(())
+        super::udp::validate_bindings(&self.resources.udp)
     }
 }
 
@@ -184,6 +185,17 @@ pub struct Resources {
     pub containers: BTreeMap<String, ContainerRecord>,
     pub networks: BTreeMap<String, ObjectRecord>,
     pub volumes: BTreeMap<String, ObjectRecord>,
+    /// Published UDP ports by logical entry name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub udp: BTreeMap<String, UdpBinding>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpBinding {
+    pub service: String,
+    pub container_port: u16,
+    pub host_port: u16,
+    pub public_addresses: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,6 +1,7 @@
 """Prove the preview source and authority remain exact across protected stages."""
 from copy import deepcopy
 from pathlib import Path
+import json
 import sys
 import unittest
 from unittest.mock import patch
@@ -139,6 +140,20 @@ class PacketPreviewTests(unittest.TestCase):
                 return live if body[0] == 'inspect' else receipt
 
             self.assertEqual(packet_preview_effects.apply(plan, environment, submit=submit), receipt)
+            self.assertEqual(submitted, [('inspect', 'current'), ('remove', digest)])
+
+            # The real receipt check also admits an instance with a public UDP port.
+            live['installed']['udp'] = {'realtime': {'service': 'api', 'container_port': 7000, 'public_port': 24200,
+                                                     'public_addresses': ['203.0.113.10']}}
+            submitted.clear()
+
+            def checked(config, body):
+                if body[0] != 'inspect':
+                    return submit(config, body)
+                return packet_preview_effects.submission.receipt(json.dumps(submit(config, body)).encode(), {
+                    'action': 'inspect', 'release_digest': body[1], 'application': 'fixture', 'instance': 'pr-7'})
+
+            self.assertEqual(packet_preview_effects.apply(plan, environment, submit=checked), receipt)
             self.assertEqual(submitted, [('inspect', 'current'), ('remove', digest)])
 
 
