@@ -449,6 +449,33 @@ def deploy(document,*,seconds=180):
     return body,result
 
 
+def small_disk_staging(document):
+    """Deploy a small image while less than the policy-sized staging allowance is free."""
+    app=document['application'];state=Path('/var/lib/komizo')
+    reserve=json.loads(Path('/etc/komizo/capacity.json').read_text())['disk_reserve_bytes']
+    limit=json.loads(Path('/etc/komizo/apps/'+app+'.json').read_text())['max_image_bytes']
+    policy_sized=reserve+2*limit+MiB
+    filler=Path('/var/lib/komizo-staging-filler')
+    def free():
+        stat=os.statvfs(state);return stat.f_bavail*stat.f_frsize
+    descriptor=os.open(filler,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)
+    try:
+        if os.fstat(descriptor).st_dev!=os.stat(state).st_dev:raise ValueError('staging filler is on another filesystem')
+        # Leave the reserve plus one image bound free: below the policy-sized
+        # allowance, far above what a small image writes.
+        target=reserve+limit
+        if free()<=target:raise ValueError('test disk has no room above the staging target')
+        os.posix_fallocate(descriptor,0,free()-target);os.fsync(descriptor)
+        available=free()
+        if not reserve+limit//2<available<policy_sized-limit//2:
+            raise ValueError('staging filler did not place free space below the policy-sized allowance')
+        body,result=deploy(document)
+    finally:
+        os.close(descriptor);filler.unlink()
+    if not result.get('ok'):raise ValueError('small image did not stage below the policy-sized allowance: '+json.dumps(result))
+    return body,result
+
+
 def setup_registry():
     hosts='127.0.0.1 registry.fixture.test staticbox.localhost mailroom.localhost livebox.localhost badjob.localhost hungjob.localhost deadline.localhost unsafe.localhost warmup.localhost\n'
     with Path('/etc/hosts').open('a') as stream:stream.write(hosts)
@@ -954,7 +981,7 @@ def prepare():
     forged=fetch('mailroom',ready['release_digest'],'/cgi-bin/who',headers={'X-Forwarded-For':'203.0.113.29'})
     if b'203.0.113.29' in forged:raise ValueError('untrusted forwarded client IP reached the application')
     if submit(mutation).get('kind')!='komizo.error' or count('mailroom')!=1:raise ValueError('accepted mutation replay executed again')
-    _,live=deploy(release('livebox','a'*40,dynamic=True,graph=False))
+    _,live=small_disk_staging(release('livebox','a'*40,dynamic=True,graph=False))
     if not live.get('ok'):raise ValueError('independent supervised service did not activate')
     cross_network_refused('livebox','mailroom','db',8080)
     cross_network_refused('mailroom','livebox','api',8080)
@@ -988,7 +1015,8 @@ def prepare():
         'stopped_candidate_no_jobs':'passed','application_kernel_limits':'passed',
         'application_uid_capabilities':'passed','application_read_only_root':'passed','no_published_application_ports':'passed',
         'cross_application_tcp_refused':'passed','same_network_tcp_allowed':'passed','installed_asset_proxy_uid_read':'passed',
-        'installed_asset_proxy_uid_write_refused':'passed','removed_asset_cache_cold_start':'passed'})
+        'installed_asset_proxy_uid_write_refused':'passed','removed_asset_cache_cold_start':'passed',
+        'small_image_below_policy_sized_disk_allowance':'passed'})
     apparmor_boundary('livebox',report)
     write(ROOT/'report.json',report)
     import fixture_postgres
