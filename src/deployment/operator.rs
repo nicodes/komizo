@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "komizo -- native owner client\n\n  komizo packet plan MANIFEST OUTPUT [--preview-instance pr-N]\n  komizo packet build MANIFEST OUTPUT [--preview-instance pr-N] [--format json]\n  komizo packet verify DIRECTORY SOURCE [--format json]\n  komizo application validate FILE\n  komizo release validate FILE\n  komizo release render FILE --assets-root DIR [--upstreams FILE] [--http]\n  komizo status --host HOST [--identity PATH]\n  komizo inspect|start|stop|restart|backup --host HOST --application APP [--instance production]\n  komizo logs --host HOST --application APP --service SERVICE_OR_JOB\n  komizo ui --host HOST [--port PORT]\n  komizo request --host HOST --file REQUEST.json\n  komizo capabilities\n  komizo version\n\nSSH uses the owner's root identity and strict known-host verification.\n";
+pub const USAGE: &str = "komizo -- native owner client\n\n  komizo packet plan MANIFEST OUTPUT [--preview-instance pr-N]\n  komizo packet build MANIFEST OUTPUT [--preview-instance pr-N] [--format json]\n  komizo packet verify DIRECTORY SOURCE [--format json]\n  komizo application validate FILE\n  komizo release validate FILE\n  komizo release render FILE --assets-root DIR [--upstreams FILE] [--http]\n  komizo status --host HOST [--identity PATH]\n  komizo inspect|start|stop|restart|backup --host HOST --application APP [--instance production]\n  komizo logs --host HOST --application APP --service SERVICE_OR_JOB\n  komizo operations --host HOST [--application APP] [--unresolved|--failed]\n  komizo operation show OPERATION_ID --host HOST [--stderr]\n  komizo ui --host HOST [--port PORT]\n  komizo request --host HOST --file REQUEST.json\n  komizo capabilities\n  komizo version\n\nSSH uses the owner's root identity and strict known-host verification.\n";
 
 fn options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
     ensure!(
@@ -50,16 +50,18 @@ fn exchange(
         "owner host must be a literal hostname or address"
     );
     ensure!(
-        ["komizo-box submit", "komizo-box status"].contains(&command) || {
-            let words = command.split(' ').collect::<Vec<_>>();
-            words.len() == 8
-                && words[0..3] == ["komizo-box", "logs", "--application"]
-                && words[4] == "--instance"
-                && words[6] == "--service"
-                && [words[3], words[5], words[7]]
-                    .iter()
-                    .all(|value| name(value))
-        },
+        ["komizo-box submit", "komizo-box status"].contains(&command)
+            || evidence_transport(command)
+            || {
+                let words = command.split(' ').collect::<Vec<_>>();
+                words.len() == 8
+                    && words[0..3] == ["komizo-box", "logs", "--application"]
+                    && words[4] == "--instance"
+                    && words[6] == "--service"
+                    && [words[3], words[5], words[7]]
+                        .iter()
+                        .all(|value| name(value))
+            },
         "invalid fixed owner transport operation"
     );
     let mut process = Command::new("ssh");
@@ -102,6 +104,83 @@ fn request(application: &str, instance: &str, action: &str, release: &str) -> Re
         json!({"kind":"komizo.request","version":1,"authority":"owner","application":application,"instance":instance,"action":action,"release_digest":release,"nonce":store::identity()?,"issued_at":now,"expires_at":now+120,"timeout_seconds":1500}),
     )
 }
+/// Fixed read-only evidence commands; every word is a checked identity.
+fn evidence_transport(command: &str) -> bool {
+    let words = command.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    match words.as_slice() {
+        [program, mode, rest @ ..] if program == "komizo-box" && mode == "operation" => {
+            super::evidence::show_arguments(rest).is_ok()
+        }
+        [program, mode, rest @ ..] if program == "komizo-box" && mode == "operations" => {
+            super::evidence::selection(rest).is_ok()
+        }
+        _ => false,
+    }
+}
+/// The fixed host command for an owner evidence request, and the SSH
+/// options that remain.
+fn evidence_command(action: &str, flags: &[String]) -> Result<(String, Vec<String>)> {
+    let flag = |flag: &String| ["--unresolved", "--failed", "--stderr"].contains(&flag.as_str());
+    let (switches, pairs): (Vec<String>, Vec<String>) = flags.iter().cloned().partition(flag);
+    let mut words = if action == "operation" {
+        ensure!(
+            pairs.len() >= 2 && pairs[0] == "show",
+            "operation requires show and an exact operation identity"
+        );
+        let mut words = vec!["show".to_owned(), pairs[1].clone()];
+        words.extend(switches);
+        super::evidence::show_arguments(&words)?;
+        words
+    } else {
+        let options = options(&pairs)?;
+        let mut words = Vec::new();
+        if let Some(application) = options.get("--application") {
+            words.extend(["--application".to_owned(), (*application).to_owned()]);
+        }
+        words.extend(switches);
+        super::evidence::selection(&words)?;
+        words
+    };
+    let rest = if action == "operation" {
+        pairs[2..].to_vec()
+    } else {
+        pairs
+            .chunks(2)
+            .filter(|pair| pair[0] != "--application")
+            .flatten()
+            .cloned()
+            .collect()
+    };
+    words.insert(0, action.to_owned());
+    words.insert(0, "komizo-box".to_owned());
+    Ok((words.join(" "), rest))
+}
+type Exchange<'a> = &'a mut dyn FnMut(&str, Option<&str>, &str) -> Result<Vec<u8>>;
+fn evidence(
+    action: &str,
+    flags: &[String],
+    output: &mut dyn Write,
+    transport: Exchange<'_>,
+) -> Result<()> {
+    let (command, rest) = evidence_command(action, flags)?;
+    let options = options(&rest)?;
+    ensure!(
+        options
+            .keys()
+            .all(|key| ["--host", "--identity"].contains(key)),
+        "invalid operation evidence options"
+    );
+    let host = *options
+        .get("--host")
+        .ok_or_else(|| anyhow!("owner host is required"))?;
+    let result = transport(host, options.get("--identity").copied(), &command)?;
+    output.write_all(&result)?;
+    ensure!(
+        bounded_value(&result, MAX_DOCUMENT_BYTES)?["kind"] != "komizo.error",
+        "host did not return operation evidence"
+    );
+    Ok(())
+}
 pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
     let Some((action, flags)) = args.split_first() else {
         return Err(anyhow!("owner command required"));
@@ -122,6 +201,11 @@ pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
         )?;
         output.write_all(b"\n")?;
         return Ok(());
+    }
+    if ["operation", "operations"].contains(&action.as_str()) {
+        return evidence(action, flags, output, &mut |host, identity, command| {
+            exchange(host, identity, command, None)
+        });
     }
     ensure!(
         [
@@ -575,6 +659,162 @@ mod tests {
             assert!(run(&args(&values), &mut Vec::new()).is_err());
         }
         assert!(exchange("example.invalid", None, "komizo-box status; id", None).is_err());
+    }
+    #[test]
+    fn evidence_commands_cross_only_their_fixed_checked_transport() {
+        let id = "a".repeat(32);
+        for command in [
+            format!("komizo-box operation show {id}"),
+            format!("komizo-box operation show {id} --stderr"),
+            "komizo-box operations".into(),
+            "komizo-box operations --failed".into(),
+            "komizo-box operations --application mailroom --unresolved".into(),
+        ] {
+            assert!(evidence_transport(&command), "{command}");
+        }
+        for command in [
+            "komizo-box operation show bad".to_owned(),
+            format!("komizo-box operation show {id} extra"),
+            format!("komizo-box operation show {id} --stderr --stderr"),
+            "komizo-box operations --stderr".into(),
+            "komizo-box operations --failed --unresolved".into(),
+            "komizo-box operations --application ../host".into(),
+            "komizo-box operations --application mailroom;id".into(),
+            "komizo-box operations  --failed".into(),
+        ] {
+            assert!(!evidence_transport(&command), "{command}");
+        }
+        for values in [
+            vec!["operation", "show", "bad", "--host", "example.invalid"],
+            vec!["operation", "list", &id, "--host", "example.invalid"],
+            vec![
+                "operation",
+                "show",
+                &id,
+                "--host",
+                "example.invalid",
+                "--application",
+                "mailroom",
+            ],
+            vec!["operation", "show", &id],
+            vec![
+                "operations",
+                "--host",
+                "example.invalid",
+                "--failed",
+                "--unresolved",
+            ],
+            vec![
+                "operations",
+                "--host",
+                "example.invalid",
+                "--service",
+                "api",
+            ],
+            vec![
+                "operations",
+                "--host",
+                "example.invalid",
+                "--application",
+                "../x",
+            ],
+            vec!["operations", "--failed"],
+        ] {
+            assert!(run(&args(&values), &mut Vec::new()).is_err(), "{values:?}");
+        }
+    }
+    #[test]
+    fn evidence_commands_relay_the_host_answer_with_and_without_text() {
+        let id = "b".repeat(32);
+        for (values, expected) in [
+            (
+                vec!["operation", "show", &id, "--host", "example.invalid"],
+                format!("komizo-box operation show {id}"),
+            ),
+            (
+                vec![
+                    "operation",
+                    "show",
+                    &id,
+                    "--stderr",
+                    "--host",
+                    "example.invalid",
+                    "--identity",
+                    "/k",
+                ],
+                format!("komizo-box operation show {id} --stderr"),
+            ),
+            (
+                vec![
+                    "operations",
+                    "--failed",
+                    "--host",
+                    "example.invalid",
+                    "--application",
+                    "mailroom",
+                ],
+                "komizo-box operations --application mailroom --failed".into(),
+            ),
+            (
+                vec!["operations", "--host", "example.invalid"],
+                "komizo-box operations".into(),
+            ),
+        ] {
+            let mut seen = Vec::new();
+            let mut output = Vec::new();
+            let flags = args(&values[1..]);
+            evidence(
+                values[0],
+                &flags,
+                &mut output,
+                &mut |host, identity, command| {
+                    assert!(evidence_transport(command), "{command}");
+                    seen.push((
+                        host.to_owned(),
+                        identity.map(str::to_owned),
+                        command.to_owned(),
+                    ));
+                    Ok(b"{\"kind\":\"komizo.operations\"}\n".to_vec())
+                },
+            )
+            .unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0, "example.invalid");
+            assert_eq!(seen[0].2, expected);
+            assert_eq!(output, b"{\"kind\":\"komizo.operations\"}\n");
+        }
+        let flags = args(&["show", &id, "--host", "example.invalid"]);
+        let refused = evidence("operation", &flags, &mut Vec::new(), &mut |_, _, _| {
+            Ok(b"{\"kind\":\"komizo.error\"}\n".to_vec())
+        });
+        assert!(refused.is_err());
+        let flags = args(&[
+            "show",
+            &id,
+            "--stderr",
+            "--failed",
+            "--host",
+            "example.invalid",
+        ]);
+        assert!(
+            evidence(
+                "operation",
+                &flags,
+                &mut Vec::new(),
+                &mut |_, _, _| unreachable!()
+            )
+            .is_err()
+        );
+        let flags = args(&["--stderr", "--host", "example.invalid"]);
+        assert!(
+            evidence(
+                "operations",
+                &flags,
+                &mut Vec::new(),
+                &mut |_, _, _| unreachable!()
+            )
+            .is_err()
+        );
     }
     #[test]
     fn capabilities_are_finite_and_do_not_imply_remote_acceptance() {

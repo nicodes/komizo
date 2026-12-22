@@ -405,6 +405,82 @@ def restored_first_start(report):
     report['checks']['restored_first_start_backup_before_migration']='passed'
 
 
+def failed_task_evidence(report):
+    """A failing protected backup keeps root-only, metadata-first evidence.
+
+    The failed backup leaves its instance awaiting owner reconciliation;
+    owner recovery resolves it before this returns, so later steps and the
+    reboot check see a resolved, maintained instance."""
+    app='livebox';probe='komizo evidence probe: failing on purpose\n'
+    program=ROOT/'failing-backup.py'
+    body=('#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nsys.stderr.write('+repr(probe)+')\nsys.stderr.flush()\nsys.exit(3)\n').encode()
+    write(program,body,0o700)
+    path=Path('/etc/komizo/apps/'+app+'.json');saved=path.read_bytes();policy=json.loads(saved)
+    policy['backup']={'program':str(program),'sha256':registry.digest(body),'timeout_seconds':30,
+        'max_export_bytes':1<<20,'services':['api']}
+    try:
+        write(path,policy)
+        receipt=runtime.submit(runtime.request(app,'backup',runtime.installed(app)['release_digest']))
+    finally:write(path,saved)
+    operation=receipt.get('operation_id')
+    if receipt.get('kind')!='komizo.operation' or receipt.get('ok') is not False or not isinstance(operation,str):
+        raise ValueError('failing protected backup did not end as a failed operation')
+    journal=Path('/var/lib/komizo/journal')/operation
+    failure=journal/'failure.json'
+    if 'evidence probe' in json.dumps(receipt) or (failure.exists() and 'evidence probe' in failure.read_text()):
+        raise ValueError('task standard error reached a receipt or failure record')
+    unit='komizo-backup-'+operation+'.service'
+    runtime.until(lambda:group_empty('/komizo/control/'+unit),seconds=15)
+    diagnostic=journal/'backup-diagnostic.json'
+    status=diagnostic.lstat()
+    if not diagnostic.is_file() or diagnostic.is_symlink() or status.st_mode&0o777!=0o600 or status.st_uid!=0:
+        raise ValueError('task diagnostic is not a root-only regular file')
+    record=json.loads(diagnostic.read_text())
+    if (record.get('kind')!='komizo.task-diagnostic' or record.get('task')!='backup' or record.get('operation_id')!=operation
+            or record.get('exit_code')!=3 or record.get('signal') is not None or record.get('redaction')!='redacted'
+            or record.get('redaction_sources')!=[] or not isinstance(record.get('stderr_tail'),str)):
+        raise ValueError('task diagnostic lost its exit status or redaction state: '+json.dumps({k:record.get(k) for k in ['exit_code','signal','redaction','eof']}))
+    text=record['stderr_tail']
+    # A complete stream holds exactly the program's output; a sample cut by
+    # the bounded wait is a prefix of it.
+    if record.get('eof') is True and (text!=probe or record.get('bytes_seen')!=len(probe)):
+        raise ValueError('complete task diagnostic differs from the program output')
+    if not probe.startswith(text):raise ValueError('task diagnostic holds text the program did not write')
+    quiet=json.loads(run([BINARY,'operation','show',operation]).stdout)
+    shown=quiet['tasks']['backup']['diagnostic']
+    if (quiet.get('kind')!='komizo.operation-evidence' or quiet['operation']['operation_id']!=operation
+            or shown['stderr_tail'] is not None or shown['stderr_included'] is not False or shown['exit_code']!=3
+            or shown['stored_tail_bytes']!=len(text.encode()) or shown['stored_tail_sha256']!=registry.digest(text.encode())
+            or 'evidence probe' in json.dumps(quiet)):
+        raise ValueError('default operation evidence exposed or lost task diagnostic metadata')
+    loud=json.loads(run([BINARY,'operation','show',operation,'--stderr']).stdout)['tasks']['backup']['diagnostic']
+    if loud['stderr_tail']!=text or loud['stderr_included'] is not True:
+        raise ValueError('owner evidence did not return the redacted task text on request')
+    listed=json.loads(run([BINARY,'operations','--application',app,'--failed']).stdout)
+    rows=[row for row in listed['operations'] if row['operation_id']==operation]
+    if len(rows)!=1 or rows[0]['task_diagnostics']!=['backup'] or 'evidence probe' in json.dumps(listed):
+        raise ValueError('failed operation listing lost its task diagnostic or exposed its text')
+    if (receipt.get('phase')!='needs_reconciliation' or quiet.get('unresolved') is not True
+            or operation not in {row['operation_id'] for row in json.loads(run([BINARY,'operations','--application',app,'--unresolved']).stdout)['operations']}):
+        raise ValueError('failed protected backup did not await owner reconciliation')
+    # Resolve it the reviewed way, so the instance stays maintained and served.
+    release=runtime.installed(app)['release_digest']
+    recovered=runtime.submit(runtime.request(app,'recover',release,operation=operation))
+    if not recovered.get('ok') or recovered.get('phase')!='ready':
+        raise ValueError('owner recovery did not resolve the failed protected backup')
+    after=json.loads(run([BINARY,'operation','show',operation]).stdout)
+    unresolved=json.loads(run([BINARY,'operations','--application',app,'--unresolved']).stdout)
+    if (after.get('unresolved') is not False or after['reconciliation'].get('resolved_by')!=recovered['operation_id']
+            or unresolved['operations'] or not diagnostic.is_file()
+            or after['tasks']['backup']['diagnostic']['stored_tail_sha256']!=registry.digest(text.encode())
+            or runtime.installed(app)['release_digest']!=release):
+        raise ValueError('recovered backup lost its evidence or left the instance unresolved')
+    runtime.until(lambda:b'a'*40 in runtime.fetch(app,release),seconds=30)
+    report['checks'].update({'failed_task_diagnostic_root_only':'passed','failed_task_cgroup_empty':'passed',
+        'operation_evidence_metadata_by_default':'passed','operation_evidence_redacted_text_on_request':'passed',
+        'failed_task_owner_recovery_keeps_evidence':'passed'})
+
+
 def prepare(report):
     restored_first_start(report)
     capture('secretbox',report,'synthetic-sqlite-package-v2')

@@ -420,7 +420,7 @@ impl Store {
         digests.sort();
         Ok(digests)
     }
-    fn reconciled(&self, id: &str, operation: &Operation) -> Result<bool> {
+    pub(crate) fn reconciled(&self, id: &str, operation: &Operation) -> Result<bool> {
         let path = self.root.join("reconciliations").join(format!("{id}.json"));
         if !path.try_exists()? {
             return Ok(false);
@@ -510,9 +510,11 @@ pub fn atomic(path: &Path, body: &[u8], mode: u32) -> Result<()> {
 
 pub fn open_protected(path: &Path, maximum: u64) -> Result<File> {
     for _ in 0..16 {
+        // O_NONBLOCK keeps a FIFO or device at a protected path from blocking
+        // the open; anything that is not a regular file is refused below.
         let file = OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)?;
         let metadata = file.metadata()?;
         ensure!(
@@ -524,6 +526,16 @@ pub fn open_protected(path: &Path, maximum: u64) -> Result<File> {
             "unsafe or oversized protected file"
         );
         if metadata.nlink() == 1 {
+            // Regular files ignore the flag; clear it so callers see an
+            // ordinary descriptor.
+            let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+            ensure!(
+                flags >= 0
+                    && unsafe {
+                        libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK)
+                    } == 0,
+                "cannot restore blocking reads on a protected file"
+            );
             return Ok(file);
         }
         // An atomic replacement can unlink the opened old inode before fstat.

@@ -31,6 +31,8 @@ komizo start --host server.example --application mailroom
 komizo restart --host server.example --application mailroom
 komizo backup --host server.example --application mailroom
 komizo logs --host server.example --application mailroom --service migrate
+komizo operations --host server.example --application mailroom --failed
+komizo operation show OPERATION_ID --host server.example
 komizo ui --host server.example
 ```
 
@@ -43,6 +45,12 @@ komizo request --host server.example --file request.json
 ```
 
 Request files can contain credentials. Keep them private. Requests travel over SSH stdin; secrets and bearer proofs are never command arguments.
+
+`operations` lists the host's operations as a `komizo.operations` document, newest admission first and at most 200, including failed first deploys and previews that `status` does not show. `--unresolved` selects operations that are still running or await owner reconciliation; `--failed` selects operations that ended without success. `operation show` prints one operation's record, admission, failure, protected task evidence, retention records and reconciliation as a `komizo.operation-evidence` document. Both are read-only and take no locks. A journal file that cannot be read is reported in `errors` as `unsafe`, `oversized`, `invalid` or `unreadable`; the rest of the answer is still returned. As root on the host, `komizo-box operations` and `komizo-box operation show OPERATION_ID` print the same documents.
+
+When a protected task such as a backup program or preview preparation exits unsuccessfully, the host keeps its exit status and the last 16 KiB of its standard error in a root-only journal file, `<task>-diagnostic.json`. The runner waits at most 250 ms for the end of the stream, hands the tail to the controller, and then the task's processes are killed; redaction and the file write happen afterwards. The controller redacts the text against every secret value Komizo knows to be relevant to the task: every installed secret of the application, in any instance, and for preview preparation the preview secret grants it was given. It also redacts any part of a secret of 4 bytes or more that was cut off at either end of the capture. The record says `redacted` only if every one of those secret files was read completely, verified and turned into values. Otherwise it says `unavailable`, the text is not stored, and `unavailable_reason` gives one code: `secret_source_missing`, `secret_source_unsafe` (a link, not a regular file, not owned by root, writable by group or others, or with extra hard links), `secret_source_oversized` (over 128 KiB), `secret_source_unreadable`, `secret_source_changed` (an installed secret no longer matches its recorded digest), `secret_source_not_text`, `grant_inventory_invalid`, `instance_record_unreadable`, `release_record_unreadable` or `too_many_values`. One redaction applies at most 1,024 distinct secret values whose escaped pattern is at most 128 KiB; past either limit the text is `too_many_values`. Only the task's own application counts: its instance records are found by their file name, `<application>--<instance>.json`. Another application's records are never read, and a file whose name attributes it to no application is ignored. A record named for the application that cannot be read or validated makes the text `unavailable`, since it may hold the application's secrets. Redaction is best effort and has known limits. It cannot catch a value that is encoded, transformed or derived from a secret, or a secret the program itself generated or fetched, which Komizo never sees. A grant file the program had only partly written when it failed is redacted only up to what was on disk. Up to 3 trailing bytes of a secret cut off at the end of the capture can remain.
+
+By default `operation show` returns only the diagnostic's metadata: exit code, signal, byte counts, whether the capture was truncated or ended, the redaction state and any `unavailable_reason`, and the stored text's length and SHA-256. `--stderr` adds the text, and only when it was redacted. No command returns text in any other state, and `operations` never returns text. Root can read the journal file on the host.
 
 ## Prepare the host
 
