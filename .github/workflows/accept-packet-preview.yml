@@ -1,0 +1,63 @@
+name: Accept packet preview
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Trusted runner label selected by the caller
+        type: string
+        default: ubuntu-24.04
+      komizo-ref:
+        description: Immutable nicodes/komizo revision used by the caller
+        type: string
+        required: true
+      application:
+        description: Native application identity in the release document
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  accept:
+    name: Accept preview request
+    if: github.event_name == 'issue_comment' && github.ref == 'refs/heads/main' && github.event.issue.pull_request && startsWith(github.event.comment.body, '/preview')
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 5
+    permissions:
+      # Queue the dispatch and read this run's own metadata.
+      actions: write
+      # Read the caller definition at the controller commit.
+      contents: read
+      # Set or remove the preview label.
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Confirm the exact preview acceptor
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KOMIZO_REF: ${{ inputs.komizo-ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$KOMIZO_REF" =~ ^[0-9a-f]{40}$ ]]
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/preview.yml@refs/heads/main"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
+          provider="nicodes/komizo/.github/workflows/accept-packet-preview.yml@$KOMIZO_REF"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" |
+            jq -e --arg provider "$provider" --arg commit "$KOMIZO_REF" --arg source "$GITHUB_SHA" '
+              .head_sha == $source and ([.referenced_workflows[] | select(.path == $provider and .sha == $commit)] | length == 1)' >/dev/null
+          relation=$(gh api "repos/nicodes/komizo/compare/$KOMIZO_REF...main" --jq .status)
+          [[ "$relation" == ahead || "$relation" == identical ]]
+      - name: Check out the exact preview acceptor
+        uses: actions/checkout@v7
+        with:
+          repository: nicodes/komizo
+          ref: ${{ inputs.komizo-ref }}
+          persist-credentials: false
+          path: _packet_actions
+      - name: Keep the opt-in and queue the requested preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPLICATION: ${{ inputs.application }}
+        shell: bash
+        run: python3 -I -B _packet_actions/actions/scripts/packet_preview_accept.py "$APPLICATION"

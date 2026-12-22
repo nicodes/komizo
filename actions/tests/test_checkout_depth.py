@@ -7,8 +7,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = ROOT.parent
 # The moved reusable workflows only; Komizo's own CI keeps its own policy.
-WORKFLOWS = ['attest-packet-private', 'deploy-packet', 'dispatch-packet-preview', 'notify', 'operations-packet',
-             'preview-packet-effects', 'publish-packet', 'publish-preview-packet']
+WORKFLOWS = ['accept-packet-preview', 'attest-packet-private', 'deploy-packet', 'dispatch-packet-preview', 'notify',
+             'operations-packet', 'preview-packet-effects', 'publish-packet', 'publish-preview-packet']
 FILES = sorted([*(REPOSITORY / '.github/workflows' / (name + '.yml') for name in WORKFLOWS), *ROOT.glob('*/action.yml')])
 
 
