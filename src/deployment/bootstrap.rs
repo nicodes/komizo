@@ -491,6 +491,8 @@ fn dns_arguments(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+// Only the Linux DNS runner reads the recorded process this way.
+#[cfg(target_os = "linux")]
 pub(crate) fn dns_pid() -> Result<Option<u32>> {
     let path = Path::new(DNS_CONFIG).join("aardvark.pid");
     if !path.try_exists()? {
@@ -1039,9 +1041,13 @@ impl DnsHost for ProcHost {
         match fs::symlink_metadata(&path) {
             Ok(_) => match protected_file(&path, 32) {
                 Ok(body) => Ok(Some(body)),
-                // Removed by its exiting daemon between the two checks.
-                Err(_) if !path.try_exists()? => Ok(None),
-                Err(error) => Err(error),
+                // Removed by its exiting daemon between the two checks. The
+                // name itself must be gone: a link that leads nowhere is not
+                // an absent pidfile.
+                Err(error) => match fs::symlink_metadata(&path) {
+                    Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    _ => Err(error),
+                },
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
