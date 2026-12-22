@@ -4185,8 +4185,25 @@ fn readiness(
 struct BackupProgress {
     stage: BackupStage,
     task: TaskEnd,
+    /// Only a standalone backup asks its task to finish the watchdog on a
+    /// program failure; a backup inside another action keeps the fence drop
+    /// and reaper hand-off and is never settled.
+    settles: bool,
 }
 impl BackupProgress {
+    fn standalone() -> Self {
+        Self {
+            settles: true,
+            ..Self::default()
+        }
+    }
+    fn embedded() -> Self {
+        Self::default()
+    }
+    /// What `backup()` hands to `run_task`.
+    fn task_end(&mut self) -> Option<&mut TaskEnd> {
+        self.settles.then_some(&mut self.task)
+    }
     /// Only the program's own failure, or a refused export of a completed
     /// task, can settle; setup, watchdog, deadline and recording failures
     /// cannot.
@@ -4272,7 +4289,7 @@ fn backup(
         &input,
         &environment,
         deadline,
-        Some(&mut progress.task),
+        progress.task_end(),
     )?;
     progress.stage = BackupStage::Verifying;
     ensure!(
@@ -4356,7 +4373,7 @@ fn standalone_backup(
 ) -> Result<()> {
     // Read before anything else; an unreadable pointer is simply unproven.
     let pointer = read_backup_pointer(store, installed);
-    let mut progress = BackupProgress::default();
+    let mut progress = BackupProgress::standalone();
     let Err(error) = backup(
         store,
         policy,
@@ -4381,9 +4398,19 @@ fn standalone_backup(
         deadline: job.deadline,
     };
     let saved = operation.backup.is_some();
-    match backup_settlement::decide(&mut facts, stopped, saved) {
-        backup_settlement::Verdict::Settled => Err(error.context(super::failure::Settled)),
-        backup_settlement::Verdict::Blocked { proof, expired } => Err(error.context(format!(
+    Err(settlement_error(
+        error,
+        backup_settlement::decide(&mut facts, stopped, saved),
+    ))
+}
+
+/// A settled failure carries the marker the worker honours; a blocked one
+/// names the proof that did not hold. Either way the error's typed reason
+/// and its own text stay, after this context.
+fn settlement_error(error: anyhow::Error, verdict: backup_settlement::Verdict) -> anyhow::Error {
+    match verdict {
+        backup_settlement::Verdict::Settled => error.context(super::failure::Settled),
+        backup_settlement::Verdict::Blocked { proof, expired } => error.context(format!(
             "failed backup awaits owner reconciliation: {} {}",
             proof.code(),
             if expired {
@@ -4391,7 +4418,7 @@ fn standalone_backup(
             } else {
                 "not proven"
             }
-        ))),
+        )),
     }
 }
 
@@ -5080,7 +5107,7 @@ impl Native {
                             &installed,
                             operation,
                             job.deadline,
-                            &mut BackupProgress::default(),
+                            &mut BackupProgress::embedded(),
                         )?;
                     }
                     if operation.phase == "staging" {
@@ -5666,9 +5693,8 @@ mod startup_asset_tests {
 mod recovery_tests {
     use super::*;
 
-    /// A failed backup's own capture cleanup task passes the admission
-    /// check of a later owner recovery; a cleanup task of any other
-    /// admission, or one that selects another operation, does not.
+    /// Where a backup stopped decides whether it may settle: only the
+    /// program's own failure, or a refused export of a completed task.
     #[test]
     fn only_a_failed_program_or_a_refused_export_can_settle_a_backup() {
         use backup_settlement::Stopped;
@@ -5678,6 +5704,7 @@ mod recovery_tests {
                 program_failed,
                 watchdog_exited: true,
             },
+            settles: true,
         };
         for (stage, program_failed, expected) in [
             (BackupStage::Preparing, false, Stopped::Other),
@@ -5688,11 +5715,245 @@ mod recovery_tests {
         ] {
             assert_eq!(progress(stage, program_failed).stopped(), expected);
         }
-        // A backup inside start begins from the same default, and its
-        // caller never consults it.
-        assert_eq!(BackupProgress::default().stopped(), Stopped::Other);
     }
 
+    /// Only a standalone backup asks `run_task` to finish the watchdog of a
+    /// failed program. A backup inside another action passes nothing, so
+    /// `run_task` takes the fence drop and reaper hand-off it always took,
+    /// and never reports a program failure that could settle.
+    #[test]
+    fn an_embedded_backup_keeps_the_old_failed_task_path() {
+        let mut embedded = BackupProgress::embedded();
+        assert!(embedded.task_end().is_none());
+        assert_eq!(embedded.stopped(), backup_settlement::Stopped::Other);
+        embedded.stage = BackupStage::Task;
+        assert_eq!(embedded.stopped(), backup_settlement::Stopped::Other);
+        let mut standalone = BackupProgress::standalone();
+        standalone.task_end().unwrap().program_failed = true;
+        standalone.stage = BackupStage::Task;
+        assert_eq!(
+            standalone.stopped(),
+            backup_settlement::Stopped::ProgramFailed
+        );
+    }
+
+    fn task_failure() -> anyhow::Error {
+        super::super::failure::Failure::new(
+            super::super::failure::Reason::task_failed("backup", Some(3), None),
+            "protected task did not complete successfully",
+        )
+        .into()
+    }
+
+    /// The failure record's context names the proof that did not hold, or
+    /// says the backup left nothing behind; the typed reason is kept.
+    #[test]
+    fn a_settlement_names_its_outcome_and_keeps_the_task_reason() {
+        use super::super::failure::{self, Reason};
+        let reason = Reason::task_failed("backup", Some(3), None);
+        let blocked = settlement_error(
+            task_failure(),
+            backup_settlement::Verdict::Blocked {
+                proof: backup_settlement::Proof::Captures,
+                expired: false,
+            },
+        );
+        assert_eq!(
+            format!("{blocked:#}"),
+            "failed backup awaits owner reconciliation: captures not proven: protected task did not complete successfully"
+        );
+        assert!(!failure::settled(&blocked));
+        assert_eq!(failure::reason(&blocked), reason);
+        let expired = settlement_error(
+            task_failure(),
+            backup_settlement::Verdict::Blocked {
+                proof: backup_settlement::Proof::Jobs,
+                expired: true,
+            },
+        );
+        assert!(format!("{expired:#}").starts_with(
+            "failed backup awaits owner reconciliation: jobs not proven before the deadline: "
+        ));
+        let settled = settlement_error(task_failure(), backup_settlement::Verdict::Settled);
+        assert_eq!(
+            format!("{settled:#}"),
+            "failed backup left nothing behind: protected task did not complete successfully"
+        );
+        assert!(failure::settled(&settled));
+        assert_eq!(failure::reason(&settled), reason);
+        // The marker is found below a later context too.
+        assert!(failure::settled(&settled.context("outer")));
+    }
+
+    struct ExportFixture {
+        _directory: tempfile::TempDir,
+        store: Store,
+        operation: Operation,
+        installed: Installed,
+    }
+    impl ExportFixture {
+        fn new() -> Self {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::new(directory.path().join("state")).unwrap();
+            let operation = Operation {
+                kind: "komizo.operation".into(),
+                version: 1,
+                operation_id: "a".repeat(32),
+                application: "mailroom".into(),
+                instance: "production".into(),
+                release_digest: format!("sha256:{}", "d".repeat(64)),
+                phase: "jobs".into(),
+                ok: false,
+                previous_release_digest: None,
+                reconciliation_required: false,
+                backup: None,
+            };
+            let installed = Installed {
+                kind: "komizo.installed".into(),
+                version: 1,
+                application: "mailroom".into(),
+                instance: "production".into(),
+                release_digest: operation.release_digest.clone(),
+                operation_id: "b".repeat(32),
+                desired_running: true,
+                removed: false,
+                expires_at: None,
+                resources: Default::default(),
+                secret_snapshots: BTreeMap::new(),
+            };
+            Self {
+                _directory: directory,
+                store,
+                operation,
+                installed,
+            }
+        }
+        fn facts(&self, pointer: Result<Option<Vec<u8>>>) -> BackupFacts<'_> {
+            BackupFacts {
+                store: &self.store,
+                operation: &self.operation,
+                installed: &self.installed,
+                pointer,
+                watchdog_exited: true,
+                deadline: Instant::now() + Duration::from_secs(60),
+            }
+        }
+        fn export(&self) -> PathBuf {
+            self.store
+                .root
+                .join("exports")
+                .join(&self.operation.operation_id)
+        }
+        fn pointer(&self) -> PathBuf {
+            backup_pointer(&self.store, &self.installed).unwrap()
+        }
+    }
+
+    /// The export proof removes only the two regular partial files and
+    /// their directory; anything else refuses before anything is deleted.
+    #[test]
+    fn the_export_proof_removes_only_partial_exports_or_nothing() {
+        use backup_settlement::Facts;
+        use std::os::unix::fs::symlink;
+        let fixture = ExportFixture::new();
+        let export = fixture.export();
+        // Absent: nothing to remove.
+        fixture.facts(Ok(None)).remove_export().unwrap();
+        fs::create_dir_all(&export).unwrap();
+        fs::write(export.join("snapshot.cms"), b"partial").unwrap();
+        fs::write(export.join("receipt.json"), b"{}").unwrap();
+        fixture.facts(Ok(None)).remove_export().unwrap();
+        assert!(!export.exists());
+        fs::create_dir_all(&export).unwrap();
+        fixture.facts(Ok(None)).remove_export().unwrap();
+        assert!(!export.exists());
+
+        let elsewhere = fixture.store.root.join("elsewhere");
+        fs::write(&elsewhere, b"kept").unwrap();
+        type Plant = fn(&Path, &Path);
+        let cases: [(&str, Plant); 4] = [
+            ("symlink named as an export", |export, target| {
+                symlink(target, export.join("receipt.json")).unwrap()
+            }),
+            ("directory named as an export", |export, _| {
+                fs::create_dir(export.join("receipt.json")).unwrap()
+            }),
+            ("file with another name", |export, _| {
+                fs::write(export.join(".capture-staging.json"), b"{}").unwrap()
+            }),
+            ("plaintext staging directory", |export, _| {
+                fs::create_dir(export.join(".export-1")).unwrap()
+            }),
+        ];
+        for (name, plant) in cases {
+            fs::create_dir_all(&export).unwrap();
+            fs::write(export.join("snapshot.cms"), b"partial").unwrap();
+            plant(&export, &elsewhere);
+            assert!(fixture.facts(Ok(None)).remove_export().is_err(), "{name}");
+            assert!(export.join("snapshot.cms").is_file(), "{name}");
+            assert_eq!(fs::read_dir(&export).unwrap().count(), 2, "{name}");
+            fs::remove_dir_all(&export).unwrap();
+        }
+        // A link in place of the export directory refuses and keeps both.
+        let target = fixture.store.root.join("target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("snapshot.cms"), b"kept").unwrap();
+        fs::create_dir_all(export.parent().unwrap()).unwrap();
+        symlink(&target, &export).unwrap();
+        assert!(fixture.facts(Ok(None)).remove_export().is_err());
+        assert!(export.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(target.join("snapshot.cms").is_file());
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"kept");
+    }
+
+    /// The backup pointer must hold exactly the bytes it held before the
+    /// backup, including being absent both times.
+    #[test]
+    fn the_backup_pointer_proof_compares_exact_bytes() {
+        use backup_settlement::Facts;
+        let fixture = ExportFixture::new();
+        let path = fixture.pointer();
+        let before = br#"{"operation_id":"before"}"#.to_vec();
+        // Absent before and after.
+        assert!(fixture.facts(Ok(None)).pointer_unchanged().unwrap());
+        // Absent before, present after.
+        store::atomic(&path, &before, 0o600).unwrap();
+        assert!(!fixture.facts(Ok(None)).pointer_unchanged().unwrap());
+        // Identical bytes.
+        assert!(
+            fixture
+                .facts(Ok(Some(before.clone())))
+                .pointer_unchanged()
+                .unwrap()
+        );
+        // Changed bytes, even when equal as JSON.
+        store::atomic(&path, br#"{"operation_id": "before"}"#, 0o600).unwrap();
+        assert!(
+            !fixture
+                .facts(Ok(Some(before.clone())))
+                .pointer_unchanged()
+                .unwrap()
+        );
+        // Present before, absent after.
+        fs::remove_file(&path).unwrap();
+        assert!(!fixture.facts(Ok(Some(before))).pointer_unchanged().unwrap());
+        // The first read failed: unproven whatever is there now.
+        assert!(
+            fixture
+                .facts(Err(anyhow!("unreadable")))
+                .pointer_unchanged()
+                .is_err()
+        );
+        // The value read before the backup is what the proof compares with.
+        assert_eq!(
+            read_backup_pointer(&fixture.store, &fixture.installed).unwrap(),
+            None
+        );
+    }
+
+    /// A failed backup's own capture cleanup task passes the admission
+    /// check of a later owner recovery; a cleanup task of any other
+    /// admission, or one that selects another operation, does not.
     #[cfg(target_os = "linux")]
     #[test]
     fn only_recovery_or_the_failed_backup_itself_may_own_a_cleanup_task() {

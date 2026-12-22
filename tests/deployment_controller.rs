@@ -875,11 +875,36 @@ fn refusal_after_an_operation_was_recorded_names_it_as_uncertain() {
 /// does after its proofs.
 struct Settling {
     settled: bool,
+    /// The phase the failure happens in; the native backup fails in `jobs`.
+    phase: &'static str,
 }
 impl Backend for Settling {
-    fn execute(&self, store: &Store, _: &Policy, _: &Job, operation: &mut Operation) -> Result<()> {
+    fn execute(
+        &self,
+        store: &Store,
+        _: &Policy,
+        job: &Job,
+        operation: &mut Operation,
+    ) -> Result<()> {
+        if job.request.action == "recover" {
+            // What a successful owner recovery leaves: a resolution record
+            // naming it, then its own ready phase.
+            let target = job.request.operation.as_deref().unwrap();
+            store::atomic(
+                &store
+                    .root
+                    .join("reconciliations")
+                    .join(format!("{target}.json")),
+                &serde_json::to_vec(&json!({"resolved_by":operation.operation_id}))?,
+                0o600,
+            )?;
+            return controller::advance(store, operation, "ready");
+        }
         controller::advance(store, operation, "staging")?;
         controller::advance(store, operation, "jobs")?;
+        if self.phase != "jobs" {
+            controller::advance(store, operation, self.phase)?;
+        }
         let error = anyhow::Error::new(failure::Failure::new(
             failure::Reason::task_failed("backup", Some(3), None),
             "protected task did not complete successfully",
@@ -892,12 +917,16 @@ impl Backend for Settling {
     }
 }
 
-fn settling(settled: bool) -> (tempfile::TempDir, Arc<Coordinator>, Value) {
+fn settling_in(settled: bool, phase: &'static str) -> (tempfile::TempDir, Arc<Coordinator>, Value) {
     let (dir, original, _gate, _calls, request) = setup(false);
     let (state, policies) = (original.store.root.clone(), original.policies.clone());
     drop(original);
-    let c = Coordinator::new(state, policies, Arc::new(Settling { settled })).unwrap();
+    let c = Coordinator::new(state, policies, Arc::new(Settling { settled, phase })).unwrap();
     (dir, c, request)
+}
+
+fn settling(settled: bool) -> (tempfile::TempDir, Arc<Coordinator>, Value) {
+    settling_in(settled, "jobs")
 }
 
 fn backup_request(nonce: char) -> Value {
@@ -981,14 +1010,25 @@ fn an_unsettled_backup_or_a_settled_marker_outside_a_backup_still_blocks() {
 }
 
 #[test]
+fn a_settled_marker_outside_the_jobs_phase_still_blocks() {
+    let (_dir, c, _) = settling_in(true, "installing");
+    let (operation, line, _) = settle(&c, &backup_request('e'));
+    assert_eq!(line["phase"], "installing");
+    assert_eq!(operation.phase, "needs_reconciliation");
+    assert!(operation.reconciliation_required);
+}
+
+#[test]
 fn a_crash_after_the_proofs_but_before_the_failed_phase_still_blocks() {
     let (_dir, c, _) = settling(true);
-    // What a settled backup leaves on disk when the controller dies after
-    // its proofs and its failure record, before the worker saves `failed`.
+    // The worker's state between writing a settled backup's failure record
+    // and saving `failed`: the record is durable, the phase is still `jobs`.
+    let request = backup_request('e');
+    let id = store::operation_identity(&serde_json::from_value(request.clone()).unwrap()).unwrap();
     let mut operation = Operation {
         kind: "komizo.operation".into(),
         version: 1,
-        operation_id: "9".repeat(32),
+        operation_id: id.clone(),
         application: "mailroom".into(),
         instance: "production".into(),
         release_digest: "absent".into(),
@@ -998,23 +1038,52 @@ fn a_crash_after_the_proofs_but_before_the_failed_phase_still_blocks() {
         reconciliation_required: false,
         backup: None,
     };
+    let journal = c.store.root.join("journal").join(&id);
+    store::atomic(
+        &journal.join("admission.json"),
+        &serde_json::to_vec(&json!({"kind":"komizo.admission","version":1,"operation_id":id,
+            "action":"backup","policy_digest":"","target_operation":null,"evidence":null,"remove_volumes":null}))
+        .unwrap(),
+        0o600,
+    )
+    .unwrap();
     c.store.create_operation(&operation).unwrap();
     controller::advance(&c.store, &mut operation, "staging").unwrap();
     controller::advance(&c.store, &mut operation, "jobs").unwrap();
+    let record = serde_json::to_vec(&json!({"kind":"komizo.failure","version":1,"operation_id":id,
+        "phase":"jobs","code":"jobs_failed","reason":"task_failed","facts":{"task":"backup","exit_code":3},
+        "context":"failed backup left nothing behind: protected task did not complete successfully",
+        "observed_at":1000}))
+    .unwrap();
+    store::atomic(&journal.join("failure.json"), &record, 0o600).unwrap();
+
+    // Startup after the crash.
     assert_eq!(c.store.reconcile_interrupted().unwrap(), 1);
-    let restarted = c.store.operation(&operation.operation_id).unwrap();
+    let restarted = c.store.operation(&id).unwrap();
     assert_eq!(restarted.phase, "needs_reconciliation");
-    let error = c
-        .admit(
-            serde_json::to_vec(&backup_request('f')).unwrap(),
+    assert!(restarted.reconciliation_required);
+    let submit = |value: &Value| {
+        c.admit(
+            serde_json::to_vec(value).unwrap(),
             0,
             1000,
             &mut |_| panic!(),
         )
-        .err()
-        .unwrap();
+    };
+    let error = submit(&backup_request('f')).err().unwrap();
     assert_eq!(
-        diagnostic(&error).unwrap()["reason"],
-        "instance_needs_reconciliation"
+        diagnostic(&error).unwrap(),
+        json!({"kind":"komizo.diagnostic","version":1,"code":"request_refused",
+            "reason":"instance_needs_reconciliation","facts":{"operation_id":id}})
     );
+
+    // Owner recovery resolves it and keeps the record.
+    let recover = json!({"kind":"komizo.request","version":1,"authority":"owner","application":"mailroom",
+        "instance":"production","action":"recover","release_digest":format!("sha256:{}", "e".repeat(64)),"operation":id,
+        "nonce":"7".repeat(32),"issued_at":1000,"expires_at":1120,"timeout_seconds":30});
+    let (result, _) = respond(submit(&recover).unwrap());
+    result.unwrap();
+    assert_eq!(fs::read(journal.join("failure.json")).unwrap(), record);
+    let (next, _, _) = settle(&c, &backup_request('c'));
+    assert_eq!(next.phase, "failed");
 }
