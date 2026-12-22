@@ -52,8 +52,10 @@ VALIDATION: the PR number must be a positive integer and the head sha forty
 lowercase hex characters, or the step fails rather than passing a malformed
 identity on to the jobs that name a host-side stack by it.
 
-The label itself is written by the workflow after a successful up and removed
-after down; this script only reads it.
+This script only reads the label; it never writes it. Komizo's queued preview
+caller sets the label when it accepts `/preview` and removes it before it
+queues `/preview down` (see the README); a caller without that step must write
+the label itself, or labelled redeploys never start.
 """
 
 import json
