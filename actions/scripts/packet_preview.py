@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import authorize
@@ -144,27 +145,66 @@ def queue_mismatch(text):
        0, and no tag, anchor, quote, block scalar or flow collection begins at the top level.
        A column 0 line that is really inside a lenient nested scalar is only checked more strictly.
     """
-    for marker, name in (('\ufeff', 'a byte-order mark'), ('\r', 'carriage returns'), ('\t', 'tabs')):
-        if marker in text:
-            return f'the caller definition contains {name}'
+    if isinstance(text, bytes):
+        try:
+            text = text.decode('utf-8')  # strict: an invalid byte is refused, never replaced
+        except UnicodeDecodeError as error:
+            line = text[:error.start].count(b'\n') + 1
+            return f'the caller definition is not valid UTF-8 (line {line}); save it as UTF-8'
+    # YAML parsers also break lines at NEL, LS and PS, which a split on newlines does not see, and
+    # treat other control characters in their own ways, so none of them may appear anywhere.
+    for line, content in enumerate(text.split('\n'), start=1):
+        for char in content:
+            if char == '\ufeff':
+                return f'the caller definition contains a byte-order mark (line {line}); save it without one'
+            if char == '\r':
+                return f'the caller definition contains carriage returns (line {line}); use newline line endings'
+            if char == '\t':
+                return f'the caller definition contains tabs (line {line}); indent with spaces'
+            if unicodedata.category(char) in {'Cc', 'Zl', 'Zp'}:
+                return (f'the caller definition contains the line or control character U+{ord(char):04X} '
+                        f'(line {line}); remove it')
     lines = text.split('\n')
     start = next((index for index, line in enumerate(lines) if line and not line.startswith('#')), len(lines))
     if tuple(lines[start:start + len(QUEUE)]) != QUEUE:
-        return 'the caller definition does not open with the exact per-pull-request queue'
-    for line in lines[start + len(QUEUE):]:
+        return (f'the caller definition does not open with the exact per-pull-request queue (line {start + 1}); '
+                'put the concurrency block first, after only comments and blank lines, exactly as documented')
+    for index in range(start + len(QUEUE), len(lines)):
+        line = lines[index]
         if line and line[0] not in ' #':
             break
         if line.strip() and not line.lstrip().startswith('#'):
-            return 'the caller concurrency declares more than the exact per-pull-request queue'
-    for line in lines[start + len(QUEUE):]:
+            return (f'the caller concurrency declares more than the exact per-pull-request queue (line {index + 1}); '
+                    'remove what follows the documented block')
+    for index in range(start + len(QUEUE), len(lines)):
+        line = lines[index]
         if not line or line[0] in ' #':
             continue
         key = TOP_LINE.fullmatch(line)
         if key is None:
-            return 'a top-level line of the caller definition is not a simple key with a plain value'
+            return (f'a top-level line of the caller definition is not a simple key with a plain value '
+                    f'(line {index + 1}); {top_level_advice(line)}')
         if next(name for name in key.groups() if name) == 'concurrency':
-            return 'the caller definition declares a second top-level concurrency key'
+            return (f'the caller definition declares a second top-level concurrency key (line {index + 1}); '
+                    'remove it')
     return None
+
+
+def top_level_advice(line):
+    """What to write instead of a refused top-level line; a fixed text chosen by its shape."""
+    key, colon, value = line.partition(':')
+    value = value.strip()
+    if not colon or not re.fullmatch(rf'''{KEY}|'{KEY}'|"{KEY}"''', key):
+        return 'write a simple key of letters, digits, _ and - followed directly by a colon'
+    if value[:1] in {'"', "'"}:
+        return 'write the value without quotes'
+    if value[:1] in {'[', '{'}:
+        return 'write the list or map in block form on the following indented lines'
+    if value.startswith('$'):
+        return 'put text before the expression'
+    if '#' in value.split(' #', 1)[0]:
+        return 'remove the # from the value'
+    return 'start the value with a letter or digit, or move it to an indented block'
 
 
 def require_queue(repository, source, lookup):
@@ -174,7 +214,7 @@ def require_queue(repository, source, lookup):
         if (not isinstance(answer, dict) or answer.get('type') != 'file' or answer.get('path') != CALLER
                 or answer.get('encoding') != 'base64' or not isinstance(answer.get('content'), str)):
             raise ValueError
-        text = base64.b64decode(answer['content'].replace('\n', ''), validate=True).decode('utf-8')
+        text = base64.b64decode(answer['content'].replace('\n', ''), validate=True)
     except Exception:  # noqa: BLE001 -- a failed read or an unexpected answer refuses with a fixed text
         raise ValueError('Preview queue requires the exact caller definition: '
                          'the controller commit did not return it') from None
@@ -202,7 +242,7 @@ def contained(repository, pinned, current, lookup):
                      f'{commit(pinned)} is no longer part of the pull request; {fact}; request the preview again')
 
 
-def select(application, environment, event, lookup=authorize.api, *, queued=False, pinned=None):
+def select(application, environment, event, lookup=authorize.api, *, queued=False, pinned=None, notices=None):
     """Admit the current request; `queued` and `pinned` (the plan's head, on a recheck) relax only a queued run.
 
     In a queued run a removal keeps its pinned head whatever was pushed since, a first attempt of an
@@ -242,6 +282,11 @@ def select(application, environment, event, lookup=authorize.api, *, queued=Fals
             if (not isinstance(wanted, dict) or wanted.get('state') == 'closed'
                     or 'preview' not in resolver.label_names(wanted)):
                 request = dict(event, inputs=dict(inputs, action='down'))
+                if notices is not None:
+                    why = ('the pull request is closed' if isinstance(wanted, dict) and wanted.get('state') == 'closed'
+                           else 'the pull request no longer carries the preview label')
+                    notices.append(f'Automatic preview activation of pull request {int(raw)} removes the preview '
+                                   f'instead: {why}')
     try:
         decision = resolver.resolve(request, kind, repository, 'preview', fetch)
     except resolver.Refused as error:
@@ -399,7 +444,11 @@ def main():
                         help='the caller queues its dispatched runs; proved from its definition, never assumed')
     args = parser.parse_args()
     environment = os.environ
-    plan = select(args.application, environment, workflow_run.read_event(environment), queued=args.queued)
+    notices = []
+    plan = select(args.application, environment, workflow_run.read_event(environment), queued=args.queued,
+                  notices=notices)
+    for notice in notices:
+        print(notice)
     with open(environment['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
         if plan is None:
             output.write('enabled=false\n')

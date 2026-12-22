@@ -71,7 +71,8 @@ class PacketPreviewTests(unittest.TestCase):
             if isinstance(self.caller, Exception):
                 raise self.caller
             return {'type': 'file', 'path': '.github/workflows/preview.yml', 'encoding': 'base64',
-                    'content': base64.encodebytes(self.caller.encode()).decode()}
+                    'content': base64.encodebytes(self.caller if isinstance(self.caller, bytes)
+                                                  else self.caller.encode()).decode()}
         if path == f'repos/{REPO}/compare/{self.pull["head"]["sha"]}...{HEAD}?per_page=1':
             if isinstance(self.comparison, Exception):
                 raise self.comparison
@@ -438,7 +439,9 @@ class PacketPreviewTests(unittest.TestCase):
         self.caller = QUEUED_CALLER.replace('cancel-in-progress: false', 'cancel-in-progress: true')
         self.pull['head']['sha'] = NEWER
         self.assertEqual(self.refusal(self.recheck, plan), 'Preview queue requires the exact caller definition: '
-                         'the caller definition does not open with the exact per-pull-request queue')
+                         'the caller definition does not open with the exact per-pull-request queue (line 2); '
+                         'put the concurrency block first, after only comments and blank lines, exactly as '
+                         'documented')
         self.setUp()
         plan = dict(self.select(), queued=False)
         self.assertEqual(self.refusal(self.recheck, plan), 'Preview plan differs from its current authenticated '
@@ -603,7 +606,12 @@ class PacketPreviewTests(unittest.TestCase):
             with self.subTest(fact=fact, caller=str(caller)[:80]):
                 self.setUp()
                 self.caller = caller
-                self.assertEqual(self.refusal(self.queued_select), prefix + fact)
+                message = self.refusal(self.queued_select)
+                if isinstance(caller, Exception):
+                    self.assertEqual(message, prefix + fact)
+                else:
+                    self.assertTrue(message.startswith(prefix + fact + ' (line '), message)
+                self.assertPrintable(message)
         # Comments and blank lines may come first, and simple keys with plain values may follow.
         self.setUp()
         self.caller = '\n# header\n\n' + block + '\n# note\nname: Preview Queue # comment\nrun-name: Preview 7\n' + body
@@ -612,6 +620,126 @@ class PacketPreviewTests(unittest.TestCase):
         self.comment_request()
         self.assertEqual(self.refusal(self.queued_select),
                          'Preview queue admits only a manual dispatch of the queued caller')
+
+    def test_invisible_line_breaks_and_control_characters_are_refused(self):
+        prefix = 'Preview queue requires the exact caller definition: '
+        block = '\n'.join(packet_preview.QUEUE)
+        body = QUEUED_CALLER.replace(block + '\n', '')
+        for char in ('\u0085', '\u2028', '\u2029'):
+            name = f'U+{ord(char):04X}'
+            cases = [
+                # A comment before the queue carries a real key that opens a string around it.
+                '# x' + char + 'run-name: "P\n' + block + '\n  #"\n' + body,
+                # A key after the queue hides a second concurrency key on the same line.
+                block + '\nname: P' + char + '"concurrency": x\n' + body,
+                # The same at the end of the file.
+                block + '\n' + body + 'env:' + char + 'concurrency: x\n',
+            ]
+            for caller in cases:
+                line = next(index for index, text in enumerate(caller.split('\n'), start=1) if char in text)
+                self.assertGreater(line, 0)
+                with self.subTest(char=name, line=line):
+                    self.setUp()
+                    self.caller = caller
+                    self.assertEqual(self.refusal(self.queued_select), prefix + 'the caller definition contains the '
+                                     f'line or control character {name} (line {line}); remove it')
+        for char, name in (('\f', 'U+000C'), ('\x00', 'U+0000'), ('\x7f', 'U+007F'), ('\x9b', 'U+009B')):
+            with self.subTest(char=name):
+                self.setUp()
+                self.caller = QUEUED_CALLER.replace('name: Preview', 'name: Pre' + char + 'view')
+                line = QUEUED_CALLER.split('\n').index('name: Preview') + 1
+                self.assertEqual(self.refusal(self.queued_select), prefix + 'the caller definition contains the '
+                                 f'line or control character {name} (line {line}); remove it')
+        self.setUp()
+        self.caller = QUEUED_CALLER.encode().replace(b'name: Preview', b'name: Pre\xffview')
+        self.assertEqual(self.refusal(self.queued_select), prefix + 'the caller definition is not valid UTF-8 '
+                         f"(line {QUEUED_CALLER.split(chr(10)).index('name: Preview') + 1}); save it as UTF-8")
+        tab = QUEUED_CALLER.split('\n').index('    runs-on: ubuntu-24.04') + 1
+        callers = (QUEUED_CALLER.replace('\n', '\r\n'), QUEUED_CALLER.replace('    runs-on', '\truns-on'),
+                   '\ufeff' + QUEUED_CALLER)
+        expected = ['the caller definition contains carriage returns (line 1); use newline line endings',
+                    f'the caller definition contains tabs (line {tab}); indent with spaces',
+                    'the caller definition contains a byte-order mark (line 1); save it without one']
+        for caller, fact in zip(callers, expected):
+            with self.subTest(fact=fact):
+                self.setUp()
+                self.caller = caller
+                self.assertEqual(self.refusal(self.queued_select), prefix + fact)
+        # Ordinary non-ASCII letters and symbols in a nested step name are fine.
+        self.setUp()
+        self.caller = QUEUED_CALLER + '    steps:\n      - name: Vérifier l’aperçu ✓ 预览\n        run: true\n'
+        self.assertIs(self.queued_select()['queued'], True)
+
+    def test_refused_top_level_lines_name_their_line_and_the_fix(self):
+        prefix = 'Preview queue requires the exact caller definition: '
+        block = '\n'.join(packet_preview.QUEUE)
+        body = QUEUED_CALLER.replace(block + '\n', '')
+        plain = 'a top-level line of the caller definition is not a simple key with a plain value (line 4); '
+        cases = [
+            ('name: "Preview"', plain + 'write the value without quotes'),
+            ("name: 'Preview'", plain + 'write the value without quotes'),
+            ('on: [workflow_dispatch]', plain + 'write the list or map in block form on the following indented lines'),
+            ('env: {A: b}', plain + 'write the list or map in block form on the following indented lines'),
+            ('run-name: ${{ github.ref }}', plain + 'put text before the expression'),
+            ('name: Preview#1', plain + 'remove the # from the value'),
+            ('run-name: !!str x', plain + 'start the value with a letter or digit, or move it to an indented block'),
+            ('concurrency :', plain + 'write a simple key of letters, digits, _ and - followed directly by a colon'),
+            ("'concurrency':", 'the caller definition declares a second top-level concurrency key (line 4); '
+             'remove it'),
+        ]
+        for line, fact in cases:
+            with self.subTest(line=line):
+                self.setUp()
+                self.caller = block + '\n' + line + '\n' + body
+                self.assertEqual(self.refusal(self.queued_select), prefix + fact)
+        self.setUp()
+        self.caller = '# header\nname: Preview\n' + QUEUED_CALLER
+        self.assertEqual(self.refusal(self.queued_select), prefix + 'the caller definition does not open with the '
+                         'exact per-pull-request queue (line 2); put the concurrency block first, after only '
+                         'comments and blank lines, exactly as documented')
+        self.setUp()
+        self.caller = QUEUED_CALLER.replace(block, block + '\n  group: other')
+        self.assertEqual(self.refusal(self.queued_select), prefix + 'the caller concurrency declares more than the '
+                         'exact per-pull-request queue (line 5); remove what follows the documented block')
+
+    def test_the_plan_step_says_when_an_activation_removes_the_preview(self):
+        def plan_step():
+            output = Path(directory) / 'output'
+            output.write_text('')
+            environment = dict(self.environment, GITHUB_OUTPUT=str(output))
+            with patch.object(packet_preview.os, 'environ', environment), \
+                    patch.object(sys, 'argv', ['packet_preview.py', 'fixture', '--queued']), \
+                    patch.object(packet_preview.workflow_run, 'read_event', return_value=self.event), \
+                    patch.object(packet_preview.authorize.submission, 'lookup',
+                                 lambda path: json.dumps(self.lookup(path)).encode()), \
+                    patch('builtins.print') as printed:
+                packet_preview.main()
+            return [call.args[0] for call in printed.call_args_list], output.read_text()
+
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            self.environment['GITHUB_RUN_ATTEMPT'] = '1'
+            self.assertEqual(plan_step()[0], [])
+            self.pull['labels'] = []
+            lines, output = plan_step()
+            self.assertEqual(lines, ['Automatic preview activation of pull request 7 removes the preview instead: '
+                                     'the pull request no longer carries the preview label'])
+            self.assertIn('action=down\n', output)
+            self.pull['state'] = 'closed'
+            self.assertEqual(plan_step()[0], ['Automatic preview activation of pull request 7 removes the preview '
+                                              'instead: the pull request is closed'])
+            # A person's dispatch and a requested removal print nothing.
+            self.pull.update(state='open', labels=[])
+            self.environment['GITHUB_ACTOR'] = 'maintainer'
+            self.assertEqual(plan_step()[0], [])
+            self.environment['GITHUB_ACTOR'] = 'github-actions[bot]'
+            self.event['inputs']['action'] = 'down'
+            self.assertEqual(plan_step()[0], [])
+            # A converted run that is then refused prints nothing either.
+            self.event['inputs']['action'] = 'up'
+            self.main = 'd' * 40
+            with self.assertRaises(ValueError):
+                plan_step()
 
     def test_queued_lookup_sequence(self):
         run = f'repos/{REPO}/actions/runs/31/attempts/1'
