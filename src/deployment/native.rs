@@ -5793,7 +5793,8 @@ mod recovery_tests {
     }
     impl ExportFixture {
         fn new() -> Self {
-            let directory = tempfile::tempdir().unwrap();
+            let directory =
+                tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
             let store = Store::new(directory.path().join("state")).unwrap();
             let operation = Operation {
                 kind: "komizo.operation".into(),
@@ -5965,7 +5966,8 @@ mod recovery_tests {
             ("deploy", id.clone(), false),
             ("start", id.clone(), false),
         ] {
-            let directory = tempfile::tempdir().unwrap();
+            let directory =
+                tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
             let store = Store::new(directory.path().join("state")).unwrap();
             let journal = store.root.join("journal").join(&id);
             let request = canonical(&json!({"kind":"komizo.capture-reconcile","version":1,
