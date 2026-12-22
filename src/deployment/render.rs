@@ -2,6 +2,20 @@ use super::{model::*, validation::*};
 use anyhow::{Result, anyhow, ensure};
 use std::{collections::BTreeMap, fmt::Write, net::SocketAddr};
 
+/// How long an upgraded stream (a WebSocket, for example) stays open through
+/// a proxy configuration that a reload has replaced. Every application on a
+/// host shares one proxy, so without this a route change of any application
+/// would close the open streams of all of them. When the delay ends the proxy
+/// closes what remains, sending WebSocket peers a "going away" close frame so
+/// they reconnect to the current configuration. The delay bounds two things:
+/// the memory held by replaced configurations that still carry a stream (a
+/// few hundred KiB each, times the reloads within the delay), and how long a
+/// stream outlives a route withdrawn while its upstream keeps running, such as
+/// an instance whose operation awaits owner reconciliation. A stream whose
+/// upstream stops ends with that upstream, as before. The value needs an
+/// explicit unit: a bare number is read as nanoseconds.
+pub const STREAM_CLOSE_DELAY: &str = "10m";
+
 fn token(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization")
 }
@@ -286,6 +300,7 @@ pub fn sites(
                         }
                         writeln!(out, "reverse_proxy {} {{", token(upstream)).unwrap();
                         out.push_str("header_up X-Forwarded-For {client_ip}\nheader_up X-Real-IP {client_ip}\n");
+                        writeln!(out, "stream_close_delay {STREAM_CLOSE_DELAY}").unwrap();
                         if let Some(proxy) = &route.proxy
                             && (proxy.dial_timeout_seconds.is_some()
                                 || proxy.response_header_timeout_seconds.is_some())

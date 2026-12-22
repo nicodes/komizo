@@ -4,7 +4,7 @@
 
 Komizo installs immutable application releases on an Alpine Linux host using rootful Podman, OpenRC and cgroup v2. Applications declare services, one-shot jobs, static assets, private networks, retained volumes, routes and readiness. Protected host policy grants artifact, resource, hostname and secret authority.
 
-A host Caddy service serves installed static files and routes to private application addresses. Static applications require no application containers. Container services publish no host ports, except one [public UDP port](#public-udp-ports) that an application declares and host policy grants. Workload processes use the numeric identities and capabilities declared by their application.
+A host Caddy service serves installed static files and routes to private application addresses. A route change of one application reloads this shared proxy; open WebSocket and other upgraded connections of every application stay open through the reload for up to ten minutes, unless their own upstream stops first. Then they are closed, WebSocket peers with a close frame, so clients reconnect to the current routes. Static applications require no application containers. Container services publish no host ports, except one [public UDP port](#public-udp-ports) that an application declares and host policy grants. Workload processes use the numeric identities and capabilities declared by their application.
 
 ## Install the owner client
 
