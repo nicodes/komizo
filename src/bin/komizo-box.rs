@@ -10,7 +10,7 @@ fn main() {
     if let Err(error) =
         komizo::deployment::daemon::run(&args, &mut std::io::stdin(), &mut std::io::stdout())
     {
-        eprintln!("komizo-box: {error}");
+        eprintln!("komizo-box: {error:#}");
         std::process::exit(1);
     }
 }
