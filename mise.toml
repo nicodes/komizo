@@ -62,7 +62,7 @@ run = [
   "cargo clippy --locked --offline --all-targets -- -D warnings",
   "cargo clippy --locked --offline --manifest-path crates/api/Cargo.toml --all-targets -- -D warnings",
   { task = "recipe:app:test:lint" },
-  "shellcheck install.sh tests/acceptance/cold-client.sh tests/support/build-native-cli.sh actions/tests/action-descriptions.test.sh",
+  "shellcheck install.sh tests/acceptance/cold-client.sh tests/support/build-native-cli.sh tests/support/trivy-db.sh actions/tests/action-descriptions.test.sh",
   "node --check actions/connect/connect.cjs",
   "node --check actions/connect/cleanup.cjs",
   "node --check actions/connect/host-keys.cjs",
@@ -99,7 +99,8 @@ run = [
 description = "Scan source, both Rust inventories, and the locked UI"
 run = [
   "akros recipe security",
-  "trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --skip-dirs .artifacts --skip-dirs app/node_modules .",
+  "bash tests/support/trivy-db.sh",
+  "trivy fs --skip-db-update --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --skip-dirs .artifacts --skip-dirs app/node_modules .",
   "cargo audit --file Cargo.lock",
   "cargo audit --file crates/api/Cargo.lock",
   "npm --prefix app audit --audit-level high",
