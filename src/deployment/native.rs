@@ -30,6 +30,8 @@ pub struct Native;
 #[path = "service_maintenance.rs"]
 mod service_maintenance;
 
+#[path = "backup_settlement.rs"]
+mod backup_settlement;
 #[path = "task_lifetime.rs"]
 mod task_lifetime;
 #[path = "task_process.rs"]
@@ -475,6 +477,18 @@ fn spawn_task_entry(
     Err(anyhow!("protected native task execution requires Linux"))
 }
 
+/// What a caller that may settle a failed task learns about how it ended.
+#[derive(Debug, Default)]
+struct TaskEnd {
+    /// The runner reported an unsuccessful program and the task error below
+    /// is the program's own failure.
+    program_failed: bool,
+    /// The independent watchdog verified an empty task group and exited
+    /// successfully.
+    watchdog_exited: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_task(
     store: &Store,
     operation_id: &str,
@@ -483,6 +497,7 @@ fn run_task(
     input: &[u8],
     environment: &BTreeMap<String, String>,
     deadline: Instant,
+    mut end: Option<&mut TaskEnd>,
 ) -> Result<()> {
     use std::io::Write;
     ensure!(
@@ -665,6 +680,16 @@ fn run_task(
                 use std::os::unix::process::ExitStatusExt;
                 (status.code(), status.signal())
             });
+        if let Some(end) = end.as_deref_mut() {
+            // Finish the watchdog the way a completed task does, so a caller
+            // can prove it gone. Any anomaly leaves it to its own deadline.
+            end.program_failed = true;
+            end.watchdog_exited =
+                finish_watchdog(&system, &group, &mut owner, &mut watchdog, deadline).is_ok();
+            if end.watchdog_exited {
+                _fence.channel = None;
+            }
+        }
         return Err(super::failure::Failure::new(
             super::failure::Reason::task_failed(kind, exit_code, signal),
             "protected task did not complete successfully",
@@ -695,7 +720,56 @@ fn run_task(
         &journal.join(format!("{kind}-completed.json")),
         &canonical(&json!({"unit_sha256":hash,"exit_code":0}))?,
         0o600,
-    )
+    )?;
+    if let Some(end) = end {
+        end.watchdog_exited = true;
+    }
+    Ok(())
+}
+
+/// After a failed program: kill the task group, wait for it to empty, ask
+/// the watchdog to verify that, and wait a bounded time for it to exit
+/// successfully.
+fn finish_watchdog(
+    system: &System,
+    group: &super::cgroups::Group,
+    owner: &mut std::os::unix::net::UnixStream,
+    watchdog: &mut task_process::Process,
+    deadline: Instant,
+) -> Result<()> {
+    use std::io::Write;
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    System { deadline }.kill_group(group)?;
+    ensure!(
+        system.group_empty(group)?,
+        "failed protected task still has live descendants"
+    );
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| anyhow!("failed task watchdog completion expired"))?;
+    owner.set_read_timeout(Some(remaining))?;
+    owner.set_write_timeout(Some(remaining))?;
+    owner.write_all(b"D")?;
+    let mut acknowledgement = [0_u8];
+    owner.read_exact(&mut acknowledgement)?;
+    ensure!(
+        acknowledgement == *b"D",
+        "task watchdog did not verify the failed task empty"
+    );
+    loop {
+        if let Some(status) = watchdog.try_wait()? {
+            ensure!(
+                status.success(),
+                "failed task watchdog exited unsuccessfully"
+            );
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "failed task watchdog did not exit in time"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn task_intent(store: &Store, operation_id: &str, kind: &str) -> Result<TaskIntent> {
@@ -943,9 +1017,13 @@ fn reconcile_tasks(store: &Store, operation: &Operation, system: &System) -> Res
                 &store::read_protected(&journal.join("admission.json"), MAX_DOCUMENT_BYTES)?,
                 MAX_DOCUMENT_BYTES,
             )?;
+            // An owner recovery cleans another operation; a failed backup
+            // cleans its own capture effects before it may end as failed.
             ensure!(
-                admission["action"] == "recover"
-                    && admission["target_operation"] == intent.request_operation_id,
+                (admission["action"] == "recover"
+                    && admission["target_operation"] == intent.request_operation_id)
+                    || (admission["action"] == "backup"
+                        && intent.request_operation_id == operation.operation_id),
                 "cleanup task does not select its admitted interrupted operation"
             );
         } else {
@@ -984,70 +1062,90 @@ fn reconcile_tasks(store: &Store, operation: &Operation, system: &System) -> Res
     Ok(())
 }
 
-fn cleanup_captures(
-    store: &Store,
-    interrupted: &Operation,
-    job: &Job,
-    operation: &mut Operation,
-) -> Result<()> {
-    let journal = store.root.join("journal").join(&interrupted.operation_id);
-    if !journal.join("capture-helpers").try_exists()?
-        && !store
+/// Capture helper leases or a plaintext staging marker of this operation exist.
+fn capture_residue(store: &Store, operation_id: &str) -> Result<bool> {
+    Ok(store
+        .root
+        .join("journal")
+        .join(operation_id)
+        .join("capture-helpers")
+        .try_exists()?
+        || store
             .root
             .join("exports")
-            .join(&interrupted.operation_id)
+            .join(operation_id)
             .join(".capture-staging.json")
-            .try_exists()?
-    {
-        return Ok(());
-    }
+            .try_exists()?)
+}
+
+/// The original bundle's reconcile task for one operation's capture effects.
+struct CaptureCleanup {
+    task: ProtectedTask,
+    input: Vec<u8>,
+    environment: BTreeMap<String, String>,
+    deadline: Instant,
+}
+
+fn capture_cleanup(store: &Store, target: &Operation, deadline: Instant) -> Result<CaptureCleanup> {
+    let journal = store.root.join("journal").join(&target.operation_id);
     let original: Policy = serde_json::from_value(bounded_value(
         &store::read_protected(&journal.join("policy.json"), MAX_DOCUMENT_BYTES)?,
         MAX_DOCUMENT_BYTES,
     )?)?;
     ensure!(
-        original.application == interrupted.application,
+        original.application == target.application,
         "capture recovery policy belongs to another application"
     );
     let task = original
         .backup
-        .as_ref()
         .ok_or_else(|| anyhow!("interrupted capture has no original protected cleanup bundle"))?;
-    let deadline = job.deadline.min(Instant::now() + Duration::from_secs(300));
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(300));
     let unix =
         controller::now()? + deadline.saturating_duration_since(Instant::now()).as_secs() as i64;
     let input = canonical(
-        &json!({"kind":"komizo.capture-reconcile","version":1,"application":interrupted.application,"instance":interrupted.instance,"operation_id":interrupted.operation_id,"deadline_unix":unix}),
+        &json!({"kind":"komizo.capture-reconcile","version":1,"application":target.application,"instance":target.instance,"operation_id":target.operation_id,"deadline_unix":unix}),
     )?;
     let environment = BTreeMap::from([
         ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
         ("HOME".into(), "/root".into()),
         ("LANG".into(), "C.UTF-8".into()),
-        ("KOMIZO_APPLICATION".into(), interrupted.application.clone()),
-        ("KOMIZO_INSTANCE".into(), interrupted.instance.clone()),
-        (
-            "KOMIZO_OPERATION_ID".into(),
-            interrupted.operation_id.clone(),
-        ),
+        ("KOMIZO_APPLICATION".into(), target.application.clone()),
+        ("KOMIZO_INSTANCE".into(), target.instance.clone()),
+        ("KOMIZO_OPERATION_ID".into(), target.operation_id.clone()),
         ("KOMIZO_DEADLINE_UNIX".into(), unix.to_string()),
     ]);
-    advance(store, operation, "staging")?;
-    advance(store, operation, "jobs")?;
+    Ok(CaptureCleanup {
+        task,
+        input,
+        environment,
+        deadline,
+    })
+}
+
+/// Run the cleanup as a `reconcile` task of `runner`, which is either an
+/// owner recovery or the failed backup itself, already in its `jobs` phase.
+fn run_capture_cleanup(
+    store: &Store,
+    target: &Operation,
+    runner: &str,
+    cleanup: &CaptureCleanup,
+) -> Result<()> {
     run_task(
         store,
-        &operation.operation_id,
+        runner,
         "reconcile",
-        task,
-        &input,
-        &environment,
-        deadline,
+        &cleanup.task,
+        &cleanup.input,
+        &cleanup.environment,
+        cleanup.deadline,
+        None,
     )?;
     let receipt = bounded_value(
         &store::read_protected(
             &store
                 .root
                 .join("journal")
-                .join(&operation.operation_id)
+                .join(runner)
                 .join("reconcile-output.json"),
             16384,
         )?,
@@ -1070,19 +1168,38 @@ fn cleanup_captures(
                 && fields.iter().all(|field| value.contains_key(*field)))
             && receipt["kind"] == "komizo.capture-reconciled"
             && receipt["version"] == 1
-            && receipt["application"] == interrupted.application
-            && receipt["instance"] == interrupted.instance
-            && receipt["operation_id"] == interrupted.operation_id
+            && receipt["application"] == target.application
+            && receipt["instance"] == target.instance
+            && receipt["operation_id"] == target.operation_id
             && receipt["helpers_absent"] == true
             && receipt["helpers"].as_u64().is_some_and(|count| count <= 64)
             && receipt["orphan_plaintext_removed"].is_boolean(),
         "protected capture cleanup did not confirm exact owned absence"
     );
     store::atomic(
-        &journal.join("capture-reconciled.json"),
+        &store
+            .root
+            .join("journal")
+            .join(&target.operation_id)
+            .join("capture-reconciled.json"),
         &canonical(&receipt)?,
         0o600,
     )
+}
+
+fn cleanup_captures(
+    store: &Store,
+    interrupted: &Operation,
+    job: &Job,
+    operation: &mut Operation,
+) -> Result<()> {
+    if !capture_residue(store, &interrupted.operation_id)? {
+        return Ok(());
+    }
+    let cleanup = capture_cleanup(store, interrupted, job.deadline)?;
+    advance(store, operation, "staging")?;
+    advance(store, operation, "jobs")?;
+    run_capture_cleanup(store, interrupted, &operation.operation_id, &cleanup)
 }
 
 fn validate_service_intent(
@@ -1812,6 +1929,7 @@ fn prepare_preview(
             ("LANG".into(), "C.UTF-8".into()),
         ]),
         deadline,
+        None,
     )?;
     store::atomic(&marker, &expected, 0o600)
 }
@@ -4062,12 +4180,42 @@ fn readiness(
     Ok(())
 }
 
+/// How far a backup got, for deciding whether its failure left nothing behind.
+#[derive(Debug, Default)]
+struct BackupProgress {
+    stage: BackupStage,
+    task: TaskEnd,
+}
+impl BackupProgress {
+    /// Only the program's own failure, or a refused export of a completed
+    /// task, can settle; setup, watchdog, deadline and recording failures
+    /// cannot.
+    fn stopped(&self) -> backup_settlement::Stopped {
+        match self.stage {
+            BackupStage::Task if self.task.program_failed => {
+                backup_settlement::Stopped::ProgramFailed
+            }
+            BackupStage::Verifying => backup_settlement::Stopped::ExportRefused,
+            _ => backup_settlement::Stopped::Other,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BackupStage {
+    #[default]
+    Preparing,
+    Task,
+    Verifying,
+    Recording,
+}
+
 fn backup(
     store: &Store,
     policy: &Policy,
     installed: &Installed,
     operation: &mut Operation,
     deadline: Instant,
+    progress: &mut BackupProgress,
 ) -> Result<()> {
     let _disk_lease = retention::staging_lease(store, deadline)?;
     let task = policy
@@ -4115,6 +4263,7 @@ fn backup(
     if operation.phase == "staging" {
         advance(store, operation, "jobs")?;
     }
+    progress.stage = BackupStage::Task;
     run_task(
         store,
         &operation.operation_id,
@@ -4123,7 +4272,9 @@ fn backup(
         &input,
         &environment,
         deadline,
+        Some(&mut progress.task),
     )?;
+    progress.stage = BackupStage::Verifying;
     ensure!(
         fs::read_dir(&directory)?.count() == 2,
         "backup emitted an unrecognized export"
@@ -4161,6 +4312,7 @@ fn backup(
             }),
         "backup receipt differs from installed source authority"
     );
+    progress.stage = BackupStage::Recording;
     operation.backup = Some(store::Backup {
         status: "ready".into(),
         release_digest: Some(installed.release_digest.clone()),
@@ -4168,15 +4320,194 @@ fn backup(
     });
     store.save_operation(operation)?;
     store::atomic(
-        &store.root.join("backups").join(format!(
-            "{}.json",
-            Store::instance_key(&installed.application, &installed.instance)?
-        )),
+        &backup_pointer(store, installed)?,
         &canonical(
             &json!({"operation_id":operation.operation_id,"release_digest":installed.release_digest,"installed_operation_id":installed.operation_id,"created_at":controller::now()?}),
         )?,
         0o600,
     )
+}
+
+fn backup_pointer(store: &Store, installed: &Installed) -> Result<PathBuf> {
+    Ok(store.root.join("backups").join(format!(
+        "{}.json",
+        Store::instance_key(&installed.application, &installed.instance)?
+    )))
+}
+
+/// The bytes of the backup pointer, or `None` when there is none.
+fn read_backup_pointer(store: &Store, installed: &Installed) -> Result<Option<Vec<u8>>> {
+    let path = backup_pointer(store, installed)?;
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    Ok(Some(store::read_protected(&path, 4096)?))
+}
+
+/// A requested backup on its own. A failure that provably left nothing
+/// behind ends the operation as `failed`; any other failure, and every
+/// backup inside `start` or `deploy`, still awaits owner reconciliation.
+fn standalone_backup(
+    store: &Store,
+    policy: &Policy,
+    installed: &Installed,
+    operation: &mut Operation,
+    job: &Job,
+) -> Result<()> {
+    // Read before anything else; an unreadable pointer is simply unproven.
+    let pointer = read_backup_pointer(store, installed);
+    let mut progress = BackupProgress::default();
+    let Err(error) = backup(
+        store,
+        policy,
+        installed,
+        operation,
+        job.deadline,
+        &mut progress,
+    ) else {
+        return Ok(());
+    };
+    if operation.phase != "jobs" {
+        // Before `jobs` the worker already ends it as failed; nothing ran.
+        return Err(error);
+    }
+    let stopped = progress.stopped();
+    let mut facts = BackupFacts {
+        store,
+        operation,
+        installed,
+        pointer,
+        watchdog_exited: progress.task.watchdog_exited,
+        deadline: job.deadline,
+    };
+    let saved = operation.backup.is_some();
+    match backup_settlement::decide(&mut facts, stopped, saved) {
+        backup_settlement::Verdict::Settled => Err(error.context(super::failure::Settled)),
+        backup_settlement::Verdict::Blocked { proof, expired } => Err(error.context(format!(
+            "failed backup awaits owner reconciliation: {} {}",
+            proof.code(),
+            if expired {
+                "not proven before the deadline"
+            } else {
+                "not proven"
+            }
+        ))),
+    }
+}
+
+struct BackupFacts<'a> {
+    store: &'a Store,
+    operation: &'a Operation,
+    installed: &'a Installed,
+    pointer: Result<Option<Vec<u8>>>,
+    watchdog_exited: bool,
+    deadline: Instant,
+}
+
+impl backup_settlement::Facts for BackupFacts<'_> {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+    fn pointer_unchanged(&mut self) -> Result<bool> {
+        let before = self
+            .pointer
+            .as_ref()
+            .map_err(|_| anyhow!("backup pointer was unreadable before the backup"))?;
+        Ok(read_backup_pointer(self.store, self.installed)? == *before)
+    }
+    fn installed_unchanged(&mut self) -> Result<bool> {
+        let operation = &self.operation;
+        let admitted: Installed = serde_json::from_slice(&store::read_protected(
+            &self
+                .store
+                .root
+                .join("journal")
+                .join(&operation.operation_id)
+                .join("previous.json"),
+            MAX_DOCUMENT_BYTES,
+        )?)?;
+        let current = self
+            .store
+            .installed(&operation.application, &operation.instance)?
+            .ok_or_else(|| anyhow!("installed record disappeared"))?;
+        Ok(serde_json::to_value(&admitted)? == serde_json::to_value(&current)?)
+    }
+    fn quiesce_tasks(&mut self) -> Result<()> {
+        reconcile_tasks(
+            self.store,
+            self.operation,
+            &System {
+                deadline: self.deadline,
+            },
+        )
+    }
+    fn watchdog_exited(&self) -> bool {
+        self.watchdog_exited
+    }
+    fn capture_residue(&mut self) -> Result<bool> {
+        capture_residue(self.store, &self.operation.operation_id)
+    }
+    fn clean_captures(&mut self) -> Result<()> {
+        let cleanup = capture_cleanup(self.store, self.operation, self.deadline)?;
+        run_capture_cleanup(
+            self.store,
+            self.operation,
+            &self.operation.operation_id,
+            &cleanup,
+        )?;
+        ensure!(
+            !self
+                .store
+                .root
+                .join("exports")
+                .join(&self.operation.operation_id)
+                .join(".capture-staging.json")
+                .try_exists()?,
+            "capture plaintext staging marker remains"
+        );
+        Ok(())
+    }
+    fn jobs_empty(&mut self) -> Result<bool> {
+        super::cgroups::jobs_empty(&self.operation.application, &self.operation.instance)
+    }
+    fn remove_export(&mut self) -> Result<()> {
+        let directory = self
+            .store
+            .root
+            .join("exports")
+            .join(&self.operation.operation_id);
+        let Some(metadata) = fs::symlink_metadata(&directory)
+            .map(Some)
+            .or_else(|error| {
+                (error.kind() == std::io::ErrorKind::NotFound)
+                    .then_some(None)
+                    .ok_or(error)
+            })?
+        else {
+            return Ok(());
+        };
+        ensure!(
+            metadata.is_dir(),
+            "backup export directory is not a directory"
+        );
+        let mut partial = Vec::new();
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            ensure!(
+                ["snapshot.cms", "receipt.json"]
+                    .iter()
+                    .any(|name| entry.file_name() == *name)
+                    && entry.file_type()?.is_file(),
+                "backup export directory holds an unrecognized entry"
+            );
+            partial.push(entry.path());
+        }
+        for path in partial {
+            fs::remove_file(path)?;
+        }
+        fs::remove_dir(&directory)?;
+        Ok(())
+    }
 }
 
 pub fn file_hash(mut file: fs::File) -> Result<String> {
@@ -4637,7 +4968,7 @@ impl Native {
                         installed.desired_running,
                         "a deliberately stopped instance cannot produce a logical backup"
                     );
-                    backup(store, policy, &installed, operation, job.deadline)?;
+                    standalone_backup(store, policy, &installed, operation, job)?;
                 } else {
                     ensure!(
                         !prepared_path(store, application, instance)?.try_exists()?,
@@ -4741,7 +5072,16 @@ impl Native {
                                 )?;
                             }
                         }
-                        backup(store, policy, &installed, operation, job.deadline)?;
+                        // Inside a start, a failed backup always awaits owner
+                        // reconciliation: no settlement is attempted here.
+                        backup(
+                            store,
+                            policy,
+                            &installed,
+                            operation,
+                            job.deadline,
+                            &mut BackupProgress::default(),
+                        )?;
                     }
                     if operation.phase == "staging" {
                         advance(store, operation, "jobs")?;
@@ -5325,6 +5665,109 @@ mod startup_asset_tests {
 #[cfg(test)]
 mod recovery_tests {
     use super::*;
+
+    /// A failed backup's own capture cleanup task passes the admission
+    /// check of a later owner recovery; a cleanup task of any other
+    /// admission, or one that selects another operation, does not.
+    #[test]
+    fn only_a_failed_program_or_a_refused_export_can_settle_a_backup() {
+        use backup_settlement::Stopped;
+        let progress = |stage, program_failed| BackupProgress {
+            stage,
+            task: TaskEnd {
+                program_failed,
+                watchdog_exited: true,
+            },
+        };
+        for (stage, program_failed, expected) in [
+            (BackupStage::Preparing, false, Stopped::Other),
+            (BackupStage::Task, false, Stopped::Other),
+            (BackupStage::Task, true, Stopped::ProgramFailed),
+            (BackupStage::Verifying, false, Stopped::ExportRefused),
+            (BackupStage::Recording, false, Stopped::Other),
+        ] {
+            assert_eq!(progress(stage, program_failed).stopped(), expected);
+        }
+        // A backup inside start begins from the same default, and its
+        // caller never consults it.
+        assert_eq!(BackupProgress::default().stopped(), Stopped::Other);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_recovery_or_the_failed_backup_itself_may_own_a_cleanup_task() {
+        let refusal = "cleanup task does not select its admitted interrupted operation";
+        let id = "a".repeat(32);
+        for (action, selected, allowed) in [
+            ("backup", id.clone(), true),
+            ("backup", "b".repeat(32), false),
+            ("deploy", id.clone(), false),
+            ("start", id.clone(), false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::new(directory.path().join("state")).unwrap();
+            let journal = store.root.join("journal").join(&id);
+            let request = canonical(&json!({"kind":"komizo.capture-reconcile","version":1,
+                "application":"mailroom","instance":"production","operation_id":selected,
+                "deadline_unix":1}))
+            .unwrap();
+            store::atomic(&journal.join("reconcile-request.json"), &request, 0o600).unwrap();
+            let digest = format!("sha256:{}", "c".repeat(64));
+            let intent = TaskIntent {
+                kind: "komizo.task".into(),
+                version: 1,
+                application: "mailroom".into(),
+                instance: "production".into(),
+                operation_id: id.clone(),
+                task: "reconcile".into(),
+                unit: format!("komizo-reconcile-{id}.service"),
+                unit_sha256: digest.clone(),
+                program: "/usr/local/lib/komizo/backup.bundle".into(),
+                program_sha256: digest,
+                request_sha256: document_digest(&request),
+                request_operation_id: selected.clone(),
+                environment: BTreeMap::new(),
+                boot_id: "boot".into(),
+                deadline_monotonic_ns: 1,
+            };
+            store::atomic(
+                &journal.join("reconcile-task.json"),
+                &serde_json::to_vec(&intent).unwrap(),
+                0o600,
+            )
+            .unwrap();
+            store::atomic(
+                &journal.join("admission.json"),
+                &serde_json::to_vec(&json!({"kind":"komizo.admission","version":1,
+                    "operation_id":id,"action":action,"target_operation":null}))
+                .unwrap(),
+                0o600,
+            )
+            .unwrap();
+            let operation = Operation {
+                kind: "komizo.operation".into(),
+                version: 1,
+                operation_id: id.clone(),
+                application: "mailroom".into(),
+                instance: "production".into(),
+                release_digest: format!("sha256:{}", "d".repeat(64)),
+                phase: "needs_reconciliation".into(),
+                ok: false,
+                previous_release_digest: None,
+                reconciliation_required: true,
+                backup: None,
+            };
+            let system = System {
+                deadline: Instant::now() + Duration::from_secs(5),
+            };
+            // Past the admission check the host's own task groups decide;
+            // only the admission refusal is asserted here.
+            let refused = reconcile_tasks(&store, &operation, &system)
+                .err()
+                .is_some_and(|error| format!("{error:#}").contains(refusal));
+            assert_eq!(refused, !allowed, "{action} selecting {selected}");
+        }
+    }
     #[test]
     fn only_fully_verified_healthy_reads_skip_the_effect_lease_boundary() {
         assert!(!maintenance_commit_required(&Ok(Some(true)), false, None));

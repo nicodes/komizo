@@ -405,40 +405,100 @@ def restored_first_start(report):
     report['checks']['restored_first_start_backup_before_migration']='passed'
 
 
-def failed_task_evidence(report):
-    """A failing protected backup keeps root-only, metadata-first evidence.
+# A synthetic bundle for the capture cleanup path. Its backup leaves one
+# helper lease and plaintext staging behind, then exits 3, as a capture that
+# failed after starting a helper does. Its reconcile mode removes both and
+# confirms the absence, unless the one-time failure flag exists.
+CLEANUP_BACKUP = b'''#!/usr/bin/python3
+import json,os,pathlib,shutil,sys
+request=json.load(sys.stdin)
+root=pathlib.Path('/var/lib/komizo')
+if request['kind']=='komizo.capture-reconcile':
+    flag=pathlib.Path('/root/native-host/capture-cleanup-fails-once')
+    if flag.exists():
+        flag.unlink();sys.stderr.write('cleanup failing on purpose\\n');sys.exit(4)
+    operation=request['operation_id'];helpers=root/'journal'/operation/'capture-helpers'
+    count=len(list(helpers.iterdir())) if helpers.exists() else 0
+    if helpers.exists():shutil.rmtree(helpers)
+    output=root/'exports'/operation;marker=output/'.capture-staging.json';removed=False
+    if marker.exists():
+        stage=pathlib.Path(json.loads(marker.read_text())['path'])
+        if stage.parent!=output:raise SystemExit('staging escaped its operation')
+        if stage.exists():shutil.rmtree(stage);removed=True
+        marker.unlink()
+    sys.stdout.write(json.dumps({'kind':'komizo.capture-reconciled','version':1,'application':request['application'],
+        'instance':request['instance'],'operation_id':operation,'helpers':count,'helpers_absent':True,
+        'orphan_plaintext_removed':removed},sort_keys=True))
+    sys.exit(0)
+assert request['kind']=='komizo.backup-request'
+operation=request['operation_id'];output=pathlib.Path(request['output_directory'])
+helpers=root/'journal'/operation/'capture-helpers';helpers.mkdir(mode=0o700)
+(helpers/(operation+'.json')).write_text(json.dumps({'operation_id':operation,'phase':'created'}))
+stage=output/'.export-fixture';stage.mkdir(mode=0o700);(stage/'plaintext').write_text('owned plaintext')
+marker=output/'.capture-staging.json';marker.write_text(json.dumps({'path':str(stage)}));marker.chmod(0o600)
+sys.stderr.write('capture failing on purpose after its helper started\\n')
+sys.exit(3)
+'''
 
-    The failed backup leaves its instance awaiting owner reconciliation;
-    owner recovery resolves it before this returns, so later steps and the
-    reboot check see a resolved, maintained instance."""
-    app='livebox';probe='komizo evidence probe: failing on purpose\n'
-    program=ROOT/'failing-backup.py'
-    body=('#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nsys.stderr.write('+repr(probe)+')\nsys.stderr.flush()\nsys.exit(3)\n').encode()
+
+def failing_backup(app, name, body):
+    """Submit one owner backup with a reviewed failing program."""
+    program=ROOT/name
     write(program,body,0o700)
     path=Path('/etc/komizo/apps/'+app+'.json');saved=path.read_bytes();policy=json.loads(saved)
     policy['backup']={'program':str(program),'sha256':registry.digest(body),'timeout_seconds':30,
         'max_export_bytes':1<<20,'services':['api']}
     try:
         write(path,policy)
-        receipt=runtime.submit(runtime.request(app,'backup',runtime.installed(app)['release_digest']))
+        return runtime.submit(runtime.request(app,'backup',runtime.installed(app)['release_digest']))
     finally:write(path,saved)
+
+
+def failed_operation(receipt, phase, facts):
+    """The receipt, failure record and line agree with the task's own status."""
     operation=receipt.get('operation_id')
-    if receipt.get('kind')!='komizo.operation' or receipt.get('ok') is not False or not isinstance(operation,str):
-        raise ValueError('failing protected backup did not end as a failed operation')
+    if (receipt.get('kind')!='komizo.operation' or receipt.get('ok') is not False or not isinstance(operation,str)
+            or receipt.get('phase')!=phase or receipt.get('reconciliation_required') is not (phase=='needs_reconciliation')):
+        raise ValueError('failing protected backup did not end as '+phase+': '+json.dumps(
+            {key:receipt.get(key) for key in ['kind','phase','ok','reconciliation_required']}))
     journal=Path('/var/lib/komizo/journal')/operation
     failure=journal/'failure.json'
-    if 'evidence probe' in json.dumps(receipt) or (failure.exists() and 'evidence probe' in failure.read_text()):
-        raise ValueError('task standard error reached a receipt or failure record')
-    # The failure reason and the line name the program's own status, as the
-    # task diagnostic record does, and never its text.
-    facts={'task':'backup','exit_code':3}
     recorded=json.loads(failure.read_text()) if failure.exists() else {}
-    lines=[(d.get('operation_id'),d.get('reason'),d.get('facts')) for d in runtime.LAST_DIAGNOSTICS]
-    if (recorded.get('reason'),recorded.get('facts'))!=('task_failed',facts) or lines!=[(operation,'task_failed',facts)] \
-            or 'evidence probe' in json.dumps(runtime.LAST_DIAGNOSTICS):
+    lines=[(d.get('operation_id'),d.get('phase'),d.get('reason'),d.get('facts')) for d in runtime.LAST_DIAGNOSTICS]
+    # The task failed in jobs whatever the outcome; the record keeps that phase.
+    if ((recorded.get('phase'),recorded.get('code'),recorded.get('reason'),recorded.get('facts'))!=('jobs','jobs_failed','task_failed',facts)
+            or lines!=[(operation,'jobs','task_failed',facts)] or 'on purpose' in json.dumps(runtime.LAST_DIAGNOSTICS)
+            or 'on purpose' in json.dumps(receipt) or 'on purpose' in failure.read_text()):
         raise ValueError('failed task reason differs from its program status: '+json.dumps(lines))
+    return operation,journal
+
+
+def unresolved_operations(app):
+    return {row['operation_id'] for row in json.loads(run([BINARY,'operations','--application',app,'--unresolved']).stdout)['operations']}
+
+
+def failed_task_evidence(report):
+    """A failed standalone backup that left nothing behind ends as failed.
+
+    It keeps root-only, metadata-first evidence and never blocks the next
+    backup or a deploy. Leftover capture helpers are cleaned by the bundle's
+    reconcile task inside the failed operation; when that cleanup fails the
+    operation awaits owner reconciliation, which this resolves before it
+    returns, so later steps and the reboot check see a maintained instance."""
+    app='livebox';probe='komizo evidence probe: failing on purpose\n'
+    body=('#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nsys.stderr.write('+repr(probe)+')\nsys.stderr.flush()\nsys.exit(3)\n').encode()
+    facts={'task':'backup','exit_code':3}
+    release=runtime.installed(app)['release_digest']
+    receipt=failing_backup(app,'failing-backup.py',body)
+    operation,journal=failed_operation(receipt,'failed',facts)
     unit='komizo-backup-'+operation+'.service'
     runtime.until(lambda:group_empty('/komizo/control/'+unit),seconds=15)
+    if (Path('/sys/fs/cgroup/komizo/control')/unit).exists():
+        raise ValueError('settled backup kept its protected task group')
+    if (Path('/var/lib/komizo/exports')/operation).exists():
+        raise ValueError('settled backup kept its export directory')
+    reconciled=json.loads((journal/'backup-reconciled.json').read_text())
+    if reconciled.get('inactive') is not True:raise ValueError('settled backup lacks its task quiescence record')
     diagnostic=journal/'backup-diagnostic.json'
     status=diagnostic.lstat()
     if not diagnostic.is_file() or diagnostic.is_symlink() or status.st_mode&0o777!=0o600 or status.st_uid!=0:
@@ -468,24 +528,67 @@ def failed_task_evidence(report):
     rows=[row for row in listed['operations'] if row['operation_id']==operation]
     if len(rows)!=1 or rows[0]['task_diagnostics']!=['backup'] or 'evidence probe' in json.dumps(listed):
         raise ValueError('failed operation listing lost its task diagnostic or exposed its text')
-    if (receipt.get('phase')!='needs_reconciliation' or quiet.get('unresolved') is not True
-            or operation not in {row['operation_id'] for row in json.loads(run([BINARY,'operations','--application',app,'--unresolved']).stdout)['operations']}):
-        raise ValueError('failed protected backup did not await owner reconciliation')
+    if quiet.get('unresolved') is not False or operation in unresolved_operations(app):
+        raise ValueError('settled failed backup awaits owner reconciliation')
+    report['checks'].update({'failed_task_diagnostic_root_only':'passed','failed_task_cgroup_empty':'passed',
+        'operation_evidence_metadata_by_default':'passed','operation_evidence_redacted_text_on_request':'passed',
+        'failed_backup_settles_without_reconciliation':'passed'})
+
+    # The next backup is admitted without owner recovery. It leaves a helper
+    # lease and plaintext staging, which its own reconcile task removes.
+    cleaned=failing_backup(app,'failing-capture.py',CLEANUP_BACKUP)
+    helper_operation,helper_journal=failed_operation(cleaned,'failed',facts)
+    if helper_operation==operation:raise ValueError('next backup reused the failed operation')
+    task_completed('reconcile',helper_operation)
+    confirmed=json.loads((helper_journal/'capture-reconciled.json').read_text())
+    if (confirmed.get('helpers_absent') is not True or confirmed.get('helpers')!=1
+            or confirmed.get('orphan_plaintext_removed') is not True or confirmed.get('operation_id')!=helper_operation):
+        raise ValueError('failed capture lacks its exact in-operation helper cleanup receipt')
+    if (helper_journal/'capture-helpers').exists() or (Path('/var/lib/komizo/exports')/helper_operation).exists():
+        raise ValueError('failed capture left helpers or plaintext staging behind')
+    if helper_operation in unresolved_operations(app):raise ValueError('cleaned failed capture awaits owner reconciliation')
+    report['checks']['failed_backup_capture_cleanup_in_operation']='passed'
+
+    # A deploy is admitted too, without owner recovery.
+    stored=(Path('/var/lib/komizo/releases')/(release[7:]+'.json')).read_bytes()
+    document=json.loads(stored)
+    if registry.digest(registry.canonical(document))!=release:raise ValueError('installed release document differs from its identity')
+    deployed=runtime.submit(runtime.request(app,'deploy',release,release=document))
+    if not deployed.get('ok') or deployed.get('phase')!='ready' or runtime.installed(app)['release_digest']!=release:
+        raise ValueError('deploy after a failed backup was not admitted: '+json.dumps(
+            {key:deployed.get(key) for key in ['kind','phase','ok','reconciliation_required']}))
+    runtime.until(lambda:b'a'*40 in runtime.fetch(app,release),seconds=30)
+    report['checks']['failed_backup_admits_next_backup_and_deploy']='passed'
+
+    # When the cleanup fails, the failed capture awaits owner reconciliation.
+    flag=ROOT/'capture-cleanup-fails-once';flag.write_text('once')
+    try:blocked=failing_backup(app,'failing-capture.py',CLEANUP_BACKUP)
+    finally:
+        consumed=not flag.exists();flag.unlink(missing_ok=True)
+    blocked_operation,blocked_journal=failed_operation(blocked,'needs_reconciliation',facts)
+    if not consumed or not (blocked_journal/'capture-helpers').exists():
+        raise ValueError('failed capture cleanup did not run or did not leave its helper evidence')
+    if not (blocked_journal/'reconcile-task.json').is_file() or (blocked_journal/'reconcile-completed.json').exists():
+        raise ValueError('failed in-operation cleanup was not admitted or claimed success')
+    if blocked_operation not in unresolved_operations(app):
+        raise ValueError('failed capture cleanup did not await owner reconciliation')
+    refused=failing_backup(app,'failing-backup.py',body)
+    if (refused.get('kind')!='komizo.error' or [(d.get('reason'),d.get('facts')) for d in runtime.LAST_DIAGNOSTICS]
+            !=[('instance_needs_reconciliation',{'operation_id':blocked_operation})]):
+        raise ValueError('unresolved failed capture did not block the next backup')
     # Resolve it the reviewed way, so the instance stays maintained and served.
-    release=runtime.installed(app)['release_digest']
-    recovered=runtime.submit(runtime.request(app,'recover',release,operation=operation))
+    recovered=runtime.submit(runtime.request(app,'recover',release,operation=blocked_operation))
     if not recovered.get('ok') or recovered.get('phase')!='ready':
         raise ValueError('owner recovery did not resolve the failed protected backup')
-    after=json.loads(run([BINARY,'operation','show',operation]).stdout)
-    unresolved=json.loads(run([BINARY,'operations','--application',app,'--unresolved']).stdout)
+    after=json.loads(run([BINARY,'operation','show',blocked_operation]).stdout)
     if (after.get('unresolved') is not False or after['reconciliation'].get('resolved_by')!=recovered['operation_id']
-            or unresolved['operations'] or not diagnostic.is_file()
-            or after['tasks']['backup']['diagnostic']['stored_tail_sha256']!=registry.digest(text.encode())
+            or unresolved_operations(app) or not (blocked_journal/'backup-diagnostic.json').is_file()
+            or after['tasks']['backup']['diagnostic']['exit_code']!=3
+            or not (blocked_journal/'capture-reconciled.json').is_file()
             or runtime.installed(app)['release_digest']!=release):
         raise ValueError('recovered backup lost its evidence or left the instance unresolved')
     runtime.until(lambda:b'a'*40 in runtime.fetch(app,release),seconds=30)
-    report['checks'].update({'failed_task_diagnostic_root_only':'passed','failed_task_cgroup_empty':'passed',
-        'operation_evidence_metadata_by_default':'passed','operation_evidence_redacted_text_on_request':'passed',
+    report['checks'].update({'failed_backup_cleanup_failure_blocks':'passed',
         'failed_task_owner_recovery_keeps_evidence':'passed'})
 
 
