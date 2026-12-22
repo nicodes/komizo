@@ -10,6 +10,7 @@ use std::{
         unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug)]
@@ -508,14 +509,38 @@ pub fn atomic(path: &Path, body: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
+/// How long a reader waits for an atomic replacement of the record it opened
+/// to finish. A rename that replaces a file drops the old inode's link count
+/// a moment before the name reaches the new file, so an open in that moment
+/// finds an unlinked inode. The moment is normally microseconds, but a
+/// preempted writer can stretch it to a scheduler time slice or more on a
+/// loaded host; one second covers that with a wide margin and stays far
+/// below every operation and request deadline that reads records.
+const REPLACEMENT_BUDGET: Duration = Duration::from_secs(1);
+const FIRST_REPLACEMENT_PAUSE: Duration = Duration::from_micros(50);
+const LONGEST_REPLACEMENT_PAUSE: Duration = Duration::from_millis(4);
+
 pub fn open_protected(path: &Path, maximum: u64) -> Result<File> {
-    for _ in 0..16 {
+    open_protected_within(path, maximum, REPLACEMENT_BUDGET, |path| {
         // O_NONBLOCK keeps a FIFO or device at a protected path from blocking
         // the open; anything that is not a regular file is refused below.
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?;
+            .open(path)
+    })
+}
+
+fn open_protected_within(
+    path: &Path,
+    maximum: u64,
+    budget: Duration,
+    mut open: impl FnMut(&Path) -> io::Result<File>,
+) -> Result<File> {
+    let started = Instant::now();
+    let mut pause = None;
+    loop {
+        let file = open(path)?;
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file()
@@ -540,11 +565,27 @@ pub fn open_protected(path: &Path, maximum: u64) -> Result<File> {
         }
         // An atomic replacement can unlink the opened old inode before fstat.
         // Reopen the named successor and apply every check again; never accept
-        // an unlinked descriptor or a multiply linked protected file.
+        // an unlinked descriptor or a multiply linked protected file. Wait for
+        // the rename to switch the name: yield first, then back off, bounded
+        // by a monotonic budget so a name that stays unlinked still fails.
+        drop(file);
+        let elapsed = started.elapsed();
+        if elapsed >= budget {
+            return Err(anyhow!(
+                "protected file was repeatedly replaced while opening"
+            ));
+        }
+        match pause {
+            None => {
+                std::thread::yield_now();
+                pause = Some(FIRST_REPLACEMENT_PAUSE);
+            }
+            Some(current) => {
+                std::thread::sleep(current.min(budget - elapsed));
+                pause = Some((current * 2).min(LONGEST_REPLACEMENT_PAUSE));
+            }
+        }
     }
-    Err(anyhow!(
-        "protected file was repeatedly replaced while opening"
-    ))
 }
 
 pub fn read_protected(path: &Path, maximum: usize) -> Result<Vec<u8>> {
@@ -794,5 +835,125 @@ impl Store {
             }
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn operation(phase: &str) -> Operation {
+        Operation {
+            kind: "komizo.operation".into(),
+            version: 1,
+            operation_id: "c".repeat(32),
+            application: "example".into(),
+            instance: "production".into(),
+            release_digest: format!("sha256:{}", "a".repeat(64)),
+            phase: phase.into(),
+            ok: false,
+            previous_release_digest: None,
+            reconciliation_required: false,
+            backup: None,
+        }
+    }
+
+    #[test]
+    fn reads_never_fail_while_their_record_is_replaced() {
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let store = Store::new(dir.path().join("state")).unwrap();
+        let versions = [operation("admitted"), operation("staging")];
+        let bodies: Vec<Vec<u8>> = versions
+            .iter()
+            .map(|version| serde_json::to_vec(version).unwrap())
+            .collect();
+        store.save_operation(&versions[0]).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(2));
+        let writer = {
+            let (store, done, barrier) = (store.clone(), done.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                struct Finished(Arc<AtomicBool>);
+                impl Drop for Finished {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _finished = Finished(done);
+                barrier.wait();
+                let started = Instant::now();
+                let mut replacements = 0;
+                while replacements < 3000 && started.elapsed() < Duration::from_secs(2) {
+                    store
+                        .save_operation(&versions[(replacements + 1) % 2])
+                        .unwrap();
+                    replacements += 1;
+                }
+                replacements
+            })
+        };
+        barrier.wait();
+        let id = "c".repeat(32);
+        let (mut reads, mut failures) = (0usize, Vec::new());
+        while !done.load(Ordering::SeqCst) {
+            match store.operation(&id) {
+                Ok(read) => {
+                    assert!(bodies.contains(&serde_json::to_vec(&read).unwrap()));
+                    reads += 1;
+                }
+                Err(error) => failures.push(error.to_string()),
+            }
+        }
+        let replacements = writer.join().unwrap();
+        assert!(
+            failures.is_empty(),
+            "{} of {} reads failed during {replacements} replacements: {:?}",
+            failures.len(),
+            reads + failures.len(),
+            failures.first()
+        );
+        assert!(replacements > 0 && reads > 0);
+    }
+
+    #[test]
+    fn a_name_that_stays_unlinked_fails_after_the_replacement_budget() {
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let path = dir.path().join("record.json");
+        let budget = Duration::from_millis(50);
+        let mut opens = 0;
+        let started = Instant::now();
+        // Every open finds an inode whose name was removed and never replaced.
+        let error = open_protected_within(&path, 4096, budget, |path| {
+            opens += 1;
+            let mut created = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)?;
+            created.write_all(b"{}")?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)?;
+            fs::remove_file(path)?;
+            Ok(file)
+        })
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            error.to_string(),
+            "protected file was repeatedly replaced while opening"
+        );
+        assert!(elapsed >= budget, "failed early after {elapsed:?}");
+        assert!(
+            elapsed < budget + Duration::from_secs(1),
+            "overran the budget: {elapsed:?}"
+        );
+        // Backoff, not a spin: a few dozen opens at most within the budget.
+        assert!((3..=100).contains(&opens), "{opens} opens");
     }
 }
