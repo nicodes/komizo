@@ -124,7 +124,7 @@ fn every_proxied_route_keeps_open_streams_across_a_reload() {
         "stream_close_delay {}",
         komizo::deployment::render::STREAM_CLOSE_DELAY
     );
-    assert_eq!(komizo::deployment::render::STREAM_CLOSE_DELAY, "1h");
+    assert_eq!(komizo::deployment::render::STREAM_CLOSE_DELAY, "10m");
     for http in [false, true] {
         let rendered = komizo::deployment::render::caddy(
             &document,

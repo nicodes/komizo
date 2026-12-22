@@ -6,11 +6,15 @@ use std::{collections::BTreeMap, fmt::Write, net::SocketAddr};
 /// a proxy configuration that a reload has replaced. Every application on a
 /// host shares one proxy, so without this a route change of any application
 /// would close the open streams of all of them. When the delay ends the proxy
-/// closes what remains, sending WebSocket peers a "going away" close frame, so
-/// memory held by replaced configurations stays bounded. A stream whose
+/// closes what remains, sending WebSocket peers a "going away" close frame so
+/// they reconnect to the current configuration. The delay bounds two things:
+/// the memory held by replaced configurations that still carry a stream (a
+/// few hundred KiB each, times the reloads within the delay), and how long a
+/// stream outlives a route withdrawn while its upstream keeps running, such as
+/// an instance whose operation awaits owner reconciliation. A stream whose
 /// upstream stops ends with that upstream, as before. The value needs an
 /// explicit unit: a bare number is read as nanoseconds.
-pub const STREAM_CLOSE_DELAY: &str = "1h";
+pub const STREAM_CLOSE_DELAY: &str = "10m";
 
 fn token(value: &str) -> String {
     serde_json::to_string(value).expect("string serialization")
