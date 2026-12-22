@@ -43,12 +43,17 @@ def commit(value):
     return value if isinstance(value, str) and COMMIT.fullmatch(value) else INVALID
 
 
-def count(value):
-    """A pull request number, run id or attempt as at most 20 digits, or a fixed placeholder."""
+def number(value):
+    """A pull request number (an int in the plan) as at most 20 digits, or a fixed placeholder."""
     if value is ABSENT or value is None:
         return MISSING
-    if type(value) is int and 0 < value < 10 ** 20:
-        return str(value)
+    return str(value) if type(value) is int and 0 < value < 10 ** 20 else INVALID
+
+
+def digits(value):
+    """A run id or attempt (a string in the plan) as at most 20 digits, or a fixed placeholder."""
+    if value is ABSENT or value is None:
+        return MISSING
     return value if isinstance(value, str) and NUMBER.fullmatch(value) else INVALID
 
 
@@ -64,9 +69,9 @@ def choice(allowed):
 # the others are owned by the workflow and print by field name only.
 CHANGES = {
     'head': ('moved', commit), 'base': ('moved', commit), 'controller': ('moved', commit),
-    'action': ('changed', choice(ACTIONS)), 'pr': ('changed', count),
+    'action': ('changed', choice(ACTIONS)), 'pr': ('changed', number),
     'trigger': ('changed', choice(TRIGGERS)),
-    'run_id': ('changed', count), 'run_attempt': ('changed', count),
+    'run_id': ('changed', digits), 'run_attempt': ('changed', digits),
     'application': None, 'repository': None, 'repository_id': None, 'version': None,
 }
 
@@ -174,9 +179,13 @@ def activation_mismatch(pull, base, source):
     elif pull.get('draft') is not False:
         facts.append('the pull request reports no ready state')
     if base != source:
-        facts.append(f'its base {commit(base)} is not current main {commit(source)}')
-        steps.append('bring it up to date with main')
-    steps.append('request the preview again')
+        # The controller commit is fixed when the run starts, so in a later job the
+        # pull request may be newer than it rather than behind main.
+        facts.append(f'its base {commit(base)} is not the controller commit {commit(source)}')
+        steps.append('make sure it is up to date with main')
+        steps.append('request the preview again (a new request runs from the current main)')
+    else:
+        steps.append('request the preview again')
     return '; '.join(facts) + '; ' + ', '.join(steps[:-1]) + (' and ' if len(steps) > 1 else '') + steps[-1]
 
 
@@ -199,8 +208,10 @@ def plan_mismatch(plan, current):
                   if key not in CHANGES and plan.get(key, ABSENT) != current.get(key, ABSENT))
     if unknown:
         facts.append(f'{min(unknown, 99)} unexpected field(s) differ')
-    if changed and changed <= {'run_id', 'run_attempt'}:
-        step = 'the plan came from another run attempt; re-run all jobs or request the preview again'
+    if not unknown and changed == {'run_attempt'}:
+        step = 'the plan came from an earlier attempt of this run; re-run all jobs or request the preview again'
+    elif not unknown and changed and changed <= {'run_id', 'run_attempt'}:
+        step = 'the plan came from another workflow run; request the preview again'
     else:
         step = 'request the preview again'
     return '; '.join(facts or ['a field differs']) + '; ' + step

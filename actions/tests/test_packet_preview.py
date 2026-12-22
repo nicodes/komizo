@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from unittest.mock import patch
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import packet_preview
@@ -43,8 +44,10 @@ class PacketPreviewTests(unittest.TestCase):
         self.environment = dict(ENV)
         self.event = deepcopy(EVENT)
         self.main = MAIN
+        self.lookups = []
 
     def lookup(self, path):
+        self.lookups.append(path)
         if path == f'repos/{REPO}/pulls/7':
             return self.pull
         if path == f'repos/{REPO}/git/ref/heads/main':
@@ -113,8 +116,9 @@ class PacketPreviewTests(unittest.TestCase):
         return str(caught.exception)
 
     def assertPrintable(self, message):
-        self.assertNotIn('\n', message)
-        self.assertNotIn('\r', message)
+        # No control character (C0, DEL, C1 including ESC and NEL) nor a line or paragraph separator.
+        self.assertEqual([char for char in message
+                          if unicodedata.category(char) in {'Cc', 'Zl', 'Zp'}], [], message)
         self.assertNotIn('::', message)
         self.assertNotIn('error', message)
         self.assertLess(len(message), 400)
@@ -154,9 +158,21 @@ class PacketPreviewTests(unittest.TestCase):
                                  ('run_attempt', '1', 'run_attempt changed from 1 to 2')]:
             with self.subTest(key=key):
                 plan = dict(self.select(), **{key: value})
-                self.assertEqual(self.refusal(self.recheck, plan), prefix + fact
-                                 + '; the plan came from another run attempt; re-run all jobs '
-                                 'or request the preview again')
+                advice = ('the plan came from another workflow run; request the preview again'
+                          if key == 'run_id' else 'the plan came from an earlier attempt of this run; '
+                          're-run all jobs or request the preview again')
+                self.assertEqual(self.refusal(self.recheck, plan), prefix + fact + '; ' + advice)
+        self.assertEqual(self.refusal(self.recheck, dict(self.select(), run_id='30', run_attempt='1')),
+                         prefix + 'run_id changed from 30 to 31; run_attempt changed from 1 to 2; '
+                         'the plan came from another workflow run; request the preview again')
+        # An unexpected field means the plan is not merely from another attempt.
+        self.assertEqual(self.refusal(self.recheck, dict(self.select(), run_attempt='1', extra='value')),
+                         prefix + 'run_attempt changed from 1 to 2; 1 unexpected field(s) differ; '
+                         'request the preview again')
+        # A difference in type alone shows the mistyped side as invalid, never the same value twice.
+        self.assertEqual(self.refusal(self.recheck, dict(self.select(), run_attempt=2, pr='7')),
+                         prefix + 'pr changed from <invalid> to 7; run_attempt changed from <invalid> to 2; '
+                         'request the preview again')
         plan = self.select()
         del plan['head']
         plan['extra'] = 'value'
@@ -185,13 +201,15 @@ class PacketPreviewTests(unittest.TestCase):
                          'request the preview again')
         self.pull['draft'] = False
         self.pull['base']['sha'] = 'c' * 40
-        self.assertEqual(self.refusal(self.select), prefix + f"its base {'c' * 40} is not current main {MAIN}; "
-                         'bring it up to date with main and request the preview again')
+        self.assertEqual(self.refusal(self.select), prefix + f"its base {'c' * 40} is not the controller "
+                         f'commit {MAIN}; make sure it is up to date with main and request the preview again '
+                         '(a new request runs from the current main)')
         self.pull['draft'] = True
         self.assertEqual(packet_preview.activation_mismatch(self.pull, 'c' * 40, MAIN),
                          'the pull request is a draft; '
-                         f"its base {'c' * 40} is not current main {MAIN}; mark it ready for review, "
-                         'bring it up to date with main and request the preview again')
+                         f"its base {'c' * 40} is not the controller commit {MAIN}; mark it ready for review, "
+                         'make sure it is up to date with main and request the preview again '
+                         '(a new request runs from the current main)')
         self.pull['draft'] = False
         self.pull['base']['sha'] = MAIN
         self.main = 'd' * 40
@@ -210,6 +228,12 @@ class PacketPreviewTests(unittest.TestCase):
         self.environment['GITHUB_WORKFLOW_REF'] = f'{REPO}/.github/workflows/other.yml@refs/heads/main'
         self.assertEqual(self.refusal(self.select), 'Preview admission requires the trusted main controller: '
                          'GITHUB_WORKFLOW_REF is not .github/workflows/preview.yml on refs/heads/main')
+        # The workflow ref itself is never printed, only the condition it failed.
+        self.environment['GITHUB_WORKFLOW_REF'] = f'{REPO}/.github/workflows/marker-\x1b[31m::warning::.yml@x'
+        message = self.refusal(self.select)
+        self.assertNotIn('marker', message)
+        self.assertPrintable(message)
+        self.environment['GITHUB_WORKFLOW_REF'] = f'{REPO}/.github/workflows/other.yml@refs/heads/main'
         self.environment['GITHUB_EVENT_NAME'] = 'push'
         self.environment['GITHUB_WORKFLOW_SHA'] = 'c' * 40
         self.assertEqual(self.refusal(self.select), 'Preview admission requires the trusted main controller: '
@@ -236,7 +260,8 @@ class PacketPreviewTests(unittest.TestCase):
 
     def test_hostile_values_never_reach_a_refusal(self):
         hostile = ['b' * 40 + '\n::error::forged', '::error::' + 'f' * 40, 'B' * 40, 'f' * 4000,
-                   'up\r\n::error::x', ['b' * 40], {'sha': 'b' * 40}, 10 ** 30, True]
+                   'up\r\n::error::x', '\x1b[31mopen', 'open\x85', 'b' * 39 + '\u2028',
+                   ['b' * 40], {'sha': 'b' * 40}, 10 ** 30, True]
         for value in hostile:
             with self.subTest(value=repr(value)[:40]):
                 self.setUp()
@@ -259,10 +284,78 @@ class PacketPreviewTests(unittest.TestCase):
                                                   dict(self.event, inputs=dict(self.event['inputs'], action='down')),
                                                   self.lookup))
                 self.pull['state'] = 'open'
-                if isinstance(value, str):
-                    self.event['inputs']['expected-head'] = value
-                    self.assertPrintable(self.refusal(self.select))
-                    self.event['inputs']['expected-head'] = HEAD
+                self.event['inputs']['expected-head'] = value
+                self.assertPrintable(self.refusal(self.select))
+                self.event['inputs']['expected-head'] = HEAD
+        for value in [0, 1, False, None, [], {}, ['b' * 40], {'sha': HEAD}, 7.5]:
+            with self.subTest(expected_head=repr(value)):
+                self.setUp()
+                self.event['inputs']['expected-head'] = value
+                self.assertPrintable(self.refusal(self.select))
+
+    def test_passed_through_request_refusals_print_only_known_values(self):
+        hostile = ['open\n::error::forged', '::error::x', '\x1b[2Jopen', 'OWNER\r', 'x' * 4000, ['open'], 7]
+        for value in hostile:
+            with self.subTest(value=repr(value)[:40]):
+                self.setUp()
+                self.pull['state'] = value
+                message = self.refusal(self.select)
+                self.assertEqual(message, 'Preview selection refused: pull request is <invalid>, not open')
+                self.setUp()
+                self.pull['author_association'] = value
+                resolver = packet_preview.request_resolver()
+                # An unhashable value fails a set membership test before any message, as it did before.
+                hashed = (TypeError,) if isinstance(value, list) else ()
+                if hashed:
+                    self.assertRaises(TypeError, self.select)
+                else:
+                    self.assertEqual(self.refusal(self.select),
+                                     'Preview selection refused: pull request author is <invalid>')
+                for event, kind, expected, raised in [
+                        ({'action': 'created', 'issue': {'pull_request': {'url': 'f'}},
+                          'comment': {'body': '/preview', 'author_association': value}},
+                         'issue_comment', 'comment by <invalid> ignored', hashed),
+                        ({'action': value}, 'issue_comment', 'comment <invalid> event ignored', ()),
+                        ({'action': value}, 'pull_request', '<invalid> event ignored; comment /preview to deploy',
+                         hashed),
+                        ({}, value, '<invalid> is not a preview event', ())]:
+                    if raised:
+                        self.assertRaises(TypeError, resolver.resolve, event, kind, REPO, 'preview', self.lookup)
+                        continue
+                    with self.assertRaises(resolver.Refused) as caught:
+                        resolver.resolve(event, kind, REPO, 'preview', self.lookup)
+                    self.assertEqual(str(caught.exception), expected)
+        # Values in the vocabulary print exactly as before.
+        self.setUp()
+        self.pull['state'] = 'closed'
+        self.assertEqual(self.refusal(self.select), 'Preview selection refused: pull request is closed, not open')
+        self.pull['state'] = None
+        self.assertEqual(self.refusal(self.select), 'Preview selection refused: pull request is unknown, not open')
+        self.setUp()
+        self.pull['author_association'] = 'CONTRIBUTOR'
+        self.assertEqual(self.refusal(self.select), 'Preview selection refused: pull request author is CONTRIBUTOR')
+
+    def test_lookup_sequence_is_pinned(self):
+        run = f'repos/{REPO}/actions/runs/31/attempts/2'
+        admitted = [f'repos/{REPO}/pulls/7', run, run + '/jobs?per_page=100', f'repos/{REPO}/git/ref/heads/main']
+        self.select()
+        self.assertEqual(self.lookups, admitted)
+        self.setUp()
+        self.main = 'd' * 40
+        self.refusal(self.select)
+        self.assertEqual(self.lookups, admitted)
+        self.setUp()
+        self.pull['base']['sha'] = 'c' * 40
+        self.refusal(self.select)
+        self.assertEqual(self.lookups, admitted[:3])
+        self.setUp()
+        plan = self.select()
+        self.pull['head']['sha'] = 'c' * 40
+        self.event['inputs'].pop('expected-head')
+        self.environment['GITHUB_ACTOR'] = 'maintainer'
+        self.lookups.clear()
+        self.refusal(self.recheck, plan)
+        self.assertEqual(self.lookups, admitted)
 
     def test_refusal_decisions_are_unchanged(self):
         """Each refusal keeps its exact earlier sentence as prefix, so the same inputs refuse as before."""
