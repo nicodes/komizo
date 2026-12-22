@@ -408,8 +408,9 @@ def restored_first_start(report):
 def failed_task_evidence(report):
     """A failing protected backup keeps root-only, metadata-first evidence.
 
-    The failed backup leaves its instance awaiting owner reconciliation, so
-    this runs after the last scenario that changes the instance."""
+    The failed backup leaves its instance awaiting owner reconciliation;
+    owner recovery resolves it before this returns, so later steps and the
+    reboot check see a resolved, maintained instance."""
     app='livebox';probe='komizo evidence probe: failing on purpose\n'
     program=ROOT/'failing-backup.py'
     body=('#!/usr/bin/python3\nimport sys\nsys.stdin.read()\nsys.stderr.write('+repr(probe)+')\nsys.stderr.flush()\nsys.exit(3)\n').encode()
@@ -459,8 +460,25 @@ def failed_task_evidence(report):
     rows=[row for row in listed['operations'] if row['operation_id']==operation]
     if len(rows)!=1 or rows[0]['task_diagnostics']!=['backup'] or 'evidence probe' in json.dumps(listed):
         raise ValueError('failed operation listing lost its task diagnostic or exposed its text')
+    if (receipt.get('phase')!='needs_reconciliation' or quiet.get('unresolved') is not True
+            or operation not in {row['operation_id'] for row in json.loads(run([BINARY,'operations','--application',app,'--unresolved']).stdout)['operations']}):
+        raise ValueError('failed protected backup did not await owner reconciliation')
+    # Resolve it the reviewed way, so the instance stays maintained and served.
+    release=runtime.installed(app)['release_digest']
+    recovered=runtime.submit(runtime.request(app,'recover',release,operation=operation))
+    if not recovered.get('ok') or recovered.get('phase')!='ready':
+        raise ValueError('owner recovery did not resolve the failed protected backup')
+    after=json.loads(run([BINARY,'operation','show',operation]).stdout)
+    unresolved=json.loads(run([BINARY,'operations','--application',app,'--unresolved']).stdout)
+    if (after.get('unresolved') is not False or after['reconciliation'].get('resolved_by')!=recovered['operation_id']
+            or unresolved['operations'] or not diagnostic.is_file()
+            or after['tasks']['backup']['diagnostic']['stored_tail_sha256']!=registry.digest(text.encode())
+            or runtime.installed(app)['release_digest']!=release):
+        raise ValueError('recovered backup lost its evidence or left the instance unresolved')
+    runtime.until(lambda:b'a'*40 in runtime.fetch(app,release),seconds=30)
     report['checks'].update({'failed_task_diagnostic_root_only':'passed','failed_task_cgroup_empty':'passed',
-        'operation_evidence_metadata_by_default':'passed','operation_evidence_redacted_text_on_request':'passed'})
+        'operation_evidence_metadata_by_default':'passed','operation_evidence_redacted_text_on_request':'passed',
+        'failed_task_owner_recovery_keeps_evidence':'passed'})
 
 
 def prepare(report):

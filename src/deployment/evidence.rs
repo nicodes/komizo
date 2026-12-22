@@ -10,7 +10,7 @@
 use super::{
     controller,
     model::{MAX_DOCUMENT_BYTES, SecretGrant},
-    observation, proxy,
+    observation,
     store::{self, Operation, Store},
     validation::*,
 };
@@ -323,50 +323,217 @@ fn keep_end(mut text: String) -> String {
     text
 }
 
+/// Most secret values one redaction applies, and the largest alternation
+/// they may form. These are the limits of `observation::redact_values`.
+const MAX_SECRET_VALUES: usize = 1024;
+const MAX_PATTERN_BYTES: usize = 128 << 10;
+/// Largest secret file read for redaction.
+const MAX_SECRET_BYTES: usize = 128 << 10;
+
+/// Why a diagnostic's text was withheld. A closed code: never a path, a
+/// value or error text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unavailable {
+    /// An installed instance record of the same application cannot be read
+    /// or does not validate.
+    InstanceRecordUnreadable,
+    /// The release document an installed instance names cannot be read.
+    ReleaseRecordUnreadable,
+    /// A preparation request's secret grants do not parse or name a path
+    /// that is not absolute.
+    GrantInventoryInvalid,
+    SecretSourceMissing,
+    /// A link, foreign owner, writable mode, extra hard link or not a file.
+    SecretSourceUnsafe,
+    SecretSourceOversized,
+    SecretSourceUnreadable,
+    /// An installed snapshot no longer matches its recorded digest.
+    SecretSourceChanged,
+    SecretSourceNotText,
+    /// More values, or a longer pattern, than one redaction applies.
+    TooManyValues,
+}
+impl Unavailable {
+    const ALL: [Self; 10] = [
+        Self::InstanceRecordUnreadable,
+        Self::ReleaseRecordUnreadable,
+        Self::GrantInventoryInvalid,
+        Self::SecretSourceMissing,
+        Self::SecretSourceUnsafe,
+        Self::SecretSourceOversized,
+        Self::SecretSourceUnreadable,
+        Self::SecretSourceChanged,
+        Self::SecretSourceNotText,
+        Self::TooManyValues,
+    ];
+    fn code(self) -> &'static str {
+        match self {
+            Self::InstanceRecordUnreadable => "instance_record_unreadable",
+            Self::ReleaseRecordUnreadable => "release_record_unreadable",
+            Self::GrantInventoryInvalid => "grant_inventory_invalid",
+            Self::SecretSourceMissing => "secret_source_missing",
+            Self::SecretSourceUnsafe => "secret_source_unsafe",
+            Self::SecretSourceOversized => "secret_source_oversized",
+            Self::SecretSourceUnreadable => "secret_source_unreadable",
+            Self::SecretSourceChanged => "secret_source_changed",
+            Self::SecretSourceNotText => "secret_source_not_text",
+            Self::TooManyValues => "too_many_values",
+        }
+    }
+}
+
+/// One secret file's bytes, or why it cannot serve redaction.
+fn secret_source(path: &Path) -> std::result::Result<Vec<u8>, Unavailable> {
+    match protected_bytes(path, MAX_SECRET_BYTES) {
+        Ok(Some(body)) => Ok(body),
+        Ok(None) => Err(Unavailable::SecretSourceMissing),
+        Err(Bad::Unsafe) => Err(Unavailable::SecretSourceUnsafe),
+        Err(Bad::Oversized) => Err(Unavailable::SecretSourceOversized),
+        Err(Bad::Invalid | Bad::Unreadable) => Err(Unavailable::SecretSourceUnreadable),
+    }
+}
+
+/// Installed instance records of `application` only. Records are attributed
+/// by file name, `<application>--<instance>.json`, without reading them:
+/// another application's record is never read, and its failure never
+/// withholds this application's text. A name that matches this prefix but
+/// whose readable record names another application (one whose name extends
+/// this one with a double hyphen) is skipped. A matching record that cannot
+/// be read or validated withholds the text, since it may hold this
+/// application's secrets. A file whose name attributes it to no application
+/// counts against none.
+fn installed_records(
+    store: &Store,
+    application: &str,
+) -> std::result::Result<Vec<store::Installed>, Unavailable> {
+    let unreadable = Unavailable::InstanceRecordUnreadable;
+    let directory = store.root.join("instances");
+    let mut records = Vec::new();
+    for entry in std::fs::read_dir(&directory).map_err(|_| unreadable)? {
+        let entry = entry.map_err(|_| unreadable)?;
+        let Some(instance) = entry
+            .file_name()
+            .to_str()
+            .and_then(|file| file.strip_suffix(".json"))
+            .and_then(|stem| stem.strip_prefix(application))
+            .and_then(|rest| rest.strip_prefix("--"))
+            .filter(|instance| name(instance))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some(body) =
+            protected_bytes(&entry.path(), MAX_DOCUMENT_BYTES).map_err(|_| unreadable)?
+        else {
+            // Removed after listing.
+            continue;
+        };
+        let value = bounded_value(&body, MAX_DOCUMENT_BYTES).map_err(|_| unreadable)?;
+        if value["application"]
+            .as_str()
+            .is_some_and(|other| other != application)
+        {
+            continue;
+        }
+        match store.installed(application, &instance) {
+            Ok(Some(record)) => records.push(record),
+            Ok(None) => {}
+            Err(_) => return Err(unreadable),
+        }
+    }
+    Ok(records)
+}
+
 /// Values of every secret relevant to the task, and the sources that
 /// yielded at least one value: every installed secret snapshot of the
 /// application, whatever the instance, and for preview preparation the
 /// grants named in its request. Any source that cannot be read completely,
-/// verified or turned into values is an error, so the text is withheld.
+/// verified or turned into values withholds the text, with its reason.
 fn secret_values(
     store: &Store,
     application: &str,
     instance: &str,
     task: &str,
     request: &Value,
-) -> Result<(BTreeSet<String>, Vec<&'static str>)> {
+) -> std::result::Result<(BTreeSet<String>, Vec<&'static str>), Unavailable> {
     let mut values = BTreeSet::new();
     let mut sources = Vec::new();
     let mut installed_values = 0;
-    for installed in proxy::instances(store)? {
+    for installed in installed_records(store, application)? {
         // A removed instance holds no installed secrets.
-        if installed.application != application || installed.removed {
+        if installed.removed {
             continue;
         }
-        let document = store.release(&installed.release_digest)?;
-        installed_values +=
-            observation::installed_secret_values(&installed, &document, &mut values)?
-                .ok_or_else(|| anyhow!("an installed secret is not text"))?;
+        let document = store
+            .release(&installed.release_digest)
+            .map_err(|_| Unavailable::ReleaseRecordUnreadable)?;
+        // The same environment-file rule as `observation::installed_secret_values`.
+        let environment = document
+            .release
+            .workload
+            .services
+            .values()
+            .chain(document.release.workload.jobs.values())
+            .flat_map(|c| c.environment_files.iter())
+            .collect::<BTreeSet<_>>();
+        for (alias, snapshot) in &installed.secret_snapshots {
+            let body = secret_source(Path::new(&snapshot.path))?;
+            if document_digest(&body) != snapshot.sha256 {
+                return Err(Unavailable::SecretSourceChanged);
+            }
+            installed_values +=
+                observation::secret_file_values(&body, environment.contains(alias), &mut values)
+                    .ok_or(Unavailable::SecretSourceNotText)?;
+        }
     }
     if installed_values > 0 {
         sources.push("installed_snapshots");
     }
     if task == "prepare" {
         let grants: BTreeMap<String, SecretGrant> =
-            serde_json::from_value(request["secrets"].clone())?;
+            serde_json::from_value(request["secrets"].clone())
+                .map_err(|_| Unavailable::GrantInventoryInvalid)?;
         let mut granted = 0;
         for grant in grants.values() {
             let path = grant.path.replace("{instance}", instance);
-            ensure!(absolute(&path), "secret grant path is not absolute");
-            let body = store::read_protected(Path::new(&path), 128 << 10)?;
+            if !absolute(&path) {
+                return Err(Unavailable::GrantInventoryInvalid);
+            }
+            let body = secret_source(Path::new(&path))?;
             granted += observation::secret_file_values(&body, grant.environment_file, &mut values)
-                .ok_or_else(|| anyhow!("a preview grant is not text"))?;
+                .ok_or(Unavailable::SecretSourceNotText)?;
         }
         if granted > 0 {
             sources.push("preview_grants");
         }
     }
     Ok((values, sources))
+}
+
+/// Redact `capture` against the task's secrets, or say why not.
+fn redacted(
+    store: &Store,
+    application: &str,
+    instance: &str,
+    task: &str,
+    request: &Value,
+    capture: &Capture,
+) -> std::result::Result<(String, Vec<&'static str>), Unavailable> {
+    let (values, sources) = secret_values(store, application, instance, task, request)?;
+    let pattern = values
+        .iter()
+        .map(|value| regex::escape(value).len())
+        .sum::<usize>()
+        + values.len().saturating_sub(1);
+    if values.len() > MAX_SECRET_VALUES || pattern > MAX_PATTERN_BYTES {
+        return Err(Unavailable::TooManyValues);
+    }
+    // With both limits met the remaining refusal is the compiled pattern's
+    // size limit, a capacity limit of the same kind.
+    let text =
+        observation::redact_values(values, &decode(capture), capture.truncated(), !capture.eof)
+            .map_err(|_| Unavailable::TooManyValues)?;
+    Ok((text, sources))
 }
 
 /// Journal path of one task's diagnostic.
@@ -407,21 +574,11 @@ fn record(
             .filter(|n| name(n))
             .ok_or_else(|| anyhow!("task scope instance missing"))?,
     );
-    let (tail, redaction, sources) = match &report.capture {
-        None => (None, "not_captured", Vec::new()),
-        Some(capture) => match secret_values(store, application, instance, task, &scope).and_then(
-            |(values, sources)| {
-                observation::redact_values(
-                    values,
-                    &decode(capture),
-                    capture.truncated(),
-                    !capture.eof,
-                )
-                .map(|text| (text, sources))
-            },
-        ) {
-            Ok((text, sources)) => (Some(keep_end(text)), "redacted", sources),
-            Err(_) => (None, "unavailable", Vec::new()),
+    let (tail, redaction, sources, reason) = match &report.capture {
+        None => (None, "not_captured", Vec::new(), None),
+        Some(capture) => match redacted(store, application, instance, task, &scope, capture) {
+            Ok((text, sources)) => (Some(keep_end(text)), "redacted", sources, None),
+            Err(reason) => (None, "unavailable", Vec::new(), Some(reason.code())),
         },
     };
     let capture = report.capture.as_ref();
@@ -429,6 +586,7 @@ fn record(
         "kind":"komizo.task-diagnostic","version":1,"operation_id":operation_id,"task":task,
         "exit_code":report.exit_code,"signal":report.signal,
         "stderr_tail":tail,"redaction":redaction,"redaction_sources":sources,
+        "unavailable_reason":reason,
         "bytes_seen":capture.map_or(0, |c| c.bytes_seen),
         "truncated":capture.is_some_and(Capture::truncated),
         "eof":capture.is_some_and(|c| c.eof),
@@ -477,6 +635,17 @@ impl Bad {
 
 /// One protected JSON document: absent, readable, or a closed reason.
 fn document(path: &Path, maximum: usize) -> std::result::Result<Option<Value>, Bad> {
+    let Some(body) = protected_bytes(path, maximum)? else {
+        return Ok(None);
+    };
+    bounded_value(&body, maximum)
+        .map(Some)
+        .map_err(|_| Bad::Invalid)
+}
+
+/// One protected file's bytes: absent, read, or a closed reason. The checks
+/// are those of `store::read_protected`, with the refusal kept apart.
+fn protected_bytes(path: &Path, maximum: usize) -> std::result::Result<Option<Vec<u8>>, Bad> {
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -507,9 +676,7 @@ fn document(path: &Path, maximum: usize) -> std::result::Result<Option<Value>, B
     if body.len() > maximum {
         return Err(Bad::Oversized);
     }
-    bounded_value(&body, maximum)
-        .map(Some)
-        .map_err(|_| Bad::Invalid)
+    Ok(Some(body))
 }
 
 /// Closed per-item markers of one answer, keyed by item path.
@@ -593,10 +760,23 @@ fn diagnostic_view(record: Value, with_stderr: bool) -> std::result::Result<Valu
     }
     let text = record["stderr_tail"].as_str();
     let included = with_stderr && record["redaction"] == "redacted" && text.is_some();
+    // Only a code of the closed set is shown; anything else is invalid.
+    let reason = match &record["unavailable_reason"] {
+        Value::Null => None,
+        Value::String(code) => Some(
+            Unavailable::ALL
+                .iter()
+                .map(|reason| reason.code())
+                .find(|known| known == code)
+                .ok_or(Bad::Invalid)?,
+        ),
+        _ => return Err(Bad::Invalid),
+    };
     Ok(json!({
         "exit_code":record["exit_code"],"signal":record["signal"],
         "bytes_seen":record["bytes_seen"],"truncated":record["truncated"],"eof":record["eof"],
         "redaction":record["redaction"],"redaction_sources":record["redaction_sources"],
+        "unavailable_reason":reason,
         "observed_at":record["observed_at"],
         "stored_tail_bytes":text.map(str::len),
         "stored_tail_sha256":text.map(|t| document_digest(t.as_bytes())),
@@ -1126,17 +1306,28 @@ bad"#
             .unwrap();
         }
         fn install(&self, instance: &str, secret: &[u8]) -> std::path::PathBuf {
+            self.install_for("mailroom", instance, secret)
+        }
+        fn install_for(
+            &self,
+            application: &str,
+            instance: &str,
+            secret: &[u8],
+        ) -> std::path::PathBuf {
             let document = read_release(include_bytes!(
                 "../../tests/fixtures/deployment/release.json"
             ))
             .unwrap();
             self.store.save_release(&document).unwrap();
-            let path = self.directory.path().join(format!("{instance}.env"));
+            let path = self
+                .directory
+                .path()
+                .join(format!("{application}.{instance}.env"));
             store::atomic(&path, secret, 0o600).unwrap();
             let mut installed = Installed {
                 kind: "komizo.installed".into(),
                 version: 1,
-                application: "mailroom".into(),
+                application: application.into(),
                 instance: instance.into(),
                 release_digest: document.digest.clone(),
                 operation_id: "1".repeat(32),
@@ -1236,9 +1427,11 @@ bad"#
                 "stderr_tail",
                 "task",
                 "truncated",
+                "unavailable_reason",
                 "version"
             ]
         );
+        assert_eq!(value["unavailable_reason"], Value::Null);
         // A true end of stream is not a cut: ordinary text stays.
         record(store, &id, "backup", &input, &failed(b"done priv", 9, true)).unwrap();
         assert_eq!(stored(&fixture, &id, "backup")["stderr_tail"], "done priv");
@@ -1250,6 +1443,7 @@ bad"#
         assert_eq!(value["stderr_tail"], Value::Null);
         assert_eq!(value["redaction"], "unavailable");
         assert_eq!(value["redaction_sources"], json!([]));
+        assert_eq!(value["unavailable_reason"], "secret_source_changed");
 
         let uncaptured = Report {
             exit_code: None,
@@ -1262,6 +1456,7 @@ bad"#
             (value["redaction"].as_str(), value["signal"].as_i64()),
             (Some("not_captured"), Some(9))
         );
+        assert_eq!(value["unavailable_reason"], Value::Null);
     }
 
     #[test]
@@ -1396,39 +1591,141 @@ bad"#
         let fixture = Fixture::new();
         let id = fixture.operation('b', "pr-1", &["staging", "jobs", "failed"], "deploy", 20);
         let directory = fixture.directory.path();
-        let unavailable = |grants: Value| {
+        let unavailable = |grants: Value, reason: &str| {
             let value = prepare_state(&fixture, &id, grants, b"secret text");
             assert_eq!(value["redaction"], "unavailable", "{value}");
             assert_eq!(value["stderr_tail"], Value::Null);
             assert_eq!(value["redaction_sources"], json!([]));
+            assert_eq!(value["unavailable_reason"], reason, "{value}");
         };
-        // Missing, linked, oversized, foreign-writable and non-text grants.
-        unavailable(grant(&directory.join("absent.grant")));
+        // Missing, linked, writable, not a file, oversized, unreadable and
+        // non-text grants.
+        unavailable(
+            grant(&directory.join("absent.grant")),
+            "secret_source_missing",
+        );
         let target = directory.join("target.grant");
         store::atomic(&target, b"A=b\n", 0o600).unwrap();
         let link = directory.join("link.grant");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        unavailable(grant(&link));
-        let large = directory.join("large.grant");
-        store::atomic(&large, &vec![b'a'; (128 << 10) + 1], 0o600).unwrap();
-        unavailable(grant(&large));
+        unavailable(grant(&link), "secret_source_unsafe");
         let writable = directory.join("writable.grant");
         store::atomic(&writable, b"A=b\n", 0o666).unwrap();
-        unavailable(grant(&writable));
+        unavailable(grant(&writable), "secret_source_unsafe");
+        unavailable(grant(directory), "secret_source_unsafe");
+        let large = directory.join("large.grant");
+        store::atomic(&large, &vec![b'a'; (128 << 10) + 1], 0o600).unwrap();
+        unavailable(grant(&large), "secret_source_oversized");
+        // A path through a file cannot be opened at all.
+        unavailable(
+            grant(&target.join("below.grant")),
+            "secret_source_unreadable",
+        );
         let binary = directory.join("binary.grant");
         store::atomic(&binary, b"A=\xff\xfe\n", 0o600).unwrap();
-        unavailable(grant(&binary));
+        unavailable(grant(&binary), "secret_source_not_text");
         let relative = json!({"database":{"path":"relative/{instance}","generation":"g1"}});
-        unavailable(relative);
+        unavailable(relative, "grant_inventory_invalid");
+        unavailable(Value::Null, "grant_inventory_invalid");
 
         // An installed snapshot of the same application that is not text,
         // missing or changed withholds the text too.
         let snapshot = fixture.install("production", b"\xff\xfe");
-        unavailable(json!({}));
+        unavailable(json!({}), "secret_source_not_text");
         std::fs::remove_file(&snapshot).unwrap();
-        unavailable(json!({}));
+        unavailable(json!({}), "secret_source_missing");
         store::atomic(&snapshot, b"PRIVATE_TOKEN=changed\n", 0o600).unwrap();
-        unavailable(json!({}));
+        unavailable(json!({}), "secret_source_changed");
+        // So does a release document that cannot be read.
+        let installed = fixture
+            .store
+            .installed("mailroom", "production")
+            .unwrap()
+            .unwrap();
+        let release = fixture
+            .root()
+            .join("releases")
+            .join(format!("{}.json", &installed.release_digest[7..]));
+        std::fs::remove_file(release).unwrap();
+        unavailable(json!({}), "release_record_unreadable");
+    }
+
+    #[test]
+    fn more_values_than_one_redaction_applies_make_the_text_unavailable() {
+        let fixture = Fixture::new();
+        let id = fixture.operation('b', "pr-1", &["staging", "jobs", "failed"], "deploy", 20);
+        let directory = fixture.directory.path();
+        let reason = |grants: Value| {
+            let value = prepare_state(&fixture, &id, grants, b"secret text");
+            // Text is stored exactly when no reason is given.
+            assert_eq!(
+                value["stderr_tail"].is_null(),
+                !value["unavailable_reason"].is_null()
+            );
+            value["unavailable_reason"].clone()
+        };
+        // One value more than the count limit.
+        let many = directory.join("many.grant");
+        let body = (0..=MAX_SECRET_VALUES)
+            .map(|n| format!("V{n}=value-{n}\n"))
+            .collect::<String>();
+        store::atomic(&many, body.as_bytes(), 0o600).unwrap();
+        assert_eq!(reason(grant(&many)), "too_many_values");
+        // Exactly the count limit is applied.
+        let limit = directory.join("limit.grant");
+        let body = (1..=MAX_SECRET_VALUES)
+            .map(|n| format!("V{n}=value-{n}\n"))
+            .collect::<String>();
+        store::atomic(&limit, body.as_bytes(), 0o600).unwrap();
+        assert_eq!(reason(grant(&limit)), Value::Null);
+        // Two values that each fit a file but together pass the pattern limit.
+        let (first, second) = (
+            directory.join("first.grant"),
+            directory.join("second.grant"),
+        );
+        store::atomic(&first, &vec![b'a'; 70 << 10], 0o600).unwrap();
+        store::atomic(&second, &vec![b'b'; 70 << 10], 0o600).unwrap();
+        let grants = json!({
+            "first":{"path":first.to_str().unwrap(),"environment_file":false,"generation":"g1"},
+            "second":{"path":second.to_str().unwrap(),"environment_file":false,"generation":"g1"},
+        });
+        assert_eq!(reason(grants), "too_many_values");
+    }
+
+    #[test]
+    fn only_the_application_own_instance_records_can_withhold_its_text() {
+        let fixture = Fixture::new();
+        fixture.install("production", b"PRIVATE_TOKEN=own-token-value\n");
+        let id = fixture.operation('b', "pr-1", &["staging", "jobs", "failed"], "deploy", 20);
+        let instances = fixture.root().join("instances");
+        // Another application's unreadable record, a record of an
+        // application whose name extends this one, and a file that names no
+        // application are not this task's.
+        store::atomic(&instances.join("otherapp--production.json"), b"{", 0o600).unwrap();
+        let extended = fixture.install_for("mailroom--x", "production", b"X=extended-value\n");
+        std::fs::remove_file(extended).unwrap();
+        store::atomic(&instances.join("stray.json"), b"{", 0o600).unwrap();
+        std::fs::create_dir(instances.join("directory")).unwrap();
+        let value = prepare_state(&fixture, &id, json!({}), b"used own-token-value");
+        assert_eq!(value["redaction"], "redacted", "{value}");
+        assert_eq!(value["stderr_tail"], "used [redacted]");
+        assert_eq!(value["redaction_sources"], json!(["installed_snapshots"]));
+        // An unreadable record of the same application withholds the text.
+        let own = instances.join("mailroom--pr-2.json");
+        store::atomic(&own, b"{", 0o600).unwrap();
+        let value = prepare_state(&fixture, &id, json!({}), b"used own-token-value");
+        assert_eq!(value["stderr_tail"], Value::Null);
+        assert_eq!(value["unavailable_reason"], "instance_record_unreadable");
+        // As does one that names this application at another key.
+        let mut moved = fixture
+            .store
+            .installed("mailroom", "production")
+            .unwrap()
+            .unwrap();
+        moved.instance = "pr-3".into();
+        store::atomic(&own, &serde_json::to_vec(&moved).unwrap(), 0o600).unwrap();
+        let value = prepare_state(&fixture, &id, json!({}), b"text");
+        assert_eq!(value["unavailable_reason"], "instance_record_unreadable");
     }
 
     #[test]
@@ -1550,6 +1847,35 @@ bad"#
             Value::Null
         );
         assert!(!serde_json::to_string(&loud).unwrap().contains("raw secret"));
+        assert_eq!(
+            loud["tasks"]["backup"]["diagnostic"]["unavailable_reason"],
+            Value::Null
+        );
+        // A withheld text shows its closed reason; any other value is invalid.
+        fixture.write(
+            &id,
+            "backup-diagnostic.json",
+            &json!({"kind":"komizo.task-diagnostic","version":1,"redaction":"unavailable","stderr_tail":null,"unavailable_reason":"too_many_values"}),
+        );
+        let shown = run(fixture.root(), "operation", &["show", &id]);
+        assert_eq!(
+            shown["tasks"]["backup"]["diagnostic"]["unavailable_reason"],
+            "too_many_values"
+        );
+        fixture.write(
+            &id,
+            "backup-diagnostic.json",
+            &json!({"kind":"komizo.task-diagnostic","version":1,"redaction":"unavailable","stderr_tail":null,"unavailable_reason":"/a/path"}),
+        );
+        let shown = run(fixture.root(), "operation", &["show", &id]);
+        assert_eq!(shown["tasks"]["backup"]["diagnostic"], Value::Null);
+        assert_eq!(shown["errors"]["tasks.backup.diagnostic"], "invalid");
+        assert!(!serde_json::to_string(&shown).unwrap().contains("/a/path"));
+        fixture.write(
+            &id,
+            "backup-diagnostic.json",
+            &json!({"kind":"komizo.task-diagnostic","version":1,"redaction":"unavailable","stderr_tail":"raw secret"}),
+        );
         let listed = run(fixture.root(), "operations", &[]);
         assert!(
             !serde_json::to_string(&listed)
