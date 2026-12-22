@@ -1,4 +1,9 @@
-use super::{assets, model::*, validation::*};
+use super::{
+    assets,
+    failure::{Failure, Reason},
+    model::*,
+    validation::*,
+};
 use anyhow::{Result, anyhow, ensure};
 use reqwest::{
     Url,
@@ -15,6 +20,13 @@ use std::{
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
+
+fn unavailable(message: &'static str) -> anyhow::Error {
+    Failure::new(Reason::RegistryUnavailable, message).into()
+}
+fn too_large(message: &'static str) -> anyhow::Error {
+    Failure::new(Reason::ArtifactTooLarge, message).into()
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -86,7 +98,13 @@ impl<'a> Registry<'a> {
     }
     fn remaining(&self) -> Result<Duration> {
         let left = self.deadline.saturating_duration_since(Instant::now());
-        ensure!(!left.is_zero(), "registry operation exceeded its deadline");
+        ensure!(
+            !left.is_zero(),
+            Failure::new(
+                Reason::DeadlineExceeded,
+                "registry operation exceeded its deadline"
+            )
+        );
         Ok(left)
     }
     fn request(&self, url: &Url) -> Result<Response> {
@@ -103,7 +121,7 @@ impl<'a> Registry<'a> {
         }
         request
             .send()
-            .map_err(|_| anyhow!("registry request failed"))
+            .map_err(|_| unavailable("registry request failed"))
     }
     fn authorize(&mut self, challenge: &str) -> Result<()> {
         let values = challenge
@@ -157,7 +175,7 @@ impl<'a> Registry<'a> {
         }
         let response = request
             .send()
-            .map_err(|_| anyhow!("registry authentication failed"))?;
+            .map_err(|_| unavailable("registry authentication failed"))?;
         ensure!(
             response.status().is_success(),
             "registry authentication refused"
@@ -223,11 +241,11 @@ impl<'a> Registry<'a> {
                 .get(location)
                 .timeout(self.remaining()?)
                 .send()
-                .map_err(|_| anyhow!("registry blob transfer failed"))?;
+                .map_err(|_| unavailable("registry blob transfer failed"))?;
         }
         ensure!(
             response.status() == reqwest::StatusCode::OK,
-            "registry object is unavailable"
+            unavailable("registry object is unavailable")
         );
         Ok(response)
     }
@@ -237,7 +255,7 @@ impl<'a> Registry<'a> {
         response
             .take(maximum as u64 + 1)
             .read_to_end(&mut body)
-            .map_err(|_| anyhow!("registry body transfer failed"))?;
+            .map_err(|_| unavailable("registry body transfer failed"))?;
         ensure!(
             body.len() <= maximum && document_digest(&body) == hash,
             "registry object differs from its immutable identity"
@@ -305,7 +323,7 @@ impl<'a> Registry<'a> {
         };
         ensure!(
             *size_bytes <= policy.max_asset_bytes,
-            "compressed static object exceeds its admitted bound"
+            too_large("compressed static object exceeds its admitted bound")
         );
         let body = self.bytes("manifests", manifest_digest, 256 << 10)?;
         let manifest: Manifest =
@@ -347,7 +365,7 @@ impl<'a> Registry<'a> {
         loop {
             let n = response
                 .read(&mut buffer)
-                .map_err(|_| anyhow!("static blob transfer failed"))?;
+                .map_err(|_| unavailable("static blob transfer failed"))?;
             if n == 0 {
                 break;
             }
@@ -635,7 +653,7 @@ fn resolve_image(
     }
     ensure!(
         raw_total <= policy.max_image_bytes,
-        "OCI image exceeds its admitted raw byte bound"
+        too_large("OCI image exceeds its admitted raw byte bound")
     );
     Ok(ResolvedImage {
         digest: manifest_digest.to_owned(),
@@ -764,7 +782,7 @@ where
             .ok_or_else(|| anyhow!("OCI image expansion overflow"))?;
         ensure!(
             expanded <= policy.max_image_bytes,
-            "OCI layers exceed their expanded bound"
+            too_large("OCI layers exceed their expanded bound")
         );
         // A repeated layer is unpacked again at its new position.
         unpacked = unpacked.saturating_add(*footprint);
@@ -835,7 +853,7 @@ where
         }
         ensure!(
             output.metadata()?.len() <= policy.max_image_bytes,
-            "OCI archive exceeds its admitted byte bound"
+            too_large("OCI archive exceeds its admitted byte bound")
         );
         image_deadline(deadline)?;
         output.sync_all()?;

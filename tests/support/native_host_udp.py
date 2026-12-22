@@ -455,6 +455,12 @@ def revoked_grant(trial):
             'start on a revoked UDP port was not refused cleanly: ' + json.dumps(refused))
     failure = json.loads((STATE / 'journal' / refused['operation_id'] / 'failure.json').read_bytes())
     require('no longer granted' in failure['context'], 'revoked UDP port was refused for another reason: ' + failure['context'])
+    require(failure.get('reason') == 'unclassified' and failure.get('facts') == {},
+            'revoked UDP port failure lacks its typed reason: ' + json.dumps(failure))
+    require([(d.get('operation_id'), d.get('code')) for d in runtime.LAST_DIAGNOSTICS]
+            == [(refused['operation_id'], failure['code'])],
+            'revoked UDP port refusal sent no matching diagnostic: ' + json.dumps(runtime.LAST_DIAGNOSTICS))
+    require('no longer granted' not in json.dumps(runtime.LAST_DIAGNOSTICS), 'diagnostic disclosed error text')
     require(not trial.container()['State']['Running'], 'refused start left the service running')
     write(policy, granted)
 

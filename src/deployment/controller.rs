@@ -1,5 +1,6 @@
 use super::{
     authority,
+    failure::{self, Diagnostic, Failure, Reason},
     model::*,
     store::{self, Guard, Operation, Store},
     transport::Completion,
@@ -23,7 +24,7 @@ pub struct Job {
     pub admitted_at: i64,
     policy_digest: String,
     _guard: Guard,
-    response: mpsc::SyncSender<Operation>,
+    response: mpsc::SyncSender<(Operation, Option<Diagnostic>)>,
 }
 
 pub trait Backend: Send + Sync + 'static {
@@ -43,6 +44,30 @@ pub struct Coordinator {
     pub store: Store,
     pub policies: PathBuf,
     sender: mpsc::SyncSender<Job>,
+    refusals: failure::RefusalJournal,
+    unauthenticated: failure::RefusalJournal,
+    admitting: Mutex<BTreeSet<String>>,
+}
+
+/// Holds a proposed operation identity while its admission runs.
+struct Admitting<'a> {
+    set: &'a Mutex<BTreeSet<String>>,
+    id: String,
+}
+impl<'a> Admitting<'a> {
+    fn claim(set: &'a Mutex<BTreeSet<String>>, id: &str) -> Option<Self> {
+        let mut held = set.lock().unwrap_or_else(|error| error.into_inner());
+        held.insert(id.to_owned()).then(|| Self {
+            set,
+            id: id.to_owned(),
+        })
+    }
+}
+impl Drop for Admitting<'_> {
+    fn drop(&mut self) {
+        let mut held = self.set.lock().unwrap_or_else(|error| error.into_inner());
+        held.remove(&self.id);
+    }
 }
 
 type LeaseKey = (PathBuf, String);
@@ -138,13 +163,21 @@ fn foreground_lease(
     *owners.waiting.entry(key.clone()).or_default() += 1;
     let result = loop {
         if Instant::now() >= deadline {
-            break Err(anyhow!("operation expired waiting for its resource lease"));
+            break Err(Failure::new(
+                Reason::DeadlineExceeded,
+                "operation expired waiting for its resource lease",
+            )
+            .into());
         }
         if !owners.held.contains(&key) {
             match store.try_lock(application, instance) {
                 Ok(Some(guard)) => break Ok(guard),
                 Ok(None) if !wait_for_operation => {
-                    break Err(anyhow!("instance already has an active operation"));
+                    break Err(Failure::new(
+                        Reason::ActiveOperation,
+                        "instance already has an active operation",
+                    )
+                    .into());
                 }
                 Err(error) => break Err(error),
                 Ok(None) => {}
@@ -203,22 +236,19 @@ fn failure_context(store: &Store, request: &Request, error: Option<&anyhow::Erro
     {
         return startup.to_string();
     }
-    let mut context = error.map_or_else(
-        || "native worker interrupted unexpectedly".to_owned(),
-        |error| format!("{error:#}"),
-    );
+    let mut private = Vec::new();
     if let Some(registry) = &request.registry {
-        for value in [&registry.token, &registry.username] {
-            if !value.is_empty() {
-                context = context.replace(value, "[redacted]");
-            }
-        }
+        private.extend([registry.token.clone(), registry.username.clone()]);
     }
-    for update in &request.secret_updates {
-        if !update.value.is_empty() {
-            context = context.replace(&update.value, "[redacted]");
-        }
-    }
+    private.extend(request.secret_updates.iter().map(|u| u.value.clone()));
+    private.retain(|value| !value.is_empty());
+    let Some(mut context) = error.map_or_else(
+        || Some("native worker interrupted unexpectedly".to_owned()),
+        |error| failure::redact_bounded(&failure::bounded_text(error), &private, 2048),
+    ) else {
+        return "protected diagnostic unavailable because its private values exceed redaction bounds"
+            .into();
+    };
     if let Ok(Some(installed)) = store.installed(&request.application, &request.instance) {
         context = store
             .release(&installed.release_digest)
@@ -231,13 +261,15 @@ fn failure_context(store: &Store, request: &Request, error: Option<&anyhow::Erro
     context.chars().take(2048).collect()
 }
 
+/// Journal a failed operation and return the diagnostic its caller may see.
 pub(super) fn record_failure(
     store: &Store,
     request: &Request,
     operation: &Operation,
     error: Option<&anyhow::Error>,
-) -> Result<()> {
+) -> Result<Diagnostic> {
     let context = failure_context(store, request, error);
+    let reason = error.map_or(Reason::Unclassified, failure::reason);
     let phase = &operation.phase;
     store::atomic(
         &store
@@ -246,10 +278,11 @@ pub(super) fn record_failure(
             .join(&operation.operation_id)
             .join("failure.json"),
         &serde_json::to_vec(
-            &json!({"kind":"komizo.failure","version":1,"operation_id":operation.operation_id,"phase":phase,"code":format!("{phase}_failed"),"context":context,"observed_at":now()?}),
+            &json!({"kind":"komizo.failure","version":1,"operation_id":operation.operation_id,"phase":phase,"code":format!("{phase}_failed"),"reason":reason.code(),"facts":reason.facts(),"context":context,"observed_at":now()?}),
         )?,
         0o600,
-    )
+    )?;
+    Ok(Diagnostic::failure(&operation.operation_id, phase, &reason))
 }
 
 impl Coordinator {
@@ -257,10 +290,15 @@ impl Coordinator {
         let store = Store::new(state)?;
         store::protected_directory(&policies)?;
         let (sender, receiver) = mpsc::sync_channel::<Job>(32);
+        let refusals = failure::RefusalJournal::authenticated(&store.root);
+        let unauthenticated = failure::RefusalJournal::unauthenticated(&store.root);
         let coordinator = Arc::new(Self {
             store,
             policies,
             sender,
+            refusals,
+            unauthenticated,
+            admitting: Mutex::new(BTreeSet::new()),
         });
         let maintenance_store = coordinator.store.clone();
         let maintenance_backend = backend.clone();
@@ -292,13 +330,17 @@ impl Coordinator {
                     let Ok(job) = receiver.recv() else { break };
                     job
                 };
-                let result = (|| -> Result<Operation> {
+                let result = (|| -> Result<(Operation, Option<Diagnostic>)> {
                     let mut operation = worker_store.operation(&job.operation_id)?;
+                    let mut diagnostic = None;
                     let executed =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                             ensure!(
                                 Instant::now() < job.deadline,
-                                "operation expired while queued"
+                                Failure::new(
+                                    Reason::DeadlineExceeded,
+                                    "operation expired while queued"
+                                )
                             );
                             let (policy, hash) =
                                 policy(&worker_policies, &job.request.application)?;
@@ -318,7 +360,12 @@ impl Coordinator {
                             .as_ref()
                             .ok()
                             .and_then(|result| result.as_ref().err());
-                        record_failure(&worker_store, &job.request, &operation, error)?;
+                        diagnostic = Some(record_failure(
+                            &worker_store,
+                            &job.request,
+                            &operation,
+                            error,
+                        )?);
                         if !operation.terminal() {
                             let phase =
                                 if ["admitted", "staging"].contains(&operation.phase.as_str()) {
@@ -330,15 +377,15 @@ impl Coordinator {
                         }
                         worker_store.save_operation(&operation)?;
                     }
-                    Ok(operation)
+                    Ok((operation, diagnostic))
                 })();
                 let response = job.response.clone();
                 // Completion means effects and their durable state are settled.
                 // Release the lease and credentials before acknowledging it;
                 // unrelated route maintenance must not reject the next request.
                 drop(job);
-                if let Ok(operation) = result {
-                    let _ = response.send(operation);
+                if let Ok(settled) = result {
+                    let _ = response.send(settled);
                 }
             }
         });
@@ -353,6 +400,10 @@ impl Coordinator {
         Ok(coordinator)
     }
 
+    /// Refusals that reach admission are journalled. Only a refusal raised
+    /// after the request authenticated, including its nonce check, carries a
+    /// diagnostic: before that point a caller learns nothing about
+    /// applications or authority, and the journal keeps no text it wrote.
     pub fn admit(
         &self,
         body: Vec<u8>,
@@ -361,19 +412,120 @@ impl Coordinator {
         key: &mut authority::KeyProvider<'_>,
     ) -> Result<Completion> {
         let admission_started = Instant::now();
-        let scope = bounded_value(&body, MAX_DOCUMENT_BYTES)?;
+        let authenticated = match self.authenticate(&body, peer_uid, at, key) {
+            Ok(authenticated) => authenticated,
+            Err((step, error)) => {
+                let scope = bounded_value(&body, MAX_DOCUMENT_BYTES).ok();
+                let label = |field: &str| scope.as_ref().and_then(|value| value[field].as_str());
+                let _ = self.unauthenticated.record_unauthenticated(
+                    peer_uid,
+                    step,
+                    label("application"),
+                    label("action"),
+                );
+                return Err(error);
+            }
+        };
+        let private = bounded_value(&body, MAX_DOCUMENT_BYTES)
+            .map(|value| failure::private_strings(&value))
+            .unwrap_or_default();
+        drop(body);
+        let request = &authenticated.0.request;
+        let (application, action) = (request.application.clone(), request.action.clone());
+        let id = store::operation_identity(request).ok();
+        let refused = |error: anyhow::Error, diagnostic: Diagnostic| {
+            let _ = self.refusals.record(&failure::Refusal {
+                peer_uid,
+                application: &application,
+                action: &action,
+                operation_id: id.as_deref(),
+                private: &private,
+                error: &error,
+            });
+            error.context(diagnostic)
+        };
+        let Some(id) = id.clone() else {
+            let error = anyhow!("invalid proposed operation identity");
+            return Err(refused(error, Diagnostic::refusal(&Reason::Unclassified)));
+        };
+        // Another copy of this signed request may be admitting the same
+        // operation right now. Only the first copy is answered with certainty.
+        let Some(_admitting) = Admitting::claim(&self.admitting, &id) else {
+            let error = anyhow!("another copy of this request is being admitted");
+            return Err(refused(error, Diagnostic::uncertain(&id, None)));
+        };
+        self.admit_authenticated(authenticated, at, admission_started)
+            .map_err(|error| {
+                // Every copy of this request has claimed the same identity, so
+                // no other admission can create its record from here on.
+                let diagnostic = self
+                    .recorded(&id)
+                    .unwrap_or_else(|| Diagnostic::refusal(&failure::reason(&error)));
+                refused(error, diagnostic)
+            })
+    }
+
+    /// A refusal names no operation only when none was recorded for it.
+    /// Otherwise the operation may run, and the caller must inspect it.
+    fn recorded(&self, id: &str) -> Option<Diagnostic> {
+        let path = self
+            .store
+            .root
+            .join("operations")
+            .join(format!("{id}.json"));
+        match path.try_exists() {
+            Ok(false) => None,
+            _ => {
+                let phase = self.store.operation(id).ok().map(|o| o.phase);
+                Some(Diagnostic::uncertain(id, phase.as_deref()))
+            }
+        }
+    }
+
+    fn authenticate(
+        &self,
+        body: &[u8],
+        peer_uid: u32,
+        at: i64,
+        key: &mut authority::KeyProvider<'_>,
+    ) -> std::result::Result<
+        (authority::AdmittedRequest, Policy, String),
+        (failure::Step, anyhow::Error),
+    > {
+        use failure::Step;
+        let at_step = |step: Step| move |error: anyhow::Error| (step, error);
+        let scope = bounded_value(body, MAX_DOCUMENT_BYTES).map_err(at_step(Step::Document))?;
         let application = scope["application"]
             .as_str()
-            .ok_or_else(|| anyhow!("request application missing"))?;
-        let (policy, policy_digest) = policy(&self.policies, application)?;
+            .ok_or_else(|| (Step::Document, anyhow!("request application missing")))?;
+        let (policy, policy_digest) =
+            policy(&self.policies, application).map_err(at_step(Step::Policy))?;
+        drop(scope);
+        let admitted =
+            authority::admit(body, &policy, peer_uid, at, key).map_err(at_step(Step::Authority))?;
+        // A replayed request fails here, before any instance state is read.
+        match self.store.nonce_used(&admitted.request) {
+            Ok(false) => Ok((admitted, policy, policy_digest)),
+            Ok(true) => Err((
+                Step::Replay,
+                anyhow!("request nonce has already been used or cannot be reserved"),
+            )),
+            Err(error) => Err((Step::Replay, error)),
+        }
+    }
+
+    fn admit_authenticated(
+        &self,
+        (admitted, policy, policy_digest): (authority::AdmittedRequest, Policy, String),
+        at: i64,
+        admission_started: Instant,
+    ) -> Result<Completion> {
         let authority::AdmittedRequest {
             mut request,
             digest: request_digest,
             release,
             evidence,
-        } = authority::admit(&body, &policy, peer_uid, at, key)?;
-        drop(scope);
-        drop(body);
+        } = admitted;
         let id = store::operation_identity(&request)?;
         if request.action == "inspect" {
             self.store.reserve(&request, &request_digest, &id)?;
@@ -421,7 +573,10 @@ impl Coordinator {
                     || (request.action == "backup"
                         && request.release_digest == "absent"
                         && installed.is_none()),
-                "operation target differs from the installed release"
+                Failure::new(
+                    Reason::TargetChanged,
+                    "operation target differs from the installed release"
+                )
             );
         }
         self.store.reserve(&request, &request_digest, &id)?;
@@ -489,14 +644,21 @@ impl Coordinator {
             self.store.save_operation(&operation)?;
             return frame(serde_json::to_value(operation)?);
         }
+        let store = self.store.clone();
         Ok(Box::new(move |stream| {
             let operation = receiver
                 .recv_timeout(
                     deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(30),
                 )
                 .map_err(|_| {
+                    let phase = store.operation(&id).ok().map(|o| o.phase);
                     anyhow!("operation acknowledgment is uncertain; inspect its proposed identity")
+                        .context(Diagnostic::uncertain(&id, phase.as_deref()))
                 })?;
+            let (operation, diagnostic) = operation;
+            if let Some(diagnostic) = diagnostic {
+                diagnostic.write(stream)?;
+            }
             serde_json::to_writer(&mut *stream, &operation)?;
             stream.write_all(b"\n")?;
             Ok(())
@@ -520,7 +682,7 @@ impl Coordinator {
                 || installed
                     .as_ref()
                     .is_some_and(|r| r.release_digest == request.release_digest),
-            "instance inspection target changed"
+            Failure::new(Reason::TargetChanged, "instance inspection target changed")
         );
         let mut response = json!({"kind":"komizo.instance","version":1,"application":request.application,"instance":request.instance,"installed":installed.as_ref().map(|r|json!({"release_digest":r.release_digest,"desired_running":r.desired_running,"operation_id":r.operation_id}))});
         if let Some(installed) = &installed {
@@ -644,10 +806,15 @@ impl Coordinator {
                     .root
                     .join("reconciliations")
                     .join(format!("{id}.json"));
-                ensure!(
-                    resolution.try_exists()?,
-                    "instance requires explicit owner reconciliation"
-                );
+                let unresolved = || {
+                    Failure::new(
+                        Reason::InstanceNeedsReconciliation {
+                            operation_id: failure::Name::operation(&id),
+                        },
+                        "instance requires explicit owner reconciliation",
+                    )
+                };
+                ensure!(resolution.try_exists()?, unresolved());
                 let value = crate::strict::value(&store::read_protected(&resolution, 4096)?, 4096)?;
                 let by = value["resolved_by"]
                     .as_str()
@@ -657,7 +824,12 @@ impl Coordinator {
                     resolved.application == operation.application
                         && resolved.instance == operation.instance
                         && resolved.ok,
-                    "instance reconciliation has not completed"
+                    Failure::new(
+                        Reason::InstanceNeedsReconciliation {
+                            operation_id: failure::Name::operation(&id),
+                        },
+                        "instance reconciliation has not completed",
+                    )
                 );
             }
         }

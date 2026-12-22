@@ -518,6 +518,24 @@ pub(crate) fn installed_secret_values(
     Ok(complete)
 }
 
+/// Most distinct secret values one redaction applies, and the longest
+/// pattern they may form, measured as the values escaped for a regular
+/// expression and joined by `|`. The engine needs neither; they bound one
+/// redaction's work and memory, and task diagnostics report an inventory
+/// past them as `too_many_values`.
+pub(crate) const MAX_SECRET_VALUES: usize = 1024;
+pub(crate) const MAX_PATTERN_BYTES: usize = 128 << 10;
+
+/// Whether `values` fit one redaction's limits.
+pub(crate) fn within_redaction_limits(values: &std::collections::BTreeSet<String>) -> bool {
+    let pattern = values
+        .iter()
+        .map(|value| regex::escape(value).len())
+        .sum::<usize>()
+        + values.len().saturating_sub(1);
+    values.len() <= MAX_SECRET_VALUES && pattern <= MAX_PATTERN_BYTES
+}
+
 /// Replace every value in `text`. `truncated_prefix` marks a discarded front
 /// that may begin inside a secret; `truncated_suffix` marks an end that may
 /// stop inside one, whose trailing prefix of at least `PARTIAL_SECRET_BYTES`
@@ -528,21 +546,11 @@ pub(crate) fn redact_values(
     truncated_prefix: bool,
     truncated_suffix: bool,
 ) -> Result<String> {
-    let mut values = values.into_iter().collect::<Vec<_>>();
-    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     ensure!(
-        values.len() <= 1024,
+        within_redaction_limits(&values),
         "secret redaction inventory exceeds log observation bounds"
     );
-    let pattern = values
-        .iter()
-        .map(|s| regex::escape(s))
-        .collect::<Vec<_>>()
-        .join("|");
-    ensure!(
-        pattern.len() <= 128 << 10,
-        "secret redaction pattern exceeds log observation bounds"
-    );
+    let values = values.into_iter().collect::<Vec<_>>();
     // Find any secret suffix exposed at the beginning of a truncated capture.
     // KMP keeps this linear in the bounded secret inventory, including repeated
     // characters; trying every suffix would be quadratic for large secrets.
@@ -560,16 +568,7 @@ pub(crate) fn redact_values(
     } else {
         format!("[redacted]{}", &text[prefix..])
     };
-    let mut text = if pattern.is_empty() {
-        text
-    } else {
-        regex::RegexBuilder::new(&pattern)
-            .size_limit(4 << 20)
-            .dfa_size_limit(4 << 20)
-            .build()?
-            .replace_all(&text, "[redacted]")
-            .into_owned()
-    };
+    let mut text = replace_values(&text, &values)?;
     if truncated_suffix {
         let suffix = values
             .iter()
@@ -586,12 +585,36 @@ pub(crate) fn redact_values(
     Ok(text)
 }
 
+/// The one redaction engine. Replace every listed value in one pass over the
+/// original text, taking the longest value at the leftmost match. A
+/// replacement is never searched again, so the output is at most
+/// `"[redacted]".len()` times the input divided by the shortest value,
+/// whatever the values. Empty values are ignored.
+pub(super) fn replace_values(text: &str, values: &[String]) -> Result<String> {
+    let values = values.iter().filter(|v| !v.is_empty()).collect::<Vec<_>>();
+    if values.is_empty() {
+        return Ok(text.to_owned());
+    }
+    let automaton = aho_corasick::AhoCorasick::builder()
+        .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+        .build(&values)?;
+    let mut redacted = String::with_capacity(text.len());
+    let mut copied = 0;
+    for found in automaton.find_iter(text) {
+        redacted.push_str(&text[copied..found.start()]);
+        redacted.push_str("[redacted]");
+        copied = found.end();
+    }
+    redacted.push_str(&text[copied..]);
+    Ok(redacted)
+}
+
 /// A capture cut inside a secret leaks at most this many bytes of its start.
 /// Shorter trailing matches are ordinary text far more often than secrets.
 pub(crate) const PARTIAL_SECRET_BYTES: usize = 4;
 
-/// Longest prefix of `secret` that ends `text`.
-fn secret_prefix_suffix(secret: &str, text: &str) -> usize {
+/// Longest prefix of `secret` that ends `text`, in time linear in both.
+pub(super) fn secret_prefix_suffix(secret: &str, text: &str) -> usize {
     let reversed = |bytes: &[u8]| bytes.iter().rev().copied().collect::<Vec<_>>();
     let secret = reversed(secret.as_bytes());
     let text = reversed(text.as_bytes());

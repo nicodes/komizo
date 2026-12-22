@@ -1,4 +1,5 @@
 use super::{
+    failure::{Failure, Name, Reason},
     model::*,
     store::{atomic, protected_directory, read_protected},
     validation::*,
@@ -92,7 +93,20 @@ pub fn stage(
                 .parent()
                 .ok_or_else(|| anyhow!("secret parent missing"))?,
         )?;
-        let metadata = fs::symlink_metadata(source)?;
+        let metadata = fs::symlink_metadata(source).map_err(|error| {
+            let missing = error.kind() == std::io::ErrorKind::NotFound;
+            let error = anyhow::Error::from(error);
+            if missing {
+                error.context(Failure::new(
+                    Reason::SecretMissing {
+                        alias: Name::new(alias),
+                    },
+                    "secret source is missing",
+                ))
+            } else {
+                error
+            }
+        })?;
         ensure!(
             metadata.is_file()
                 && metadata.uid() == unsafe { libc::geteuid() }

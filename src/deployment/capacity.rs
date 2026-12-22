@@ -1,5 +1,6 @@
 use super::{
     controller::{Job, resource_lease},
+    failure::{Failure, Pool, Reason},
     model::*,
     store::{Operation, Store, atomic, read_protected},
     validation::*,
@@ -178,20 +179,63 @@ impl Capacity {
             count += 1;
         }
         let startup_reserve = startup.max(self.startup_reserve());
-        ensure!(
-            count <= self.max_instances
-                && production
-                    .checked_add(startup_reserve)
-                    .is_some_and(|n| n <= self.production.memory_bytes)
-                && previews <= self.previews.memory_bytes
-                && startup <= self.startup_memory_bytes
-                && production
-                    .checked_add(previews)
-                    .and_then(|n| n.checked_add(self.infrastructure_reserve_bytes))
-                    .and_then(|n| n.checked_add(startup_reserve))
-                    .is_some_and(|n| n <= self.limits.memory_bytes),
-            "host capacity refuses the complete reserved workload"
-        );
+        let total = production
+            .checked_add(previews)
+            .and_then(|n| n.checked_add(self.infrastructure_reserve_bytes))
+            .and_then(|n| n.checked_add(startup_reserve));
+        // The candidate's own share of each pool, the only figure its caller sees.
+        let reservation = candidate.memory_reservation_bytes;
+        let own_startup = candidate.startup_memory_bytes;
+        let (own_production, own_previews) = if candidate.instance == "production" {
+            (reservation, 0)
+        } else {
+            (0, reservation)
+        };
+        for (pool, own, required, available) in [
+            (
+                Pool::Instances,
+                1,
+                Some(u64::from(count)),
+                u64::from(self.max_instances),
+            ),
+            (
+                Pool::Production,
+                own_production.saturating_add(own_startup),
+                production.checked_add(startup_reserve),
+                self.production.memory_bytes,
+            ),
+            (
+                Pool::Previews,
+                own_previews,
+                Some(previews),
+                self.previews.memory_bytes,
+            ),
+            (
+                Pool::Startup,
+                own_startup,
+                Some(startup),
+                self.startup_memory_bytes,
+            ),
+            (
+                Pool::Host,
+                reservation.saturating_add(own_startup),
+                total,
+                self.limits.memory_bytes,
+            ),
+        ] {
+            ensure!(
+                required.is_some_and(|n| n <= available),
+                Failure::new(
+                    Reason::Capacity {
+                        pool,
+                        own,
+                        required: required.unwrap_or(u64::MAX),
+                        available,
+                    },
+                    "host capacity refuses the complete reserved workload",
+                )
+            );
+        }
         Ok(())
     }
 }
@@ -323,7 +367,10 @@ pub fn reserve(
         let remaining = job.deadline.saturating_duration_since(Instant::now());
         ensure!(
             !remaining.is_zero(),
-            "host startup capacity did not become available before the operation deadline"
+            Failure::new(
+                Reason::DeadlineExceeded,
+                "host startup capacity did not become available before the operation deadline",
+            )
         );
         std::thread::sleep(remaining.min(Duration::from_millis(100)));
     }
@@ -507,11 +554,17 @@ pub fn disk(path: &Path, reserve: u64, staging: u64) -> Result<()> {
     );
     let stat = unsafe { stat.assume_init() };
     let free = u128::from(stat.f_bavail) * u128::from(stat.f_frsize);
+    let required = reserve.checked_add(staging);
     ensure!(
-        reserve
-            .checked_add(staging)
-            .is_some_and(|n| u128::from(n) <= free),
-        DISK_REFUSAL
+        required.is_some_and(|n| u128::from(n) <= free),
+        Failure::new(
+            Reason::DiskReserve {
+                required_bytes: required.unwrap_or(u64::MAX),
+                available_bytes: u64::try_from(free).unwrap_or(u64::MAX),
+                artifact: None,
+            },
+            DISK_REFUSAL,
+        )
     );
     Ok(())
 }

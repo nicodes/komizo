@@ -490,10 +490,10 @@ class PacketPreviewTests(unittest.TestCase):
                 packet_preview_effects.apply(plan, environment, submit=submit)
             failed.diagnostic = {'kind': 'komizo.diagnostic', 'version': 1, 'code': 'operation_failed',
                                  'phase': 'installing', 'reason': 'capacity',
-                                 'facts': {'pool': 'disk', 'required_bytes': 9, 'available_bytes': 2}}
+                                 'facts': {'pool': 'previews', 'required_bytes': 9}}
             with self.assertRaisesRegex(ValueError, '^Preview removal did not complete; Operation ' + 'c' * 32
-                                        + r' failed in installing: capacity \(pool=disk, required_bytes=9, '
-                                        r'available_bytes=2\) \[code operation_failed\]$'):
+                                        + r' failed in installing: capacity \(pool=previews, required_bytes=9\) '
+                                        r'\[code operation_failed\]$'):
                 packet_preview_effects.apply(plan, environment, submit=submit)
 
 

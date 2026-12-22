@@ -446,7 +446,7 @@ class SubmitFailureDiagnostics(unittest.TestCase):
         source=Path(__file__).parents[1]/'support/native_host_runtime.py'
         tree=ast.parse(source.read_text())
         selected=[node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name in {'submit_failure','submit'}]
-        namespace={'hashlib':hashlib,'json':json,'threading':threading,'run':run,'BINARY':'/usr/local/bin/komizo-box',
+        namespace={'hashlib':hashlib,'json':json,'threading':threading,'run':run,'BINARY':'/usr/local/bin/komizo-box','LAST_DIAGNOSTICS':[],
             'registry':SimpleNamespace(canonical=lambda value:b'private request body')}
         exec(compile(ast.Module(body=selected,type_ignores=[]),str(source),'exec'),namespace)
         return namespace

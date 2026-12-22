@@ -90,6 +90,8 @@ fn exchange(
         Instant::now() + Duration::from_secs(1560),
         || context.check().is_err(),
     )?;
+    // The host's typed reason, whether or not it confirmed the admission.
+    let _ = super::failure::relay(&output.stderr, &mut std::io::stderr());
     ensure!(
         output.status.success(),
         "owner transport did not confirm admission; inspect the proposed operation before retrying"

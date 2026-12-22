@@ -429,6 +429,14 @@ def failed_task_evidence(report):
     failure=journal/'failure.json'
     if 'evidence probe' in json.dumps(receipt) or (failure.exists() and 'evidence probe' in failure.read_text()):
         raise ValueError('task standard error reached a receipt or failure record')
+    # The failure reason and the line name the program's own status, as the
+    # task diagnostic record does, and never its text.
+    facts={'task':'backup','exit_code':3}
+    recorded=json.loads(failure.read_text()) if failure.exists() else {}
+    lines=[(d.get('operation_id'),d.get('reason'),d.get('facts')) for d in runtime.LAST_DIAGNOSTICS]
+    if (recorded.get('reason'),recorded.get('facts'))!=('task_failed',facts) or lines!=[(operation,'task_failed',facts)] \
+            or 'evidence probe' in json.dumps(runtime.LAST_DIAGNOSTICS):
+        raise ValueError('failed task reason differs from its program status: '+json.dumps(lines))
     unit='komizo-backup-'+operation+'.service'
     runtime.until(lambda:group_empty('/komizo/control/'+unit),seconds=15)
     diagnostic=journal/'backup-diagnostic.json'

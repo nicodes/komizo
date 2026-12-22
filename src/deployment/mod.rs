@@ -29,6 +29,7 @@ pub mod daemon;
 pub mod data;
 pub mod engine;
 pub mod evidence;
+pub mod failure;
 pub mod infrastructure;
 pub mod jobs;
 mod maintenance_state;
