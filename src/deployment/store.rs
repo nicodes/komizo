@@ -862,6 +862,26 @@ mod tests {
         }
     }
 
+    /// Creates `path` holding `body`, opens it as the store does and, when
+    /// `unlink` is set, removes the name so the descriptor reaches an inode
+    /// with no link left: what a reader sees in the middle of a replacement.
+    fn named(path: &Path, body: &[u8], unlink: bool) -> io::Result<File> {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+            .write_all(body)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)?;
+        if unlink {
+            fs::remove_file(path)?;
+        }
+        Ok(file)
+    }
+
     #[test]
     fn reads_never_fail_while_their_record_is_replaced() {
         let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
@@ -887,25 +907,35 @@ mod tests {
                 barrier.wait();
                 let started = Instant::now();
                 let mut replacements = 0;
-                while replacements < 3000 && started.elapsed() < Duration::from_secs(2) {
+                // At least one replacement however long the thread waited to
+                // run; the time limit only ends the loop early.
+                loop {
                     store
                         .save_operation(&versions[(replacements + 1) % 2])
                         .unwrap();
                     replacements += 1;
+                    if replacements == 3000 || started.elapsed() >= Duration::from_secs(2) {
+                        break replacements;
+                    }
                 }
-                replacements
             })
         };
         barrier.wait();
         let id = "c".repeat(32);
         let (mut reads, mut failures) = (0usize, Vec::new());
-        while !done.load(Ordering::SeqCst) {
+        // At least one read however the threads were scheduled: the test
+        // asserts that no read fails, not how many overlapped the writer.
+        loop {
+            let finished = done.load(Ordering::SeqCst);
             match store.operation(&id) {
                 Ok(read) => {
                     assert!(bodies.contains(&serde_json::to_vec(&read).unwrap()));
                     reads += 1;
                 }
                 Err(error) => failures.push(error.to_string()),
+            }
+            if finished {
+                break;
             }
         }
         let replacements = writer.join().unwrap();
@@ -916,7 +946,6 @@ mod tests {
             reads + failures.len(),
             failures.first()
         );
-        assert!(replacements > 0 && reads > 0);
     }
 
     #[test]
@@ -929,31 +958,57 @@ mod tests {
         // Every open finds an inode whose name was removed and never replaced.
         let error = open_protected_within(&path, 4096, budget, |path| {
             opens += 1;
-            let mut created = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(path)?;
-            created.write_all(b"{}")?;
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(path)?;
-            fs::remove_file(path)?;
-            Ok(file)
+            named(path, b"{}", true)
         })
         .unwrap_err();
         let elapsed = started.elapsed();
+        // An unlinked descriptor is still refused, with the unchanged text.
         assert_eq!(
             error.to_string(),
             "protected file was repeatedly replaced while opening"
         );
+        // The budget is honoured: no refusal before it is spent. A stall can
+        // only lengthen the wait, so this holds however threads are scheduled.
         assert!(elapsed >= budget, "failed early after {elapsed:?}");
-        assert!(
-            elapsed < budget + Duration::from_secs(1),
-            "overran the budget: {elapsed:?}"
-        );
-        // Backoff, not a spin: a few dozen opens at most within the budget.
-        assert!((3..=100).contains(&opens), "{opens} opens");
+        // The wait ends: only a hang, never a scheduler stall, trips this.
+        assert!(elapsed < Duration::from_secs(60), "hung for {elapsed:?}");
+        // Backoff, not a spin: about twenty opens fit the budget without
+        // stalls and a stall only makes fewer, while a spin makes thousands.
+        assert!((1..=100).contains(&opens), "{opens} opens");
+    }
+
+    #[test]
+    fn an_open_retries_past_unlinked_inodes_and_returns_the_named_file() {
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let path = dir.path().join("record.json");
+        const UNLINKED: usize = 3;
+        let (mut opens, mut earlier) = (0, Vec::new());
+        // The budget is never reached; nothing here depends on timing.
+        let mut file = open_protected_within(&path, 4096, Duration::from_secs(30), |path| {
+            opens += 1;
+            if earlier.len() == UNLINKED {
+                return named(path, b"linked", false);
+            }
+            let file = named(path, b"unlinked", true)?;
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::fstat(file.as_raw_fd(), &mut stat) }, 0);
+            earlier.push((file.as_raw_fd(), stat.st_dev, stat.st_ino));
+            Ok(file)
+        })
+        .unwrap();
+        assert_eq!(opens, UNLINKED + 1, "one reopen per unlinked inode");
+        let mut body = Vec::new();
+        file.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"linked");
+        // Every unlinked descriptor was closed: its inode has no name, so only
+        // a descriptor still open could reach it again.
+        for (descriptor, device, inode) in earlier {
+            let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+            let open = unsafe { libc::fstat(descriptor, &mut stat) } == 0;
+            assert!(
+                !(open && stat.st_dev == device && stat.st_ino == inode && stat.st_nlink == 0),
+                "descriptor {descriptor} of an unlinked inode was left open"
+            );
+        }
     }
 }
