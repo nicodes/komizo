@@ -97,14 +97,10 @@ fn field_path(path: &serde_path_to_error::Path) -> String {
 /// The refusal is one line of printable ASCII and never repeats a value.
 fn typed<T: serde::de::DeserializeOwned>(value: serde_json::Value, document: &str) -> Result<T> {
     serde_path_to_error::deserialize(value).map_err(|error| {
-        let unknown = match error.path().iter().next_back() {
-            Some(serde_path_to_error::Segment::Map { key }) => Some(key.as_str()),
-            _ => None,
-        };
         let message = format!(
             "selected {document} has invalid schema or field types: field {}: {}",
             field_path(error.path()),
-            schema_reason(&error.inner().to_string(), unknown)
+            schema_reason(&error.inner().to_string())
         );
         anyhow!(
             "{}",
@@ -122,7 +118,7 @@ fn typed<T: serde::de::DeserializeOwned>(value: serde_json::Value, document: &st
 
 /// Keep serde's expectation, which names only schema items, and drop the
 /// rejected value or key it quotes unless that key is safe to print.
-fn schema_reason(message: &str, unknown: Option<&str>) -> String {
+fn schema_reason(message: &str) -> String {
     for kind in ["invalid type", "invalid value", "unknown variant"] {
         if message.starts_with(kind) {
             // The expectation follows the quoted value, so split at the last
@@ -133,15 +129,11 @@ fn schema_reason(message: &str, unknown: Option<&str>) -> String {
             };
         }
     }
-    if message.starts_with("unknown field `") {
-        // serde_path_to_error ends the path with the unknown key, so the
-        // key is known exactly and what follows it is the static field list.
-        return unknown
-            .and_then(|name| {
-                let rest = message.strip_prefix(&format!("unknown field `{name}`"))?;
-                Some(format!("unknown field `{}`{rest}", key(name)))
-            })
-            .unwrap_or_else(|| "unknown field".into());
+    if let Some(rest) = message.strip_prefix("unknown field `") {
+        return match unknown_field(rest) {
+            Some((name, ending)) => format!("unknown field `{}{ending}", key(name)),
+            None => "unknown field".into(),
+        };
     }
     if let Some(name) = message
         .strip_prefix("duplicate field `")
@@ -154,6 +146,37 @@ fn schema_reason(message: &str, unknown: Option<&str>) -> String {
     } else {
         "invalid content".into()
     }
+}
+
+/// Split serde's unknown field message after its opening backtick into the
+/// author's key and serde's fixed ending, anchored at the end of the message.
+/// Every listed name must itself be a safe key, so the separator before the
+/// list is the last one in the message, and anything a key adds before it
+/// stays inside the key, which is then printed only if safe.
+fn unknown_field(rest: &str) -> Option<(&str, &str)> {
+    const NONE: &str = "`, there are no fields";
+    const EXPECTED: &str = "`, expected ";
+    if let Some(name) = rest.strip_suffix(NONE) {
+        return Some((name, NONE));
+    }
+    let split = rest.rfind(EXPECTED)?;
+    let list = &rest[split + EXPECTED.len()..];
+    let quoted = |name: &str| {
+        name.strip_prefix('`')
+            .and_then(|name| name.strip_suffix('`'))
+            .is_some_and(|name| !name.contains('`') && key(name) == name)
+    };
+    let listed = match list.strip_prefix("one of ") {
+        Some(names) => {
+            let names: Vec<_> = names.split(", ").collect();
+            names.len() > 2 && names.into_iter().all(quoted)
+        }
+        None => match list.split_once(" or ") {
+            Some((first, second)) => quoted(first) && quoted(second),
+            None => quoted(list),
+        },
+    };
+    listed.then(|| (&rest[..split], &rest[split..]))
 }
 
 fn release(body: &[u8]) -> Result<ReleaseDocument> {
@@ -621,6 +644,26 @@ mod tests {
             ),
             "{error}"
         );
+        // An unknown key inside the enum cannot borrow the enum's key to
+        // smuggle text past the key filter.
+        let mut release = fixture.clone();
+        release["workload"]["routes"][0]["target"]["target` token=hunter2"] = json!(1);
+        fs::write(&path, serde_json::to_vec(&release).unwrap()).unwrap();
+        assert_eq!(
+            printed(offline(&validate, &mut Vec::new()).unwrap_err()),
+            "selected release has invalid schema or field types: field workload.routes[0].target: unknown field `<key>`, expected `name`"
+        );
+        let mut release = fixture.clone();
+        release["artifacts"]["api"]["api` password=hunter2 \n::error::x"] = json!(1);
+        fs::write(&path, serde_json::to_vec(&release).unwrap()).unwrap();
+        let error = printed(offline(&validate, &mut Vec::new()).unwrap_err());
+        assert!(
+            error.starts_with(
+                "selected release has invalid schema or field types: field artifacts.api: unknown field `<key>`, expected one of `"
+            ) && !error.contains("hunter2")
+                && !error.contains("::error::"),
+            "{error}"
+        );
         let mut release = fixture;
         release["workload"]["routes"][1]["target"]["port"] = json!("8080");
         fs::write(&path, serde_json::to_vec(&release).unwrap()).unwrap();
@@ -706,37 +749,89 @@ mod tests {
     #[test]
     fn schema_reasons_keep_expectations_and_drop_quoted_values() {
         assert_eq!(
-            schema_reason("invalid type: string \"a, expected b\", expected u64", None),
+            schema_reason("invalid type: string \"a, expected b\", expected u64"),
             "invalid type, expected u64"
         );
         assert_eq!(
-            schema_reason("invalid value: integer `7`, expected a digest", None),
+            schema_reason("invalid value: integer `7`, expected a digest"),
             "invalid value, expected a digest"
         );
         assert_eq!(
-            schema_reason("unknown variant `private`, there are no variants", None),
+            schema_reason("unknown variant `private`, there are no variants"),
             "unknown variant"
         );
         assert_eq!(
-            schema_reason("missing field `kind`", None),
+            schema_reason("missing field `kind`"),
             "missing field `kind`"
         );
+        assert_eq!(schema_reason("private custom message"), "invalid content");
         assert_eq!(
-            schema_reason("private custom message", None),
-            "invalid content"
-        );
-        assert_eq!(
-            schema_reason("unknown field `a\nb`, there are no fields", Some("a\nb")),
-            "unknown field `<key>`, there are no fields"
-        );
-        assert_eq!(
-            schema_reason("unknown field `a`, there are no fields", None),
-            "unknown field"
-        );
-        assert_eq!(
-            schema_reason("duplicate field `a b`", None),
+            schema_reason("duplicate field `a b`"),
             "duplicate field `<key>`"
         );
+        assert_eq!(
+            schema_reason("duplicate field `a` b`"),
+            "duplicate field `<key>`"
+        );
+        for (message, reason) in [
+            // Each of serde's fixed endings, with a safe and an unsafe key.
+            (
+                "unknown field `a`, there are no fields",
+                "unknown field `a`, there are no fields",
+            ),
+            (
+                "unknown field `a\nb`, there are no fields",
+                "unknown field `<key>`, there are no fields",
+            ),
+            (
+                "unknown field `a`, expected `name`",
+                "unknown field `a`, expected `name`",
+            ),
+            (
+                "unknown field `a`, expected `name` or `port`",
+                "unknown field `a`, expected `name` or `port`",
+            ),
+            (
+                "unknown field `a`, expected one of `kind`, `name`, `port`",
+                "unknown field `a`, expected one of `kind`, `name`, `port`",
+            ),
+            (
+                "unknown field `a=b`, expected one of `kind`, `name`, `port`",
+                "unknown field `<key>`, expected one of `kind`, `name`, `port`",
+            ),
+            // A key that starts with a safe key and a backtick.
+            (
+                "unknown field `target` token=hunter2`, expected `name`",
+                "unknown field `<key>`, expected `name`",
+            ),
+            (
+                "unknown field `api` password=hunter2 \n::error::x`, expected one of `kind`, `name`, `port`",
+                "unknown field `<key>`, expected one of `kind`, `name`, `port`",
+            ),
+            // A key that contains serde's ending text.
+            (
+                "unknown field `a`, expected `b`, expected `name`",
+                "unknown field `<key>`, expected `name`",
+            ),
+            (
+                "unknown field `a`, there are no fields`, expected `name`",
+                "unknown field `<key>`, expected `name`",
+            ),
+            (
+                "unknown field `a`, expected `name` token=hunter2`, there are no fields",
+                "unknown field `<key>`, there are no fields",
+            ),
+            // Anything that is not exactly one of serde's forms.
+            ("unknown field `a`, expected `x=y`", "unknown field"),
+            ("unknown field `a`, expected `name` token", "unknown field"),
+            (
+                "unknown field `a`, expected one of `name`, `port`",
+                "unknown field",
+            ),
+            ("unknown field `a`", "unknown field"),
+        ] {
+            assert_eq!(schema_reason(message), reason, "{message}");
+        }
     }
 
     #[test]
