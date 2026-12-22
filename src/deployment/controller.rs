@@ -366,13 +366,24 @@ impl Coordinator {
                             &operation,
                             error,
                         )?);
+                        // Only a standalone backup whose backend proved, in
+                        // `jobs`, that it left nothing behind ends as failed
+                        // after effects began. The record above is durable
+                        // first, so a crash before the save below leaves a
+                        // live operation that startup marks for owner
+                        // reconciliation.
+                        let settled = job.request.action == "backup"
+                            && operation.phase == "jobs"
+                            && error.is_some_and(failure::settled);
                         if !operation.terminal() {
-                            let phase =
-                                if ["admitted", "staging"].contains(&operation.phase.as_str()) {
-                                    "failed"
-                                } else {
-                                    "needs_reconciliation"
-                                };
+                            let phase = if ["admitted", "staging"]
+                                .contains(&operation.phase.as_str())
+                                || settled
+                            {
+                                "failed"
+                            } else {
+                                "needs_reconciliation"
+                            };
                             operation.transition(phase)?;
                         }
                         worker_store.save_operation(&operation)?;

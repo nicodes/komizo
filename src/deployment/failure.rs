@@ -245,6 +245,25 @@ impl std::fmt::Display for Failure {
 }
 impl std::error::Error for Failure {}
 
+/// A context on an operation error after which the backend proved that the
+/// operation left nothing behind. The worker then ends a standalone backup
+/// as `failed` instead of awaiting owner reconciliation.
+#[derive(Debug)]
+pub struct Settled;
+impl std::fmt::Display for Settled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("failed backup left nothing behind")
+    }
+}
+
+/// Finds the marker at any depth of the error's context chain, not only
+/// outermost. That is safe because only the native standalone backup
+/// attaches it, after its proofs, and the worker honours it only for a
+/// `backup` request whose operation is still in `jobs`.
+pub fn settled(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Settled>().is_some()
+}
+
 /// The reason an error carries, by downcast. Anything untyped is unclassified.
 pub fn reason(error: &anyhow::Error) -> Reason {
     if let Some(failure) = error.downcast_ref::<Failure>().or_else(|| {
