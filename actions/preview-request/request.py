@@ -66,6 +66,21 @@ TRUSTED = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 COMMANDS = {"/preview": "up", "/preview down": "down"}
 DEPENDABOT = "dependabot[bot]"
 HEX = frozenset("0123456789abcdef")
+# Refusal reasons are printed to workflow logs, so payload values in them pass a
+# fixed vocabulary or a short lowercase shape, and print as <invalid> otherwise.
+ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR",
+                          "FIRST_TIMER", "MANNEQUIN", "NONE"})
+STATES = frozenset({"open", "closed"})
+WORD = re.compile(r"[a-z_]{1,40}\Z")
+
+
+def shown(value, allowed=None):
+    """`value` if it is in `allowed` (or, without one, a short lowercase word); otherwise <invalid>."""
+    if not value:
+        return "unknown"
+    if not isinstance(value, str):
+        return "<invalid>"
+    return value if (value in allowed if allowed is not None else WORD.fullmatch(value)) else "<invalid>"
 
 
 class Refused(Exception):
@@ -100,10 +115,10 @@ def resolve(event, event_name, repository, label, fetch=None):
                 raise Refused(f"{what} without the {label} label")
             action, why = "up", f"{what} with the {label} label"
         else:
-            raise Refused(f"{what or 'unknown'} event ignored; comment /preview to deploy")
+            raise Refused(f"{shown(what)} event ignored; comment /preview to deploy")
     elif event_name == "issue_comment":
         if event.get("action") != "created":
-            raise Refused(f"comment {event.get('action') or 'unknown'} event ignored")
+            raise Refused(f"comment {shown(event.get('action'))} event ignored")
         issue = event.get("issue") or {}
         comment = event.get("comment") or {}
         if not issue.get("pull_request"):
@@ -113,7 +128,7 @@ def resolve(event, event_name, repository, label, fetch=None):
             raise Refused("comment is not a preview command")
         association = comment.get("author_association")
         if association not in TRUSTED:
-            raise Refused(f"comment by {association or 'unknown'} ignored")
+            raise Refused(f"comment by {shown(association, ASSOCIATIONS)} ignored")
         number = issue.get("number")
         if not isinstance(number, int) or isinstance(number, bool) or number < 1:
             raise ValueError("invalid pull request number in the comment payload")
@@ -131,7 +146,7 @@ def resolve(event, event_name, repository, label, fetch=None):
         pr = fetch(repository, int(raw))
         why = f"manual dispatch {action}"
     else:
-        raise Refused(f"{event_name or 'unknown'} is not a preview event")
+        raise Refused(f"{shown(event_name)} is not a preview event")
 
     head = pr.get("head") or {}
     if (head.get("repo") or {}).get("full_name") != repository:
@@ -145,11 +160,11 @@ def resolve(event, event_name, repository, label, fetch=None):
         raise Refused("dependabot pull requests are never previewed")
     if action == "up":
         if pr.get("author_association") not in TRUSTED:
-            raise Refused(f"pull request author is {pr.get('author_association') or 'unknown'}")
+            raise Refused(f"pull request author is {shown(pr.get('author_association'), ASSOCIATIONS)}")
         if pr.get("draft"):
             raise Refused("draft pull requests are not previewed")
         if pr.get("state") != "open":
-            raise Refused(f"pull request is {pr.get('state') or 'unknown'}, not open")
+            raise Refused(f"pull request is {shown(pr.get('state'), STATES)}, not open")
 
     number = pr.get("number")
     sha = head.get("sha")

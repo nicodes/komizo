@@ -5,6 +5,7 @@ import json
 import sys
 import unittest
 from unittest.mock import patch
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import packet_preview
@@ -43,8 +44,10 @@ class PacketPreviewTests(unittest.TestCase):
         self.environment = dict(ENV)
         self.event = deepcopy(EVENT)
         self.main = MAIN
+        self.lookups = []
 
     def lookup(self, path):
+        self.lookups.append(path)
         if path == f'repos/{REPO}/pulls/7':
             return self.pull
         if path == f'repos/{REPO}/git/ref/heads/main':
@@ -98,6 +101,318 @@ class PacketPreviewTests(unittest.TestCase):
         self.pull['draft'] = False
         self.pull['head']['repo'] = {'id': 99, 'full_name': 'example/fork'}
         self.assertIsNone(self.select())
+
+    def comment_request(self):
+        self.environment.update(GITHUB_EVENT_NAME='issue_comment', GITHUB_ACTOR='maintainer')
+        self.event = {'action': 'created', 'issue': {'number': 7, 'pull_request': {'url': 'fixture'}},
+                      'comment': {'body': '/preview', 'author_association': 'MEMBER'}}
+
+    def recheck(self, plan):
+        return packet_preview.recheck(plan, self.environment, self.event, self.lookup)
+
+    def refusal(self, call, *args):
+        with self.assertRaises(ValueError) as caught:
+            call(*args)
+        return str(caught.exception)
+
+    def assertPrintable(self, message):
+        # No control character (C0, DEL, C1 including ESC and NEL) nor a line or paragraph separator.
+        self.assertEqual([char for char in message
+                          if unicodedata.category(char) in {'Cc', 'Zl', 'Zp'}], [], message)
+        self.assertNotIn('::', message)
+        self.assertNotIn('error', message)
+        self.assertLess(len(message), 400)
+
+    def test_recheck_names_a_head_that_moved_during_the_build(self):
+        self.comment_request()
+        plan = self.select()
+        self.pull['head']['sha'] = 'c' * 40
+        self.assertEqual(self.refusal(self.recheck, plan),
+                         'Preview plan differs from its current authenticated request: head moved from '
+                         + HEAD + ' to ' + 'c' * 40 + '; request the preview again')
+        self.pull['head']['sha'] = HEAD
+        self.assertEqual(self.recheck(plan), plan)
+        self.pull['draft'] = True
+        self.assertEqual(self.refusal(self.recheck, plan),
+                         'Preview plan differs from its current authenticated request: '
+                         'the current request is no longer admitted; request the preview again')
+
+    def test_recheck_names_each_differing_field(self):
+        prefix = 'Preview plan differs from its current authenticated request: '
+        cases = {
+            'head': ('c' * 40, f"head moved from {'c' * 40} to {HEAD}"),
+            'base': ('c' * 40, f"base moved from {'c' * 40} to {MAIN}"),
+            'controller': ('c' * 40, f"controller moved from {'c' * 40} to {MAIN}"),
+            'action': ('down', 'action changed from down to up'),
+            'pr': (8, 'pr changed from 8 to 7'),
+            'trigger': ('issue_comment', 'trigger changed from issue_comment to pull_request'),
+            'repository': ('example/other', 'repository differs'),
+            'repository_id': ('43', 'repository_id differs'),
+            'version': (2, 'version differs'),
+        }
+        for key, (value, fact) in cases.items():
+            with self.subTest(key=key):
+                plan = dict(self.select(), **{key: value})
+                self.assertEqual(self.refusal(self.recheck, plan), prefix + fact + '; request the preview again')
+        for key, value, fact in [('run_id', '30', 'run_id changed from 30 to 31'),
+                                 ('run_attempt', '1', 'run_attempt changed from 1 to 2')]:
+            with self.subTest(key=key):
+                plan = dict(self.select(), **{key: value})
+                advice = ('the plan came from another workflow run; request the preview again'
+                          if key == 'run_id' else 'the plan came from an earlier attempt of this run; '
+                          're-run all jobs or request the preview again')
+                self.assertEqual(self.refusal(self.recheck, plan), prefix + fact + '; ' + advice)
+        self.assertEqual(self.refusal(self.recheck, dict(self.select(), run_id='30', run_attempt='1')),
+                         prefix + 'run_id changed from 30 to 31; run_attempt changed from 1 to 2; '
+                         'the plan came from another workflow run; request the preview again')
+        # An unexpected field means the plan is not merely from another attempt.
+        self.assertEqual(self.refusal(self.recheck, dict(self.select(), run_attempt='1', extra='value')),
+                         prefix + 'run_attempt changed from 1 to 2; 1 unexpected field(s) differ; '
+                         'request the preview again')
+        # A difference in type alone shows the mistyped side as invalid, never the same value twice.
+        self.assertEqual(self.refusal(self.recheck, dict(self.select(), run_attempt=2, pr='7')),
+                         prefix + 'pr changed from <invalid> to 7; run_attempt changed from <invalid> to 2; '
+                         'request the preview again')
+        plan = self.select()
+        del plan['head']
+        plan['extra'] = 'value'
+        self.assertEqual(self.refusal(self.recheck, plan), prefix + f'head moved from <missing> to {HEAD}; '
+                         '1 unexpected field(s) differ; request the preview again')
+        # The application selects the request itself, so it never differs; its own refusal propagates.
+        self.assertEqual(self.refusal(self.recheck, dict(self.select(), application='Other')),
+                         'Preview application requires a protected name')
+
+    def test_recheck_lets_selection_refusals_propagate_unchanged(self):
+        plan = self.select()
+        self.pull['head']['sha'] = 'c' * 40
+        self.assertEqual(self.refusal(self.recheck, plan),
+                         f"Preview dispatch names a stale pull request head: expected-head {HEAD} is not the "
+                         f"current head {'c' * 40}; dispatch again with the current head")
+
+    def test_refusals_name_which_activation_condition_failed(self):
+        prefix = 'Preview activation requires the exact ready head on current main: '
+        # The request resolver refuses a draft first; this check still guards a missing ready state.
+        self.pull['draft'] = True
+        self.assertEqual(self.refusal(self.select), 'Preview selection refused: draft pull requests are not previewed')
+        self.assertEqual(packet_preview.activation_mismatch(self.pull, MAIN, MAIN), 'the pull request is a draft; '
+                         'mark it ready for review and request the preview again')
+        self.pull['draft'] = None
+        self.assertEqual(self.refusal(self.select), prefix + 'the pull request reports no ready state; '
+                         'request the preview again')
+        self.pull['draft'] = False
+        self.pull['base']['sha'] = 'c' * 40
+        self.assertEqual(self.refusal(self.select), prefix + f"its base {'c' * 40} is not the controller "
+                         f'commit {MAIN}; make sure it is up to date with main and request the preview again '
+                         '(a new request runs from the current main)')
+        self.pull['draft'] = True
+        self.assertEqual(packet_preview.activation_mismatch(self.pull, 'c' * 40, MAIN),
+                         'the pull request is a draft; '
+                         f"its base {'c' * 40} is not the controller commit {MAIN}; mark it ready for review, "
+                         'make sure it is up to date with main and request the preview again '
+                         '(a new request runs from the current main)')
+        self.pull['draft'] = False
+        self.pull['base']['sha'] = MAIN
+        self.main = 'd' * 40
+        self.assertEqual(self.refusal(self.select), 'Preview controller source is no longer main: main is now '
+                         + 'd' * 40 + f', not the controller commit {MAIN}; request the preview again')
+        self.main = MAIN
+        self.pull['labels'] = []
+        self.assertEqual(self.refusal(self.select), 'Automatic preview activation requires the exact '
+                         'opted-in head: the pull request lacks the preview label')
+        self.event['inputs']['expected-head'] = ''
+        self.assertEqual(self.refusal(self.select), 'Automatic preview activation requires the exact '
+                         f'opted-in head: expected-head <missing> is not the current head {HEAD}')
+        self.event['inputs'].update({'expected-head': HEAD, 'action': 'down'})
+        self.assertEqual(self.refusal(self.select), 'Automatic preview removal requires a closed pull '
+                         'request: the pull request is open')
+        self.environment['GITHUB_WORKFLOW_REF'] = f'{REPO}/.github/workflows/other.yml@refs/heads/main'
+        self.assertEqual(self.refusal(self.select), 'Preview admission requires the trusted main controller: '
+                         'GITHUB_WORKFLOW_REF is not .github/workflows/preview.yml on refs/heads/main')
+        # The workflow ref itself is never printed, only the condition it failed.
+        self.environment['GITHUB_WORKFLOW_REF'] = f'{REPO}/.github/workflows/marker-\x1b[31m::warning::.yml@x'
+        message = self.refusal(self.select)
+        self.assertNotIn('marker', message)
+        self.assertPrintable(message)
+        self.environment['GITHUB_WORKFLOW_REF'] = f'{REPO}/.github/workflows/other.yml@refs/heads/main'
+        self.environment['GITHUB_EVENT_NAME'] = 'push'
+        self.environment['GITHUB_WORKFLOW_SHA'] = 'c' * 40
+        self.assertEqual(self.refusal(self.select), 'Preview admission requires the trusted main controller: '
+                         'GITHUB_WORKFLOW_REF is not .github/workflows/preview.yml on refs/heads/main; '
+                         f"GITHUB_WORKFLOW_SHA {'c' * 40} is not GITHUB_SHA {MAIN}; "
+                         'event push is not issue_comment or workflow_dispatch')
+
+    def test_publication_refusals_name_their_cause(self):
+        plan = self.select()
+        self.assertEqual(self.refusal(self.activation, dict(plan, action='down')),
+                         'Preview publication requires its selected application activation: the plan action is down')
+        self.assertEqual(self.refusal(self.activation, dict(plan, application='other')),
+                         'Preview publication requires its selected application activation: '
+                         'the plan selects another application')
+        descriptor = {'artifacts': {'app': {'reference': 'ghcr.io/example/fixture-web@sha256:' + '8' * 64}}}
+        self.assertEqual(self.refusal(packet_preview.require_registry, descriptor, 'ghcr.io/example/other'),
+                         'Preview packet artifact paths differ from the trusted controller: 1 packet path(s) '
+                         'are not approved and 1 approved path(s) are unused')
+
+    def activation(self, plan):
+        with patch.object(packet_preview, 'recheck'), \
+                patch.object(packet_preview.workflow_run, 'read_event', return_value=self.event):
+            packet_preview.require_activation(plan, 'fixture', self.environment)
+
+    def test_hostile_values_never_reach_a_refusal(self):
+        hostile = ['b' * 40 + '\n::error::forged', '::error::' + 'f' * 40, 'B' * 40, 'f' * 4000,
+                   'up\r\n::error::x', '\x1b[31mopen', 'open\x85', 'b' * 39 + '\u2028',
+                   ['b' * 40], {'sha': 'b' * 40}, 10 ** 30, True]
+        for value in hostile:
+            with self.subTest(value=repr(value)[:40]):
+                self.setUp()
+                plan = self.select()
+                for key in ('head', 'base', 'controller', 'action', 'pr', 'trigger', 'run_id',
+                            'run_attempt', 'repository', 'repository_id', 'version', 'extra'):
+                    if plan.get(key) == value:
+                        continue  # True equals the version 1, so that plan is unchanged.
+                    message = self.refusal(self.recheck, dict(plan, **{key: value}))
+                    self.assertPrintable(message)
+                    self.assertTrue(message.startswith('Preview plan differs from its current '
+                                                       'authenticated request: '))
+                    if key in ('head', 'base', 'controller', 'action', 'pr', 'trigger', 'run_id', 'run_attempt'):
+                        self.assertIn('<invalid>', message)
+                self.main = value
+                self.assertPrintable(self.refusal(self.select))
+                self.main = MAIN
+                self.pull['state'] = value
+                self.assertPrintable(self.refusal(packet_preview.select, 'fixture', self.environment,
+                                                  dict(self.event, inputs=dict(self.event['inputs'], action='down')),
+                                                  self.lookup))
+                self.pull['state'] = 'open'
+                self.event['inputs']['expected-head'] = value
+                self.assertPrintable(self.refusal(self.select))
+                self.event['inputs']['expected-head'] = HEAD
+        for value in [0, 1, False, None, [], {}, ['b' * 40], {'sha': HEAD}, 7.5]:
+            with self.subTest(expected_head=repr(value)):
+                self.setUp()
+                self.event['inputs']['expected-head'] = value
+                self.assertPrintable(self.refusal(self.select))
+
+    def test_passed_through_request_refusals_print_only_known_values(self):
+        hostile = ['open\n::error::forged', '::error::x', '\x1b[2Jopen', 'OWNER\r', 'x' * 4000, ['open'], 7]
+        for value in hostile:
+            with self.subTest(value=repr(value)[:40]):
+                self.setUp()
+                self.pull['state'] = value
+                message = self.refusal(self.select)
+                self.assertEqual(message, 'Preview selection refused: pull request is <invalid>, not open')
+                self.setUp()
+                self.pull['author_association'] = value
+                resolver = packet_preview.request_resolver()
+                # An unhashable value fails a set membership test before any message, as it did before.
+                hashed = (TypeError,) if isinstance(value, list) else ()
+                if hashed:
+                    self.assertRaises(TypeError, self.select)
+                else:
+                    self.assertEqual(self.refusal(self.select),
+                                     'Preview selection refused: pull request author is <invalid>')
+                for event, kind, expected, raised in [
+                        ({'action': 'created', 'issue': {'pull_request': {'url': 'f'}},
+                          'comment': {'body': '/preview', 'author_association': value}},
+                         'issue_comment', 'comment by <invalid> ignored', hashed),
+                        ({'action': value}, 'issue_comment', 'comment <invalid> event ignored', ()),
+                        ({'action': value}, 'pull_request', '<invalid> event ignored; comment /preview to deploy',
+                         hashed),
+                        ({}, value, '<invalid> is not a preview event', ())]:
+                    if raised:
+                        self.assertRaises(TypeError, resolver.resolve, event, kind, REPO, 'preview', self.lookup)
+                        continue
+                    with self.assertRaises(resolver.Refused) as caught:
+                        resolver.resolve(event, kind, REPO, 'preview', self.lookup)
+                    self.assertEqual(str(caught.exception), expected)
+        # Values in the vocabulary print exactly as before.
+        self.setUp()
+        self.pull['state'] = 'closed'
+        self.assertEqual(self.refusal(self.select), 'Preview selection refused: pull request is closed, not open')
+        self.pull['state'] = None
+        self.assertEqual(self.refusal(self.select), 'Preview selection refused: pull request is unknown, not open')
+        self.setUp()
+        self.pull['author_association'] = 'CONTRIBUTOR'
+        self.assertEqual(self.refusal(self.select), 'Preview selection refused: pull request author is CONTRIBUTOR')
+
+    def test_lookup_sequence_is_pinned(self):
+        run = f'repos/{REPO}/actions/runs/31/attempts/2'
+        admitted = [f'repos/{REPO}/pulls/7', run, run + '/jobs?per_page=100', f'repos/{REPO}/git/ref/heads/main']
+        self.select()
+        self.assertEqual(self.lookups, admitted)
+        self.setUp()
+        self.main = 'd' * 40
+        self.refusal(self.select)
+        self.assertEqual(self.lookups, admitted)
+        self.setUp()
+        self.pull['base']['sha'] = 'c' * 40
+        self.refusal(self.select)
+        self.assertEqual(self.lookups, admitted[:3])
+        self.setUp()
+        plan = self.select()
+        self.pull['head']['sha'] = 'c' * 40
+        self.event['inputs'].pop('expected-head')
+        self.environment['GITHUB_ACTOR'] = 'maintainer'
+        self.lookups.clear()
+        self.refusal(self.recheck, plan)
+        self.assertEqual(self.lookups, admitted)
+
+    def test_refusal_decisions_are_unchanged(self):
+        """Each refusal keeps its exact earlier sentence as prefix, so the same inputs refuse as before."""
+        def comment(test):
+            test.comment_request()
+
+        def human(test):
+            test.environment['GITHUB_ACTOR'] = 'maintainer'
+            del test.event['inputs']['expected-head']
+
+        def setter(target, key, value):
+            return lambda test: getattr(test, target).__setitem__(key, value)
+
+        activation = 'Preview activation requires the exact ready head on current main'
+        drafted = 'Preview selection refused'
+        table = [
+            ('admitted', [], None),
+            ('draft', [setter('pull', 'draft', True)], drafted),
+            ('unknown draft', [setter('pull', 'draft', None)], activation),
+            ('missing draft', [lambda t: t.pull.pop('draft')], activation),
+            ('human unknown draft', [human, setter('pull', 'draft', None)], activation),
+            ('old base', [lambda t: t.pull['base'].__setitem__('sha', 'c' * 40)], activation),
+            ('human draft', [human, setter('pull', 'draft', True)], drafted),
+            ('human old base', [human, lambda t: t.pull['base'].__setitem__('sha', 'c' * 40)], activation),
+            ('unknown draft and moved main', [setter('pull', 'draft', None),
+                                              lambda t: setattr(t, 'main', 'd' * 40)], activation),
+            ('moved main', [lambda t: setattr(t, 'main', 'd' * 40)], 'Preview controller source is no longer main'),
+            ('unlabelled', [setter('pull', 'labels', [])],
+             'Automatic preview activation requires the exact opted-in head'),
+            ('no expected head', [lambda t: t.event['inputs'].__setitem__('expected-head', '')],
+             'Automatic preview activation requires the exact opted-in head'),
+            ('stale expected head', [lambda t: t.event['inputs'].__setitem__('expected-head', 'c' * 40)],
+             'Preview dispatch names a stale pull request head'),
+            ('open removal', [lambda t: t.event['inputs'].__setitem__('action', 'down')],
+             'Automatic preview removal requires a closed pull request'),
+            ('closed removal', [lambda t: t.event['inputs'].__setitem__('action', 'down'),
+                                setter('pull', 'state', 'closed')], None),
+            ('draft removal', [lambda t: t.event['inputs'].__setitem__('action', 'down'),
+                               setter('pull', 'state', 'closed'), setter('pull', 'draft', True)], None),
+            ('other workflow', [setter('environment', 'GITHUB_WORKFLOW_REF',
+                                       f'{REPO}/.github/workflows/other.yml@refs/heads/main')],
+             'Preview admission requires the trusted main controller'),
+            ('comment', [comment], None),
+            ('comment draft', [comment, setter('pull', 'draft', True)], None),
+            ('comment old base', [comment, lambda t: t.pull['base'].__setitem__('sha', 'c' * 40)], activation),
+        ]
+        for name, changes, sentence in table:
+            with self.subTest(name=name):
+                self.setUp()
+                for change in changes:
+                    change(self)
+                if sentence is None:
+                    self.select()
+                    continue
+                message = self.refusal(self.select)
+                self.assertTrue(message.startswith(sentence + ': '), message)
+                self.assertPrintable(message)
 
     def test_package_paths_and_routes_are_exact(self):
         descriptor = {'artifacts': {'app': {
