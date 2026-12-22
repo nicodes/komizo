@@ -407,12 +407,14 @@ fn spawn_task_entry(
     group: &super::cgroups::Group,
     channel: Option<std::os::unix::net::UnixStream>,
     output: Option<std::fs::File>,
+    report: Option<std::io::PipeWriter>,
 ) -> Result<task_process::Process> {
     use std::os::{fd::AsRawFd, unix::process::CommandExt};
     ensure!(
         hex(operation_id, 32)
             && ["backup", "prepare", "reconcile"].contains(&kind)
-            && ["task-run", "task-watch"].contains(&mode),
+            && ["task-run", "task-watch"].contains(&mode)
+            && (report.is_none() || (mode == "task-run" && channel.is_none())),
         "invalid protected child scope"
     );
     let entry = super::cgroups::process_entry(group)?;
@@ -448,6 +450,12 @@ fn spawn_task_entry(
             {
                 return Err(std::io::Error::last_os_error());
             }
+            // The runner's failure report pipe also arrives as descriptor three.
+            if let Some(report) = &report
+                && (libc::dup2(report.as_raw_fd(), 3) != 3 || libc::fcntl(3, libc::F_SETFD, 0) != 0)
+            {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }
@@ -462,6 +470,7 @@ fn spawn_task_entry(
     _group: &super::cgroups::Group,
     _channel: Option<std::os::unix::net::UnixStream>,
     _output: Option<std::fs::File>,
+    _report: Option<std::io::PipeWriter>,
 ) -> Result<task_process::Process> {
     Err(anyhow!("protected native task execution requires Linux"))
 }
@@ -597,6 +606,7 @@ fn run_task(
         &watchers,
         Some(watcher),
         None,
+        None,
     )?;
     let mut acknowledgement = [0_u8];
     owner.read_exact(&mut acknowledgement)?;
@@ -619,7 +629,17 @@ fn run_task(
     } else {
         None
     };
-    let mut child = spawn_task_entry(operation_id, kind, "task-run", &runner, None, output)?;
+    // The writer moves into the runner's command and closes here after spawn.
+    let (receiver, report) = super::evidence::channel().unzip();
+    let mut child = spawn_task_entry(
+        operation_id,
+        kind,
+        "task-run",
+        &runner,
+        None,
+        output,
+        report,
+    )?;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -634,6 +654,13 @@ fn run_task(
         );
         std::thread::sleep(Duration::from_millis(10));
     };
+    if !status.success()
+        && let Some(receiver) = receiver
+    {
+        // The runner has exited and killed its cgroup; redaction and the
+        // journal write happen here, outside the task's lifetime.
+        super::evidence::keep(store, operation_id, kind, input, receiver);
+    }
     ensure!(
         status.success(),
         "protected task did not complete successfully"
@@ -736,6 +763,8 @@ pub fn task_watch(operation_id: &str, kind: &str) -> Result<()> {
 /// No caller-selected executable, environment or path crosses this boundary;
 /// all are frozen in the protected effect intent.
 pub fn task_run(operation_id: &str, kind: &str) -> Result<()> {
+    // Claim the report pipe before anything else can occupy descriptor three.
+    let reporter = super::evidence::Reporter::inherited();
     let store = Store::new(Path::new(observation::STATE).into())?;
     let journal = store.root.join("journal").join(operation_id);
     let intent = task_intent(&store, operation_id, kind)?;
@@ -816,26 +845,18 @@ pub fn task_run(operation_id: &str, kind: &str) -> Result<()> {
     let (mut child, stderr) = super::evidence::spawn(&mut command)?;
     drop(command);
     let status = child.wait()?;
-    if !status.success() {
-        // Evidence is best effort and never changes the task outcome. The
-        // armed kernel deadline still bounds this wait; leave it a margin so
-        // the diagnostic can be written before expiry.
-        let left = Duration::from_nanos(
-            intent
-                .deadline_monotonic_ns
-                .saturating_sub(task_lifetime::monotonic_ns().unwrap_or(u64::MAX)),
-        );
-        let wait = super::evidence::EOF_WAIT.min(left.saturating_sub(Duration::from_millis(500)));
-        let capture = stderr.map(|tail| tail.sample(wait));
-        let _ = super::evidence::record(
-            &store,
-            &intent.application,
-            &intent.instance,
-            operation_id,
-            kind,
-            status,
-            capture.as_ref(),
-        );
+    // A failure hands its bounded tail to the controller and returns at once,
+    // so the lifetime guard kills the cgroup after at most the short end of
+    // file wait. The armed kernel deadline stays decisive throughout.
+    let left = Duration::from_nanos(
+        intent
+            .deadline_monotonic_ns
+            .saturating_sub(task_lifetime::monotonic_ns().unwrap_or(u64::MAX)),
+    );
+    if let Some(frame) = super::evidence::report(status, stderr.as_ref(), left)
+        && let Some(reporter) = reporter
+    {
+        reporter.send(&frame);
     }
     ensure!(
         status.success(),

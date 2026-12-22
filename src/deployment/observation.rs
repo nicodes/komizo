@@ -430,17 +430,6 @@ pub(crate) fn redact(
     Ok(text)
 }
 
-/// Redact one captured stream; `truncated_prefix` marks a discarded front
-/// that may begin inside a secret value.
-pub(crate) fn redact_capture(
-    installed: &Installed,
-    document: &ReleaseDocument,
-    text: &str,
-    truncated_prefix: bool,
-) -> Result<String> {
-    redact_all(installed, document, text, truncated_prefix)
-}
-
 const LOG_BYTES: usize = 256 << 10;
 const LOG_LINES: usize = 200;
 
@@ -464,6 +453,40 @@ fn redact_all(
     text: &str,
     truncated_prefix: bool,
 ) -> Result<String> {
+    let mut values = std::collections::BTreeSet::new();
+    installed_secret_values(installed, document, &mut values)?;
+    redact_values(values, text, truncated_prefix, false)
+}
+
+/// Add one secret file's values: each assignment of an environment file, or
+/// the whole body of an opaque secret. Non-UTF-8 bodies add nothing.
+pub(crate) fn secret_file_values(
+    body: &[u8],
+    environment_file: bool,
+    values: &mut std::collections::BTreeSet<String>,
+) {
+    if let Ok(body) = std::str::from_utf8(body) {
+        if environment_file {
+            for line in body.lines().filter(|l| !l.starts_with('#')) {
+                if let Some((_, value)) = line.split_once('=')
+                    && !value.is_empty()
+                {
+                    values.insert(value.to_owned());
+                }
+            }
+        } else if !body.is_empty() {
+            values.insert(body.to_owned());
+        }
+    }
+}
+
+/// Every value of the installed secret snapshots, each verified against its
+/// recorded digest.
+pub(crate) fn installed_secret_values(
+    installed: &Installed,
+    document: &ReleaseDocument,
+    values: &mut std::collections::BTreeSet<String>,
+) -> Result<()> {
     let environment = document
         .release
         .workload
@@ -472,27 +495,27 @@ fn redact_all(
         .chain(document.release.workload.jobs.values())
         .flat_map(|c| c.environment_files.iter())
         .collect::<std::collections::BTreeSet<_>>();
-    let mut values = std::collections::BTreeSet::new();
     for (alias, snapshot) in &installed.secret_snapshots {
         let body = store::read_protected(Path::new(&snapshot.path), 128 << 10)?;
         ensure!(
             document_digest(&body) == snapshot.sha256,
             "installed secret identity changed during log observation"
         );
-        if let Ok(body) = std::str::from_utf8(&body) {
-            if environment.contains(alias) {
-                for line in body.lines().filter(|l| !l.starts_with('#')) {
-                    if let Some((_, value)) = line.split_once('=')
-                        && !value.is_empty()
-                    {
-                        values.insert(value.to_owned());
-                    }
-                }
-            } else if !body.is_empty() {
-                values.insert(body.to_owned());
-            }
-        }
+        secret_file_values(&body, environment.contains(alias), values);
     }
+    Ok(())
+}
+
+/// Replace every value in `text`. `truncated_prefix` marks a discarded front
+/// that may begin inside a secret; `truncated_suffix` marks an end that may
+/// stop inside one, whose trailing prefix of at least `PARTIAL_SECRET_BYTES`
+/// is redacted too.
+pub(crate) fn redact_values(
+    values: std::collections::BTreeSet<String>,
+    text: &str,
+    truncated_prefix: bool,
+    truncated_suffix: bool,
+) -> Result<String> {
     let mut values = values.into_iter().collect::<Vec<_>>();
     values.sort_by_key(|v| std::cmp::Reverse(v.len()));
     ensure!(
@@ -525,7 +548,7 @@ fn redact_all(
     } else {
         format!("[redacted]{}", &text[prefix..])
     };
-    let text = if pattern.is_empty() {
+    let mut text = if pattern.is_empty() {
         text
     } else {
         regex::RegexBuilder::new(&pattern)
@@ -535,11 +558,41 @@ fn redact_all(
             .replace_all(&text, "[redacted]")
             .into_owned()
     };
+    if truncated_suffix {
+        let suffix = values
+            .iter()
+            .map(|s| secret_prefix_suffix(s, &text))
+            .filter(|length| *length >= PARTIAL_SECRET_BYTES)
+            .max()
+            .unwrap_or(0);
+        if suffix > 0 {
+            // The match starts at a secret's first byte, a character boundary.
+            text.truncate(text.len() - suffix);
+            text.push_str("[redacted]");
+        }
+    }
     Ok(text)
 }
 
+/// A capture cut inside a secret leaks at most this many bytes of its start.
+/// Shorter trailing matches are ordinary text far more often than secrets.
+pub(crate) const PARTIAL_SECRET_BYTES: usize = 4;
+
+/// Longest prefix of `secret` that ends `text`.
+fn secret_prefix_suffix(secret: &str, text: &str) -> usize {
+    let reversed = |bytes: &[u8]| bytes.iter().rev().copied().collect::<Vec<_>>();
+    let secret = reversed(secret.as_bytes());
+    let text = reversed(text.as_bytes());
+    overlap(&secret, &text)
+}
+
 fn secret_suffix_prefix(secret: &str, text: &str) -> usize {
-    let pattern = &text.as_bytes()[..text.len().min(secret.len())];
+    overlap(secret.as_bytes(), text.as_bytes())
+}
+
+/// Longest suffix of `secret` that begins `text`.
+fn overlap(secret: &[u8], text: &[u8]) -> usize {
+    let pattern = &text[..text.len().min(secret.len())];
     if pattern.is_empty() {
         return 0;
     }
@@ -555,7 +608,7 @@ fn secret_suffix_prefix(secret: &str, text: &str) -> usize {
         failure[i] = length;
     }
     let mut length = 0;
-    for byte in secret.bytes() {
+    for byte in secret.iter().copied() {
         while length > 0 && (length == pattern.len() || pattern[length] != byte) {
             length = failure[length - 1];
         }
@@ -661,6 +714,34 @@ mod tests {
         assert!(tail.ends_with('🙂'));
         assert_eq!(log_tail(""), "");
         assert_eq!(log_tail("one\ntwo"), "one\ntwo");
+    }
+
+    #[test]
+    fn a_capture_cut_inside_a_secret_redacts_its_exposed_part_at_either_end() {
+        let values = || std::collections::BTreeSet::from(["private-token-value".to_owned()]);
+        let redact =
+            |text: &str, front: bool, end: bool| redact_values(values(), text, front, end).unwrap();
+        assert_eq!(
+            redact("token is private-token-val", false, true),
+            "token is [redacted]"
+        );
+        assert_eq!(redact("token is priv", false, true), "token is [redacted]");
+        // Below the minimum a trailing match is ordinary text.
+        assert_eq!(redact("token is pri", false, true), "token is pri");
+        // A true end of stream is not a cut.
+        assert_eq!(
+            redact("token is private-token-val", false, false),
+            "token is private-token-val"
+        );
+        assert_eq!(
+            redact("en-value and private-token", true, true),
+            "[redacted] and [redacted]"
+        );
+        assert_eq!(redact("private-token-value", false, true), "[redacted]");
+        assert_eq!(secret_prefix_suffix("abcabd", "xxabcab"), 5);
+        assert_eq!(secret_prefix_suffix("secret", "no match"), 0);
+        assert_eq!(secret_prefix_suffix("secret", "secret"), 6);
+        assert_eq!(secret_prefix_suffix("🙂secret", "end 🙂sec"), "🙂sec".len());
     }
 
     #[test]

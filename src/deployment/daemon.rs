@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-pub const USAGE: &str = "komizo-box -- native Komizo host\n\n  komizo-box install --authorized-keys /absolute/owner/public-keys\n  komizo-box daemon\n  komizo-box submit\n  komizo-box status\n  komizo-box operation show OPERATION_ID\n  komizo-box operations [--application APP] [--unresolved|--failed]\n  komizo-box proxy-guard\n  komizo-box publish-ssh-host-keys\n  komizo-box guard|health|resource --application APP --instance INST --service SVC\n  komizo-box expire\n  komizo-box gc [--dry-run]\n  komizo-box release validate|render FILE [render flags]\n  komizo-box application validate FILE\n  komizo-box policy validate POLICY RELEASE [--instance INST]\n  komizo-box policy check POLICY...\n  komizo-box version\n";
+pub const USAGE: &str = "komizo-box -- native Komizo host\n\n  komizo-box install --authorized-keys /absolute/owner/public-keys\n  komizo-box daemon\n  komizo-box submit\n  komizo-box status\n  komizo-box operation show OPERATION_ID [--stderr]\n  komizo-box operations [--application APP] [--unresolved|--failed]\n  komizo-box proxy-guard\n  komizo-box publish-ssh-host-keys\n  komizo-box guard|health|resource --application APP --instance INST --service SVC\n  komizo-box expire\n  komizo-box gc [--dry-run]\n  komizo-box release validate|render FILE [render flags]\n  komizo-box application validate FILE\n  komizo-box policy validate POLICY RELEASE [--instance INST]\n  komizo-box policy check POLICY...\n  komizo-box version\n";
 
 fn scope(args: &[String]) -> Result<(&str, &str, &str)> {
     ensure!(
@@ -178,20 +178,12 @@ pub fn run(args: &[String], input: &mut dyn Read, output: &mut dyn Write) -> Res
                 }
             }
         }
-        "operation" => {
+        "operation" | "operations" => {
             ensure!(
-                flags.len() == 2 && flags[0] == "show",
-                "operation requires show and its exact operation identity"
+                unsafe { libc::geteuid() } == 0,
+                "operation evidence requires the owner identity"
             );
-            serde_json::to_writer(&mut *output, &evidence::show(&flags[1])?)?;
-            output.write_all(b"\n")?;
-            Ok(())
-        }
-        "operations" => {
-            let (application, selection) = evidence::selection(flags)?;
-            serde_json::to_writer(&mut *output, &evidence::list(application, selection)?)?;
-            output.write_all(b"\n")?;
-            Ok(())
+            evidence::command(Path::new(observation::STATE), mode, flags, output)
         }
         "gc" => {
             ensure!(
@@ -237,6 +229,34 @@ mod tests {
     use super::*;
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).into()).collect()
+    }
+    #[test]
+    fn operation_evidence_commands_reach_their_closed_parser() {
+        let id = "a".repeat(32);
+        for (values, message) in [
+            (vec!["operation", "show", "bad"], "operation requires show"),
+            (
+                vec!["operation", "show", &id, "--text"],
+                "operation requires show",
+            ),
+            (vec!["operations", "--all"], "operations accepts only"),
+            (
+                vec!["operations", "--failed", "--unresolved"],
+                "operations accepts only",
+            ),
+        ] {
+            let mut output = Vec::new();
+            let error = run(&args(&values), &mut std::io::empty(), &mut output).unwrap_err();
+            // Without root the owner check refuses first; as root the
+            // arguments are parsed before any state is read.
+            let text = error.to_string();
+            assert!(
+                text.starts_with(message)
+                    || text == "operation evidence requires the owner identity",
+                "{text}"
+            );
+            assert!(output.is_empty());
+        }
     }
     #[test]
     fn observation_scope_is_explicit_closed_and_not_a_command() {
