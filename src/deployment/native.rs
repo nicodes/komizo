@@ -1540,12 +1540,12 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
                 continue;
             }
         }
-        let staging_bytes = match artifact {
-            Artifact::Image { .. } => capacity::image_disk_allowance(policy.max_image_bytes),
-            Artifact::Archive { size_bytes, .. } => size_bytes.checked_add(policy.max_asset_bytes),
-        }
-        .ok_or_else(|| anyhow!("staging bound overflow"))?;
-        gate.check(staging_bytes)?;
+        // Each measurement is sized from the artifact; see
+        // `capacity::staging_requirement` for what is live on disk after it.
+        let required = |staging| {
+            capacity::staging_requirement(staging, policy.max_image_bytes, policy.max_asset_bytes)
+                .ok_or_else(|| anyhow!("staging bound overflow"))
+        };
         let (mut registry, manifest) = Registry::new(
             artifact.reference(),
             job.request.registry.as_ref(),
@@ -1554,12 +1554,22 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
         let file = root.join(format!("{key}.oci"));
         match artifact {
             Artifact::Image { config_digest, .. } => {
-                registry.image_archive(&manifest, artifact, &file, policy)?;
+                // Only the bounded manifest is fetched, into memory.
+                let image = registry.image_manifest(&manifest, artifact, policy)?;
+                gate.check(required(capacity::Staging::ImageFetch {
+                    raw: image.raw_bytes(),
+                    layers: image.layers(),
+                })?)?;
+                let sizes = registry.image_archive(&image, artifact, &file, policy)?;
                 // Registry scratch is gone. The archive is still on disk, so
                 // measure available space again before Podman extracts layers.
-                let imported = gate
-                    .check(staging_bytes)
-                    .and_then(|()| engine.import(&file, config_digest));
+                let imported = required(capacity::Staging::ImageImport {
+                    raw: sizes.raw,
+                    unpacked: sizes.unpacked,
+                    layers: image.layers(),
+                })
+                .and_then(|bytes| gate.check(bytes))
+                .and_then(|()| engine.import(&file, config_digest));
                 let cleaned = fs::remove_file(&file);
                 imported?;
                 cleaned?;
@@ -1568,19 +1578,38 @@ fn stage(store: &Store, policy: &Policy, document: &ReleaseDocument, job: &Job) 
             Artifact::Archive {
                 digest, size_bytes, ..
             } => {
+                gate.check(required(capacity::Staging::ArchiveFetch {
+                    size: *size_bytes,
+                })?)?;
                 registry.static_archive(&manifest, artifact, &file, policy)?;
-                super::assets::verify_file(&file, digest, *size_bytes)?;
-                for (name, asset) in &document.release.workload.assets {
-                    if asset.artifact == *key {
+                let extracted = (|| -> Result<()> {
+                    super::assets::verify_file(&file, digest, *size_bytes)?;
+                    let mut targets = Vec::new();
+                    for (name, asset) in &document.release.workload.assets {
                         let target = public.join(name);
-                        if !target.try_exists()? {
-                            super::assets::extract(&file, &target, policy)?;
+                        if asset.artifact == *key && !target.try_exists()? {
+                            targets.push(target);
                         }
                     }
-                }
+                    if targets.is_empty() {
+                        return Ok(());
+                    }
+                    // The archive is on disk; measure again before extraction.
+                    let footprint = super::assets::footprint(&file, policy, job.deadline)?;
+                    gate.check(required(capacity::Staging::ArchiveExtract {
+                        footprint: footprint.unwrap_or(u64::MAX),
+                        assets: targets.len() as u64,
+                    })?)?;
+                    for target in &targets {
+                        super::assets::extract(&file, target, policy)?;
+                    }
+                    Ok(())
+                })();
+                let cleaned = fs::remove_file(&file);
+                extracted?;
+                cleaned?;
             }
         }
-        fs::remove_file(file)?;
     }
     proxy::seal_assets(store, document)
 }

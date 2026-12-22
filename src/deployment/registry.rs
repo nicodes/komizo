@@ -244,15 +244,19 @@ impl<'a> Registry<'a> {
         );
         Ok(body)
     }
-    /// Stage one exact OCI closure. Import and activation remain separate owned
-    /// effects; no layer expansion or registry access is deferred to boot.
-    pub fn image_archive(
+    /// Fetch and verify one exact image manifest without fetching any blob, so
+    /// the disk check can be sized from its verified raw total.
+    pub fn image_manifest(
         &mut self,
         manifest_digest: &str,
         artifact: &Artifact,
-        target: &Path,
         policy: &Policy,
-    ) -> Result<()> {
+    ) -> Result<ResolvedImage> {
+        self.image_scope(manifest_digest, artifact)?;
+        let body = self.bytes("manifests", manifest_digest, IMAGE_METADATA)?;
+        resolve_image(body, manifest_digest, artifact, policy)
+    }
+    fn image_scope(&self, manifest_digest: &str, artifact: &Artifact) -> Result<()> {
         ensure!(
             image_reference(artifact.reference()),
             "invalid image transfer reference"
@@ -266,17 +270,22 @@ impl<'a> Registry<'a> {
                 && identity == manifest_digest,
             "image transfer differs from its registry scope"
         );
-        let body = self.bytes("manifests", manifest_digest, IMAGE_METADATA)?;
+        Ok(())
+    }
+    /// Stage one exact OCI closure. Import and activation remain separate owned
+    /// effects; no layer expansion or registry access is deferred to boot.
+    pub fn image_archive(
+        &mut self,
+        image: &ResolvedImage,
+        artifact: &Artifact,
+        target: &Path,
+        policy: &Policy,
+    ) -> Result<ImageSizes> {
+        self.image_scope(&image.digest, artifact)?;
         let deadline = self.deadline;
-        stage_image(
-            &body,
-            manifest_digest,
-            artifact,
-            target,
-            policy,
-            deadline,
-            |descriptor| self.get("blobs", &descriptor.digest),
-        )
+        stage_image(image, artifact, target, policy, deadline, |descriptor| {
+            self.get("blobs", &descriptor.digest)
+        })
     }
     pub fn static_archive(
         &mut self,
@@ -430,40 +439,80 @@ fn image_copy<R: Read, W: Write>(
     );
     Ok(())
 }
+/// One decompressed layer stream: hashed, counted and bounded as it is read,
+/// whether the tar counter or the final drain reads it.
+struct LayerStream<R> {
+    source: R,
+    hash: Sha256,
+    seen: u64,
+    maximum: u64,
+    deadline: Instant,
+    broken: bool,
+}
+impl<R: Read> Read for LayerStream<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if self.broken || Instant::now() >= self.deadline || self.seen > self.maximum {
+            return Err(std::io::Error::other("OCI layer read refused"));
+        }
+        // A decoder error is final: no later read may resume past it.
+        let n = self
+            .source
+            .read(buffer)
+            .inspect_err(|_| self.broken = true)?;
+        self.seen = self.seen.saturating_add(n as u64);
+        self.hash.update(&buffer[..n]);
+        Ok(n)
+    }
+}
+/// Returns the layer's diff ID, its expanded byte count and its counted
+/// unpacked footprint (`u64::MAX` when the tar stream could not be counted).
 fn expanded_layer(
     path: &Path,
     descriptor: &Descriptor,
     maximum: u64,
     deadline: Instant,
-) -> Result<(String, u64)> {
+) -> Result<(String, u64, u64)> {
+    let file = BufReader::new(File::open(path)?);
     if descriptor.media_type == LAYER_TAR {
         ensure!(
             descriptor.size <= maximum,
             "OCI layers exceed their expanded bound"
         );
-        return Ok((descriptor.digest.clone(), descriptor.size));
-    }
-    let mut decoder = flate2::bufread::GzDecoder::new(BufReader::new(File::open(path)?));
-    let mut seen = 0u64;
-    let mut hash = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
+        let footprint = assets::tar_footprint(file, deadline, u64::MAX, u64::MAX);
         image_deadline(deadline)?;
-        let n = decoder.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        seen = seen
-            .checked_add(n as u64)
-            .ok_or_else(|| anyhow!("OCI expansion overflow"))?;
-        ensure!(seen <= maximum, "OCI layers exceed their expanded bound");
-        hash.update(&buffer[..n]);
+        return Ok((
+            descriptor.digest.clone(),
+            descriptor.size,
+            footprint.unwrap_or(u64::MAX),
+        ));
     }
+    let mut stream = LayerStream {
+        source: flate2::bufread::GzDecoder::new(file),
+        hash: Sha256::new(),
+        seen: 0,
+        maximum,
+        deadline,
+        broken: false,
+    };
+    // The counter stops at the end-of-archive marker; the drain hashes and
+    // bounds every remaining byte exactly as before.
+    let footprint = assets::tar_footprint(&mut stream, deadline, u64::MAX, u64::MAX);
+    let drained = std::io::copy(&mut stream, &mut std::io::sink());
+    image_deadline(deadline)?;
     ensure!(
-        decoder.get_mut().fill_buf()?.is_empty(),
+        stream.seen <= maximum,
+        "OCI layers exceed their expanded bound"
+    );
+    drained?;
+    ensure!(
+        stream.source.get_mut().fill_buf()?.is_empty(),
         "OCI gzip layer contains concatenated or trailing payload"
     );
-    Ok((finish_digest(hash), seen))
+    Ok((
+        finish_digest(stream.hash),
+        stream.seen,
+        footprint.unwrap_or(u64::MAX),
+    ))
 }
 struct ImageReader<R> {
     source: R,
@@ -500,24 +549,43 @@ fn image_entry<W: Write, R: Read>(
     Ok(())
 }
 
-fn stage_image<F, R>(
-    body: &[u8],
+/// A verified image manifest, before any blob is fetched.
+pub struct ResolvedImage {
+    digest: String,
+    body: Vec<u8>,
+    manifest: ImageManifest,
+    raw: u64,
+}
+impl ResolvedImage {
+    /// The manifest, configuration and every listed layer, as declared and
+    /// bounded by policy. Staging writes no blob byte beyond its descriptor.
+    pub fn raw_bytes(&self) -> u64 {
+        self.raw
+    }
+    pub fn layers(&self) -> u64 {
+        self.manifest.layers.len() as u64
+    }
+}
+
+/// What staging one image measured. `raw` is the verified raw total;
+/// `expanded` is the decompressed byte count of every listed layer; `unpacked`
+/// is their counted footprint once unpacked (`u64::MAX` when not countable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageSizes {
+    pub raw: u64,
+    pub expanded: u64,
+    pub unpacked: u64,
+}
+
+fn resolve_image(
+    body: Vec<u8>,
     manifest_digest: &str,
     artifact: &Artifact,
-    target: &Path,
     policy: &Policy,
-    deadline: Instant,
-    mut fetch: F,
-) -> Result<()>
-where
-    F: FnMut(&Descriptor) -> Result<R>,
-    R: Read,
-{
-    image_deadline(deadline)?;
+) -> Result<ResolvedImage> {
     let Artifact::Image {
         digest: accepted_manifest,
         config_digest,
-        platform,
         ..
     } = artifact
     else {
@@ -526,34 +594,15 @@ where
     ensure!(
         digest(manifest_digest)
             && manifest_digest == accepted_manifest
-            && document_digest(body) == manifest_digest,
+            && document_digest(&body) == manifest_digest,
         "OCI manifest differs from the accepted image artifact"
     );
     ensure!(
         policy.max_image_bytes > 0 && policy.max_image_bytes <= 8u64 << 30,
         "invalid image staging bound"
     );
-    ensure!(
-        target.is_absolute()
-            && target
-                .components()
-                .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
-        "image archive target is not an absolute canonical path"
-    );
-    let parent = target
-        .parent()
-        .ok_or_else(|| anyhow!("image staging parent missing"))?;
-    super::store::protected_directory(parent)?;
-    ensure!(
-        fs::metadata(parent)?.mode() & 0o077 == 0,
-        "image staging parent is not private"
-    );
-    ensure!(
-        !target.try_exists()? && fs::symlink_metadata(target).is_err(),
-        "image archive target already exists"
-    );
     let manifest: ImageManifest =
-        serde_json::from_value(super::validation::bounded_value(body, IMAGE_METADATA)?)?;
+        serde_json::from_value(super::validation::bounded_value(&body, IMAGE_METADATA)?)?;
     ensure!(
         manifest.schema_version == 2
             && manifest.media_type == IMAGE_MANIFEST
@@ -580,6 +629,62 @@ where
     ensure!(
         raw_total <= policy.max_image_bytes,
         "OCI image exceeds its admitted raw byte bound"
+    );
+    Ok(ResolvedImage {
+        digest: manifest_digest.to_owned(),
+        body,
+        manifest,
+        raw: raw_total,
+    })
+}
+
+fn stage_image<F, R>(
+    image: &ResolvedImage,
+    artifact: &Artifact,
+    target: &Path,
+    policy: &Policy,
+    deadline: Instant,
+    mut fetch: F,
+) -> Result<ImageSizes>
+where
+    F: FnMut(&Descriptor) -> Result<R>,
+    R: Read,
+{
+    image_deadline(deadline)?;
+    let Artifact::Image {
+        digest: accepted_manifest,
+        config_digest,
+        platform,
+        ..
+    } = artifact
+    else {
+        return Err(anyhow!("image transfer requires an image artifact"));
+    };
+    let (body, manifest, manifest_digest) = (&image.body, &image.manifest, &image.digest);
+    ensure!(
+        manifest_digest == accepted_manifest
+            && &manifest.config.digest == config_digest
+            && image.raw <= policy.max_image_bytes,
+        "OCI manifest differs from the accepted image artifact"
+    );
+    ensure!(
+        target.is_absolute()
+            && target
+                .components()
+                .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+        "image archive target is not an absolute canonical path"
+    );
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow!("image staging parent missing"))?;
+    super::store::protected_directory(parent)?;
+    ensure!(
+        fs::metadata(parent)?.mode() & 0o077 == 0,
+        "image staging parent is not private"
+    );
+    ensure!(
+        !target.try_exists()? && fs::symlink_metadata(target).is_err(),
+        "image archive target already exists"
     );
     let mut configuration = Vec::new();
     image_copy(
@@ -618,8 +723,9 @@ where
         .prefix(".oci-image-")
         .tempdir_in(parent)?;
     fs::set_permissions(staging.path(), fs::Permissions::from_mode(0o700))?;
-    let mut layers = BTreeMap::<String, (Descriptor, PathBuf, String, u64)>::new();
+    let mut layers = BTreeMap::<String, (Descriptor, PathBuf, String, u64, u64)>::new();
     let mut expanded = 0u64;
+    let mut unpacked = 0u64;
     for (layer, diff) in manifest.layers.iter().zip(diffs) {
         image_deadline(deadline)?;
         if !layers.contains_key(&layer.digest) {
@@ -632,11 +738,14 @@ where
                 .open(&path)?;
             image_copy(fetch(layer)?, &mut file, layer, deadline)?;
             file.sync_all()?;
-            let (identity, size) =
+            let (identity, size, footprint) =
                 expanded_layer(&path, layer, policy.max_image_bytes - expanded, deadline)?;
-            layers.insert(layer.digest.clone(), (layer.clone(), path, identity, size));
+            layers.insert(
+                layer.digest.clone(),
+                (layer.clone(), path, identity, size, footprint),
+            );
         }
-        let (record, _, identity, size) = &layers[&layer.digest];
+        let (record, _, identity, size, footprint) = &layers[&layer.digest];
         ensure!(
             record.size == layer.size
                 && record.media_type == layer.media_type
@@ -650,6 +759,8 @@ where
             expanded <= policy.max_image_bytes,
             "OCI layers exceed their expanded bound"
         );
+        // A repeated layer is unpacked again at its new position.
+        unpacked = unpacked.saturating_add(*footprint);
     }
     let index = serde_json::to_vec(
         &serde_json::json!({"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json",
@@ -686,7 +797,7 @@ where
                 &mut archive,
                 &format!("blobs/sha256/{}", &manifest_digest[7..]),
                 body.len() as u64,
-                body,
+                body.as_slice(),
                 deadline,
             )?;
             image_entry(
@@ -696,7 +807,7 @@ where
                 configuration.as_slice(),
                 deadline,
             )?;
-            for (identity, (descriptor, path, _, _)) in &layers {
+            for (identity, (descriptor, path, _, _, _)) in &layers {
                 let file = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -729,7 +840,11 @@ where
     {
         fs::remove_file(target)?;
     }
-    result
+    result.map(|()| ImageSizes {
+        raw: image.raw,
+        expanded,
+        unpacked,
+    })
 }
 
 #[cfg(test)]
@@ -837,11 +952,24 @@ mod image_tests {
         }
         mutate_manifest(fixture, |value| value["config"] = row);
     }
-    fn stage(fixture: &Fixture, target: &Path, policy: &Policy) -> Result<()> {
-        stage_image(
-            &fixture.body,
+    fn stage_with<R: Read>(
+        fixture: &Fixture,
+        target: &Path,
+        policy: &Policy,
+        deadline: Instant,
+        fetch: impl FnMut(&Descriptor) -> Result<R>,
+    ) -> Result<ImageSizes> {
+        let image = resolve_image(
+            fixture.body.clone(),
             fixture.artifact.digest(),
             &fixture.artifact,
+            policy,
+        )?;
+        stage_image(&image, &fixture.artifact, target, policy, deadline, fetch)
+    }
+    fn stage(fixture: &Fixture, target: &Path, policy: &Policy) -> Result<ImageSizes> {
+        stage_with(
+            fixture,
             target,
             policy,
             Instant::now() + Duration::from_secs(10),
@@ -945,10 +1073,8 @@ mod image_tests {
             });
             let root = private_root();
             let mut called = false;
-            let result = stage_image(
-                &fixture.body,
-                fixture.artifact.digest(),
-                &fixture.artifact,
+            let result = stage_with(
+                &fixture,
                 &root.path().join("image"),
                 &policy(),
                 Instant::now() + Duration::from_secs(1),
@@ -1044,10 +1170,8 @@ mod image_tests {
         let root = private_root();
         let mut called = false;
         assert!(
-            stage_image(
-                &fixture.body,
-                fixture.artifact.digest(),
-                &fixture.artifact,
+            stage_with(
+                &fixture,
                 &root.path().join("image"),
                 &policy(),
                 Instant::now() - Duration::from_secs(1),
@@ -1060,5 +1184,87 @@ mod image_tests {
         );
         assert!(!called);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn resolved_manifest_reports_raw_total_and_staging_reports_measured_sizes() {
+        let first = layer(b"first");
+        let second = layer(b"second");
+        let fixture = fixture(&[(first.clone(), false), (second.clone(), true)]);
+        let image = resolve_image(
+            fixture.body.clone(),
+            fixture.artifact.digest(),
+            &fixture.artifact,
+            &policy(),
+        )
+        .unwrap();
+        let raw = fixture.body.len() as u64
+            + fixture
+                .blobs
+                .values()
+                .map(|value| value.len() as u64)
+                .sum::<u64>();
+        assert_eq!((image.raw_bytes(), image.layers()), (raw, 2));
+        let root = private_root();
+        let sizes = stage(&fixture, &root.path().join("image"), &policy()).unwrap();
+        // Each layer holds `data/value`: one implied directory block, one
+        // member block and one content block.
+        let block = super::super::capacity::STAGING_BLOCK;
+        assert_eq!(
+            sizes,
+            ImageSizes {
+                raw,
+                expanded: (first.len() + second.len()) as u64,
+                unpacked: 2 * 3 * block,
+            }
+        );
+    }
+    #[test]
+    fn repeated_and_uncountable_layers_are_charged_conservatively() {
+        let block = super::super::capacity::STAGING_BLOCK;
+        let repeated = fixture(&[(layer(b"one"), true), (layer(b"one"), true)]);
+        let root = private_root();
+        let sizes = stage(&repeated, &root.path().join("repeated"), &policy()).unwrap();
+        assert_eq!(sizes.unpacked, 2 * 3 * block);
+        let opaque = fixture(&[(b"not a tar stream".to_vec(), true)]);
+        let sizes = stage(&opaque, &root.path().join("opaque"), &policy()).unwrap();
+        assert_eq!(sizes.unpacked, u64::MAX);
+        let empty = fixture(&[]);
+        let sizes = stage(&empty, &root.path().join("empty"), &policy()).unwrap();
+        assert_eq!((sizes.expanded, sizes.unpacked), (0, 0));
+        assert_eq!(sizes.raw, {
+            let manifest: Value = serde_json::from_slice(&empty.body).unwrap();
+            empty.body.len() as u64 + manifest["config"]["size"].as_u64().unwrap()
+        });
+    }
+    #[test]
+    fn resolution_refuses_understated_or_oversized_manifests_without_fetching() {
+        let mut fixture = fixture(&[(layer(b"value"), true)]);
+        mutate_manifest(&mut fixture, |value| {
+            let size = value["layers"][0]["size"].as_u64().unwrap();
+            value["layers"][0]["size"] = json!(size - 1);
+        });
+        // The understated manifest resolves to its declared total, but staging
+        // writes no byte beyond the declared size and then refuses.
+        let image = resolve_image(
+            fixture.body.clone(),
+            fixture.artifact.digest(),
+            &fixture.artifact,
+            &policy(),
+        )
+        .unwrap();
+        let root = private_root();
+        assert!(stage(&fixture, &root.path().join("image"), &policy()).is_err());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+        let mut tiny = policy();
+        tiny.max_image_bytes = image.raw_bytes() - 1;
+        assert!(
+            resolve_image(
+                fixture.body.clone(),
+                fixture.artifact.digest(),
+                &fixture.artifact,
+                &tiny
+            )
+            .is_err()
+        );
     }
 }
