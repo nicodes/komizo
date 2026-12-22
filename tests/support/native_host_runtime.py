@@ -1036,6 +1036,8 @@ def prepare():
     write(ROOT/'report.json',report)
     resource_stress(report)
     write(ROOT/'report.json',report)
+    fixture_backup.failed_task_evidence(report)
+    write(ROOT/'report.json',report)
     fixture_preview.expire(report,source_candidate=source_candidate)
     fixture_tasks.stop('native-fixture-registry')
     report['runtime_acceptance']=False

@@ -10,7 +10,7 @@
 use super::{
     controller,
     model::{MAX_DOCUMENT_BYTES, SecretGrant},
-    observation,
+    observation, proxy,
     store::{self, Operation, Store},
     validation::*,
 };
@@ -323,9 +323,11 @@ fn keep_end(mut text: String) -> String {
     text
 }
 
-/// Values of every secret relevant to the task, and where they came from:
-/// the installed instance's snapshots and, for preview preparation, the
-/// grants named in its request.
+/// Values of every secret relevant to the task, and the sources that
+/// yielded at least one value: every installed secret snapshot of the
+/// application, whatever the instance, and for preview preparation the
+/// grants named in its request. Any source that cannot be read completely,
+/// verified or turned into values is an error, so the text is withheld.
 fn secret_values(
     store: &Store,
     application: &str,
@@ -335,21 +337,34 @@ fn secret_values(
 ) -> Result<(BTreeSet<String>, Vec<&'static str>)> {
     let mut values = BTreeSet::new();
     let mut sources = Vec::new();
-    if let Some(installed) = store.installed(application, instance)? {
+    let mut installed_values = 0;
+    for installed in proxy::instances(store)? {
+        // A removed instance holds no installed secrets.
+        if installed.application != application || installed.removed {
+            continue;
+        }
         let document = store.release(&installed.release_digest)?;
-        observation::installed_secret_values(&installed, &document, &mut values)?;
+        installed_values +=
+            observation::installed_secret_values(&installed, &document, &mut values)?
+                .ok_or_else(|| anyhow!("an installed secret is not text"))?;
+    }
+    if installed_values > 0 {
         sources.push("installed_snapshots");
     }
     if task == "prepare" {
         let grants: BTreeMap<String, SecretGrant> =
             serde_json::from_value(request["secrets"].clone())?;
+        let mut granted = 0;
         for grant in grants.values() {
             let path = grant.path.replace("{instance}", instance);
             ensure!(absolute(&path), "secret grant path is not absolute");
             let body = store::read_protected(Path::new(&path), 128 << 10)?;
-            observation::secret_file_values(&body, grant.environment_file, &mut values);
+            granted += observation::secret_file_values(&body, grant.environment_file, &mut values)
+                .ok_or_else(|| anyhow!("a preview grant is not text"))?;
         }
-        sources.push("preview_grants");
+        if granted > 0 {
+            sources.push("preview_grants");
+        }
     }
     Ok((values, sources))
 }
@@ -1297,6 +1312,123 @@ bad"#
         )
         .unwrap();
         assert_eq!(stored(&fixture, &id, "prepare")["stderr_tail"], Value::Null);
+    }
+
+    /// Record one prepare failure for preview `pr-1` with `grants`, bounded
+    /// by its own timeout so a blocking open fails instead of hanging.
+    fn prepare_state(fixture: &Fixture, id: &str, grants: Value, tail: &[u8]) -> Value {
+        let store = fixture.store.clone();
+        let (owned, input) = (id.to_owned(), request("pr-1", grants));
+        let report = failed(tail, tail.len() as u64, true);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(record(&store, &owned, "prepare", &input, &report).is_ok());
+        });
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)),
+            Ok(true),
+            "record blocked"
+        );
+        stored(fixture, id, "prepare")
+    }
+    fn grant(path: &Path) -> Value {
+        json!({"database":{"path":path.to_str().unwrap(),"environment_file":true,"generation":"g1"}})
+    }
+
+    #[test]
+    fn a_fifo_at_a_grant_path_cannot_block_the_controller() {
+        let fixture = Fixture::new();
+        let id = fixture.operation('b', "pr-1", &["staging", "jobs", "failed"], "deploy", 20);
+        let fifo = fixture.directory.path().join("pr-1.fifo");
+        let name = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let started = Instant::now();
+        assert!(store::read_protected(&fifo, 4096).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let value = prepare_state(&fixture, &id, grant(&fifo), b"text");
+        assert_eq!(value["redaction"], "unavailable");
+        assert_eq!(value["stderr_tail"], Value::Null);
+    }
+
+    #[test]
+    fn production_secrets_are_redacted_in_a_preview_preparation() {
+        let fixture = Fixture::new();
+        fixture.install("production", b"PRIVATE_TOKEN=production-token-value\n");
+        let id = fixture.operation('b', "pr-1", &["staging", "jobs", "failed"], "deploy", 20);
+        // No grants: only the application's installed secrets are relevant.
+        let value = prepare_state(&fixture, &id, json!({}), b"used production-token-value");
+        assert_eq!(value["stderr_tail"], "used [redacted]");
+        assert_eq!(value["redaction"], "redacted");
+        assert_eq!(value["redaction_sources"], json!(["installed_snapshots"]));
+        // Other applications' secrets are not this task's.
+        let path = fixture.directory.path().join("pr-1.grant");
+        store::atomic(&path, b"PREVIEW=preview-value\n", 0o600).unwrap();
+        let template = fixture.directory.path().join("{instance}.grant");
+        let value = prepare_state(&fixture, &id, grant(&template), b"preview-value");
+        assert_eq!(value["stderr_tail"], "[redacted]");
+        assert_eq!(
+            value["redaction_sources"],
+            json!(["installed_snapshots", "preview_grants"])
+        );
+    }
+
+    #[test]
+    fn sources_are_listed_only_when_they_yield_values() {
+        let fixture = Fixture::new();
+        let id = fixture.operation('b', "pr-1", &["staging", "jobs", "failed"], "deploy", 20);
+        let value = prepare_state(&fixture, &id, json!({}), b"plain");
+        assert_eq!(
+            (
+                value["redaction"].as_str(),
+                value["redaction_sources"].clone()
+            ),
+            (Some("redacted"), json!([]))
+        );
+        let empty = fixture.directory.path().join("pr-1.grant");
+        store::atomic(&empty, b"# no assignments\n", 0o600).unwrap();
+        let value = prepare_state(&fixture, &id, grant(&empty), b"plain");
+        assert_eq!(value["redaction_sources"], json!([]));
+        assert_eq!(value["stderr_tail"], "plain");
+    }
+
+    #[test]
+    fn every_incomplete_secret_source_makes_the_text_unavailable() {
+        let fixture = Fixture::new();
+        let id = fixture.operation('b', "pr-1", &["staging", "jobs", "failed"], "deploy", 20);
+        let directory = fixture.directory.path();
+        let unavailable = |grants: Value| {
+            let value = prepare_state(&fixture, &id, grants, b"secret text");
+            assert_eq!(value["redaction"], "unavailable", "{value}");
+            assert_eq!(value["stderr_tail"], Value::Null);
+            assert_eq!(value["redaction_sources"], json!([]));
+        };
+        // Missing, linked, oversized, foreign-writable and non-text grants.
+        unavailable(grant(&directory.join("absent.grant")));
+        let target = directory.join("target.grant");
+        store::atomic(&target, b"A=b\n", 0o600).unwrap();
+        let link = directory.join("link.grant");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        unavailable(grant(&link));
+        let large = directory.join("large.grant");
+        store::atomic(&large, &vec![b'a'; (128 << 10) + 1], 0o600).unwrap();
+        unavailable(grant(&large));
+        let writable = directory.join("writable.grant");
+        store::atomic(&writable, b"A=b\n", 0o666).unwrap();
+        unavailable(grant(&writable));
+        let binary = directory.join("binary.grant");
+        store::atomic(&binary, b"A=\xff\xfe\n", 0o600).unwrap();
+        unavailable(grant(&binary));
+        let relative = json!({"database":{"path":"relative/{instance}","generation":"g1"}});
+        unavailable(relative);
+
+        // An installed snapshot of the same application that is not text,
+        // missing or changed withholds the text too.
+        let snapshot = fixture.install("production", b"\xff\xfe");
+        unavailable(json!({}));
+        std::fs::remove_file(&snapshot).unwrap();
+        unavailable(json!({}));
+        store::atomic(&snapshot, b"PRIVATE_TOKEN=changed\n", 0o600).unwrap();
+        unavailable(json!({}));
     }
 
     #[test]

@@ -459,34 +459,39 @@ fn redact_all(
 }
 
 /// Add one secret file's values: each assignment of an environment file, or
-/// the whole body of an opaque secret. Non-UTF-8 bodies add nothing.
+/// the whole body of an opaque secret. Returns how many values the file
+/// holds, or `None` when its body is not text and so cannot be applied.
 pub(crate) fn secret_file_values(
     body: &[u8],
     environment_file: bool,
     values: &mut std::collections::BTreeSet<String>,
-) {
-    if let Ok(body) = std::str::from_utf8(body) {
-        if environment_file {
-            for line in body.lines().filter(|l| !l.starts_with('#')) {
-                if let Some((_, value)) = line.split_once('=')
-                    && !value.is_empty()
-                {
-                    values.insert(value.to_owned());
-                }
+) -> Option<usize> {
+    let body = std::str::from_utf8(body).ok()?;
+    let mut count = 0;
+    if environment_file {
+        for line in body.lines().filter(|l| !l.starts_with('#')) {
+            if let Some((_, value)) = line.split_once('=')
+                && !value.is_empty()
+            {
+                values.insert(value.to_owned());
+                count += 1;
             }
-        } else if !body.is_empty() {
-            values.insert(body.to_owned());
         }
+    } else if !body.is_empty() {
+        values.insert(body.to_owned());
+        count += 1;
     }
+    Some(count)
 }
 
 /// Every value of the installed secret snapshots, each verified against its
-/// recorded digest.
+/// recorded digest. Returns how many values were found, or `None` if any
+/// snapshot is not text.
 pub(crate) fn installed_secret_values(
     installed: &Installed,
     document: &ReleaseDocument,
     values: &mut std::collections::BTreeSet<String>,
-) -> Result<()> {
+) -> Result<Option<usize>> {
     let environment = document
         .release
         .workload
@@ -495,15 +500,22 @@ pub(crate) fn installed_secret_values(
         .chain(document.release.workload.jobs.values())
         .flat_map(|c| c.environment_files.iter())
         .collect::<std::collections::BTreeSet<_>>();
+    // `None` once any snapshot cannot be turned into values; log observation
+    // keeps its lenient behaviour, task evidence treats that as unavailable.
+    let mut complete = Some(0);
     for (alias, snapshot) in &installed.secret_snapshots {
         let body = store::read_protected(Path::new(&snapshot.path), 128 << 10)?;
         ensure!(
             document_digest(&body) == snapshot.sha256,
             "installed secret identity changed during log observation"
         );
-        secret_file_values(&body, environment.contains(alias), values);
+        let Some(added) = secret_file_values(&body, environment.contains(alias), values) else {
+            complete = None;
+            continue;
+        };
+        complete = complete.map(|count| count + added);
     }
-    Ok(())
+    Ok(complete)
 }
 
 /// Replace every value in `text`. `truncated_prefix` marks a discarded front
