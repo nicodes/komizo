@@ -710,7 +710,7 @@ pub fn active(role: Role) -> Result<bool> {
     Ok(supervisor_pid(role)?.is_some())
 }
 
-fn parent(pid: u32) -> Result<u32> {
+pub(crate) fn parent(pid: u32) -> Result<u32> {
     let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
     let rows = status
         .lines()
@@ -719,8 +719,8 @@ fn parent(pid: u32) -> Result<u32> {
     ensure!(rows.len() == 1, "ambiguous infrastructure parent identity");
     Ok(rows[0].trim().parse::<u32>()?)
 }
-pub fn dns_supervision(pid: u32) -> Result<()> {
-    let runner = parent(pid)?;
+/// `runner` is the fixed DNS lifetime runner, child of its recorded monitor.
+pub(crate) fn verify_dns_runner(runner: u32) -> Result<()> {
     ensure!(runner > 1, "fixed DNS has no owned lifetime runner");
     process_group(runner, &Role::Dns.group())?;
     let expected = bootstrap::public_root_file(Path::new(CLI), 128 << 20, 0o755)?.metadata()?;
