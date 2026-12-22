@@ -79,6 +79,77 @@ fn https_sites_default_hsts_without_catchall_content_policy_or_http_override() {
     assert!(explicit.contains("header ?Strict-Transport-Security \"max-age=31536000\""));
 }
 
+/// Every `reverse_proxy` block, as the lines directly inside it: the handler's
+/// own subdirectives, without the contents of nested blocks such as `transport`.
+fn reverse_proxy_blocks(rendered: &str) -> Vec<Vec<&str>> {
+    let mut blocks = Vec::new();
+    let mut lines = rendered.lines();
+    while let Some(line) = lines.next() {
+        if !line.starts_with("reverse_proxy ") {
+            continue;
+        }
+        assert!(line.ends_with('{'), "reverse_proxy opens a block: {line}");
+        let mut depth = 1;
+        let mut block = Vec::new();
+        for inner in lines.by_ref() {
+            if depth == 1 {
+                block.push(inner);
+            }
+            depth += inner.matches('{').count();
+            depth -= inner.matches('}').count();
+            if depth == 0 {
+                break;
+            }
+        }
+        assert_eq!(depth, 0, "reverse_proxy block is closed");
+        blocks.push(block);
+    }
+    blocks
+}
+
+#[test]
+fn every_proxied_route_keeps_open_streams_across_a_reload() {
+    let mut value = example();
+    value["workload"]["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "host":"mail.example","path":"/socket/*",
+            "target":{"kind":"service","name":"api","port":8080},
+            "proxy":{"dial_timeout_seconds":5,"response_header_timeout_seconds":30,"error_status":502}
+        }));
+    let document = read(&value).unwrap();
+    let upstreams = std::collections::BTreeMap::from([("api".into(), "127.0.0.1:8080".into())]);
+    let expected = format!(
+        "stream_close_delay {}",
+        komizo::deployment::render::STREAM_CLOSE_DELAY
+    );
+    assert_eq!(komizo::deployment::render::STREAM_CLOSE_DELAY, "1h");
+    for http in [false, true] {
+        let rendered = komizo::deployment::render::caddy(
+            &document,
+            "/var/lib/komizo-assets",
+            &upstreams,
+            http,
+        )
+        .unwrap();
+        let blocks = reverse_proxy_blocks(&rendered);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(
+            rendered.matches("reverse_proxy ").count(),
+            rendered.matches("stream_close_delay ").count()
+        );
+        assert!(blocks.iter().any(|b| b.contains(&"transport http {")));
+        for block in blocks {
+            assert_eq!(
+                block.iter().filter(|line| **line == expected).count(),
+                1,
+                "{block:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn duplicate_unknown_and_retired_fields_refuse() {
     let mut value = example();
