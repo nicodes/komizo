@@ -646,7 +646,8 @@ def controller_log():
 def dns_stress(count):
     """Restart komizo-dns repeatedly while Komizo restarts a killed service, so a container start meets the relaunch."""
     rounds, started = [], time.time()
-    with DnsProbe(DATABASE, 'postgres', 'api', ROOT / 'dns-stress.jsonl') as probe:
+    # Resolve a service that stays up; the killed one is rightly absent while it restarts.
+    with DnsProbe(DATABASE, 'postgres', 'postgres', ROOT / 'dns-stress.jsonl') as probe:
         for number in range(int(count)):
             before = containers(DATABASE)['api']
             began = time.time()
@@ -870,7 +871,7 @@ def udp():
     value = policy(UDP, cpu=200, memory=64, pids=64)
     value['udp'] = {'public_addresses': [address], 'ports': [UDP_PORT]}
     value['previews'] = {'environment': 'preview', 'hostname_suffix': 'preview.localhost', 'max_instances': 1,
-        'max_ttl_seconds': 3600, 'limits': runtime.limits(64, 200, 64),
+        'max_ttl_seconds': 3600, 'limits': runtime.limits(32, 100, 32),
         'readiness': [{'url': 'https://{instance}.preview.localhost/', 'status': 200},],
         'udp': {'public_addresses': [address], 'port_range': fixture_udp.POOL, 'max_ports_per_preview': 1}}
     write('/etc/komizo/apps/' + UDP + '.json', value)
@@ -882,6 +883,9 @@ def udp():
     if not deployed.get('ok') or deployed.get('phase') != 'ready':
         raise ValueError('UDP release failed: ' + json.dumps(deployed)[:4096])
     preview = fixture_udp.projected(document, UDP_PREVIEW)
+    # The preview pool is small: half the production limits for each service.
+    for service in preview['workload']['services'].values():
+        service['limits'] = runtime.limits(16, 50, 16)
     previewed = runtime.submit(runtime.request(UDP, 'deploy', registry.digest(registry.canonical(preview)),
         instance=UDP_PREVIEW, release=preview, ttl_seconds=3600))
     fixture_tasks.stop(name)
@@ -965,7 +969,7 @@ def udp_form(form):
     def check(label, **values):
         rows.append({'step': label, 'ssh': ssh_alive(), 'echo': echo(UDP_PORT, 20),
             'preview_echo': echo(UDP_PREVIEW_PORT, 20), **values})
-    run(['ufw', '--force', 'delete', *user_rule(device)[:-2]], ok=False)
+    run(['ufw', 'route', 'delete', *user_rule(device)[1:-2]], ok=False)
     if form == 'user':
         BEFORE_RULES.write_text(original)
         reload = ufw_reload()
@@ -991,7 +995,7 @@ def udp_remove(form):
     """Take one form away and show that both ports close."""
     device, _ = fixture_udp.uplink()
     if form == 'user':
-        removed = run(['ufw', '--force', 'delete', *user_rule(device)[:-2]], ok=False)
+        removed = run(['ufw', 'route', 'delete', *user_rule(device)[1:-2]], ok=False)
         value = {'code': removed.returncode, 'output': (removed.stdout + removed.stderr).decode(errors='replace')[-400:]}
     else:
         BEFORE_RULES.write_text((ROOT / 'before.rules.original').read_text())
