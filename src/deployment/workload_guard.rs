@@ -467,14 +467,40 @@ mod linux {
             Ok(value) => Ok(value),
         }
     }
+    /// The kernel binds this directory to one process. After its end each read
+    /// fails, also if another process gets the same ID.
+    fn process_directory(pid: u32) -> Result<File> {
+        process_io(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(format!("/proc/{pid}")),
+        )
+    }
+    fn process_file(directory: &File, name: &str, maximum: usize) -> Result<Vec<u8>> {
+        let name = CString::new(name)?;
+        let descriptor = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if descriptor < 0 {
+            process_io::<()>(Err(std::io::Error::last_os_error()))?;
+        }
+        let input = unsafe { File::from_raw_fd(descriptor) };
+        let mut body = Vec::new();
+        process_io(input.take((maximum + 1) as u64).read_to_end(&mut body))?;
+        ensure!(
+            body.len() <= maximum,
+            "workload process metadata exceeds bounds"
+        );
+        Ok(body)
+    }
     impl Process {
         fn open(pid: u32) -> Result<Self> {
-            let directory = process_io(
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(format!("/proc/{pid}")),
-            )?;
+            let directory = process_directory(pid)?;
             let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
             if descriptor < 0 {
                 process_io::<()>(Err(std::io::Error::last_os_error()))?;
@@ -491,25 +517,7 @@ mod linux {
             Ok(result)
         }
         fn read(&self, name: &str, maximum: usize) -> Result<Vec<u8>> {
-            let name = CString::new(name)?;
-            let descriptor = unsafe {
-                libc::openat(
-                    self.directory.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                )
-            };
-            if descriptor < 0 {
-                process_io::<()>(Err(std::io::Error::last_os_error()))?;
-            }
-            let input = unsafe { File::from_raw_fd(descriptor) };
-            let mut body = Vec::new();
-            process_io(input.take((maximum + 1) as u64).read_to_end(&mut body))?;
-            ensure!(
-                body.len() <= maximum,
-                "workload process metadata exceeds bounds"
-            );
-            Ok(body)
+            process_file(&self.directory, name, maximum)
         }
         fn verify(&self) -> Result<()> {
             ensure!(
@@ -684,6 +692,48 @@ mod linux {
         }
         verify(value, group, Some(limits))
     }
+    /// The same two processes still run in their groups, under the profile and
+    /// the limits, and they are not paused. `lifetimes` proved the rest when
+    /// `seen` was made, and it cannot change while these processes live.
+    pub(super) fn alive(
+        value: &Value,
+        group: &Group,
+        limits: &Limits,
+        seen: &Lifetimes,
+    ) -> Result<bool> {
+        let Some((pid, conmon, id)) = processes(value, group)? else {
+            return Ok(false);
+        };
+        if (pid, conmon) != (seen.payload.0, seen.monitor.0) {
+            return Ok(false);
+        }
+        let payload = process_directory(pid)?;
+        let monitor = process_directory(conmon)?;
+        let text = |directory: &File, name: &str| -> Result<String> {
+            Ok(String::from_utf8(process_file(directory, name, 65536)?)?)
+        };
+        super::super::engine::workload_label(text(&payload, "attr/apparmor/current")?.trim())?;
+        group_text(
+            &text(&payload, "cgroup")?,
+            &format!("{}/libpod-{id}", group.relative()),
+            "payload",
+        )?;
+        group_text(
+            &text(&monitor, "cgroup")?,
+            &format!("{}/conmon", group.relative()),
+            "monitor",
+        )?;
+        let controls = Controls::open(group, &id)?;
+        payload_limits(&controls, limits)?;
+        if !running(&controls.read("cgroup.events")?) {
+            return Ok(false);
+        }
+        // Last, because it proves that the answers above came from these two.
+        Ok(
+            start_ticks(&text(&payload, "stat")?, pid)? == seen.payload.1
+                && start_ticks(&text(&monitor, "stat")?, conmon)? == seen.monitor.1,
+        )
+    }
 }
 /// The kernel's `cgroup.events` of a group with running processes.
 #[cfg(any(target_os = "linux", test))]
@@ -705,6 +755,26 @@ pub(crate) fn lifetimes(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (value, group, limits);
+        Err(anyhow!(
+            "live resource verification requires the supported Alpine host"
+        ))
+    }
+}
+/// Prove with few reads that the processes of `seen` still run as `value`
+/// describes them.
+pub(crate) fn alive(
+    value: &Value,
+    group: &Group,
+    limits: &Limits,
+    seen: &Lifetimes,
+) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::alive(value, group, limits, seen)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (value, group, limits, seen);
         Err(anyhow!(
             "live resource verification requires the supported Alpine host"
         ))

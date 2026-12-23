@@ -9,8 +9,11 @@
 //! Only the maintenance loop uses this memory. Admission, deployments,
 //! `recover`, the return of an old release and the start of the controller
 //! read every file.
-use super::store::{self, Operation, Store};
-use anyhow::Result;
+use super::{
+    model::ReleaseDocument,
+    store::{self, Installed, Operation, Store},
+};
+use anyhow::{Result, anyhow, ensure};
 use std::{
     collections::BTreeMap,
     fs,
@@ -159,8 +162,45 @@ impl<T> Folder<T> {
     }
 }
 
+/// Parsed files that a rename replaces, each with the identity of its file.
+struct Documents<T>(BTreeMap<PathBuf, (Stamp, Instant, Arc<T>)>);
+impl<T> Default for Documents<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+impl<T> Documents<T> {
+    /// What the file says, read again if the file changed and at least each
+    /// `COMPARE`. An error is never remembered.
+    fn get(
+        &mut self,
+        path: &Path,
+        clock: (SystemTime, Instant),
+        read: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        // This also drops the files that nobody asks for any more.
+        self.0
+            .retain(|_, (_, at, _)| clock.1.saturating_duration_since(*at) < COMPARE);
+        let stamp = Stamp::read(path)?;
+        if let Some((seen, _, value)) = self.0.get(path)
+            && *seen == stamp
+        {
+            return Ok(value.clone());
+        }
+        self.0.remove(path);
+        let value = Arc::new(read()?);
+        if stamp.settled(clock.0) {
+            self.0
+                .insert(path.to_owned(), (stamp, clock.1, value.clone()));
+        }
+        Ok(value)
+    }
+}
+
 #[derive(Default)]
 struct Memory {
+    installed: Mutex<Documents<Installed>>,
+    releases: Mutex<Documents<ReleaseDocument>>,
     /// The application and the instance of an operation never change.
     operations: Mutex<Folder<(String, String)>>,
     intents: Mutex<Folder<()>>,
@@ -223,6 +263,30 @@ fn unresolved_at(
         }
     }
     Ok(result)
+}
+
+/// The same answer as `proxy::instances`, for the maintenance loop.
+pub(super) fn instances(store: &Store) -> Result<Vec<Arc<Installed>>> {
+    let memory = memory(store);
+    let mut seen = memory.installed.lock().unwrap_or_else(|e| e.into_inner());
+    let clock = clock();
+    super::proxy::instance_files(store)?
+        .into_iter()
+        .map(|path| seen.get(&path, clock, || super::proxy::instance(store, &path)))
+        .collect()
+}
+
+/// The same answer as `Store::release`, for the maintenance loop.
+pub(super) fn release(store: &Store, digest: &str) -> Result<Arc<ReleaseDocument>> {
+    let path = store.release_path(digest)?;
+    let memory = memory(store);
+    let mut seen = memory.releases.lock().unwrap_or_else(|e| e.into_inner());
+    let document = seen.get(&path, clock(), || store.release(digest))?;
+    ensure!(
+        document.digest == digest,
+        anyhow!("remembered release identity mismatch")
+    );
+    Ok(document)
 }
 
 /// The unit intents that are not committed, for the maintenance loop.
@@ -416,6 +480,54 @@ mod tests {
         fs::rename(store.root.join("moved"), &operations).unwrap();
         assert!(open(&store, 20).is_empty());
         assert_eq!(closed(&store), ["a"]);
+    }
+
+    #[test]
+    fn a_document_is_read_again_after_each_change_and_each_minute() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("a.json");
+        let replace = |body: &str| {
+            let next = directory.path().join("next");
+            fs::write(&next, body).unwrap();
+            fs::rename(&next, &path).unwrap();
+        };
+        let reads = RefCell::new(0);
+        let mut documents = Documents::<String>::default();
+        let mut get = |seconds| {
+            documents
+                .get(&path, later(seconds), || {
+                    *reads.borrow_mut() += 1;
+                    let body = fs::read_to_string(&path)?;
+                    ensure!(body != "bad", "unreadable");
+                    Ok(body)
+                })
+                .map(|value| (*value).clone())
+        };
+        assert!(get(10).is_err());
+        replace("one");
+        // Younger than two seconds: read each time.
+        assert_eq!(
+            (get(0).unwrap(), get(0).unwrap()),
+            ("one".into(), "one".into())
+        );
+        assert_eq!(*reads.borrow(), 2);
+        assert_eq!(
+            (get(10).unwrap(), get(11).unwrap()),
+            ("one".into(), "one".into())
+        );
+        assert_eq!(*reads.borrow(), 3);
+        // The same size, so only the identity of the file shows the change.
+        replace("two");
+        assert_eq!(get(12).unwrap(), "two");
+        assert_eq!(*reads.borrow(), 4);
+        assert_eq!(get(12 + COMPARE.as_secs()).unwrap(), "two");
+        assert_eq!(*reads.borrow(), 5);
+        replace("bad");
+        assert!(get(80).is_err());
+        assert!(get(80).is_err());
+        fs::remove_file(&path).unwrap();
+        assert!(get(80).is_err());
+        assert_eq!(*reads.borrow(), 7);
     }
 
     #[test]

@@ -8,6 +8,9 @@
 //! that the container is not paused. If one proof fails, the inspection is
 //! gone and the loop asks Podman again.
 //!
+//! The loop proves this each second with few reads. A full pass of the service
+//! proves all of it, also the program and the arguments of the monitor.
+//!
 //! What only Podman knows, such as a network address that somebody changed by
 //! hand while the process kept running, is seen after at most `LONGEST`. Each
 //! operation on an instance removes its inspections.
@@ -28,6 +31,9 @@ use std::{
 const LONGEST: Duration = Duration::from_secs(300);
 /// Containers forget their inspection at different times within this span.
 const SPREAD: u64 = 60;
+/// A proof of the same round of the loop, which runs each second, is enough
+/// for the routes.
+const SAME_ROUND: Duration = Duration::from_millis(800);
 
 /// Application, instance and service.
 type Name = (String, String, String);
@@ -39,6 +45,8 @@ struct Seen {
     value: Arc<Value>,
     lifetimes: Lifetimes,
     until: Instant,
+    /// The time of the last proof from the kernel.
+    proven: Instant,
 }
 
 #[derive(Default)]
@@ -64,6 +72,23 @@ impl Inspections {
         self.operations
             .insert((application.to_owned(), instance.to_owned()), now);
     }
+    /// Keep the time of a proof, or drop what has none. Another pass can have
+    /// inspected the container in the meantime, and that one stays.
+    fn conclude(&mut self, name: &Name, lifetimes: &Lifetimes, proven: Option<Instant>) {
+        let Some(seen) = self
+            .seen
+            .get_mut(name)
+            .filter(|seen| seen.lifetimes == *lifetimes)
+        else {
+            return;
+        };
+        match proven {
+            Some(at) => seen.proven = seen.proven.max(at),
+            None => {
+                self.seen.remove(name);
+            }
+        }
+    }
     /// An inspection that began before the end of an operation can describe
     /// what the operation changed.
     fn insert(&mut self, name: Name, seen: Seen, began: Instant) {
@@ -87,20 +112,26 @@ fn lifetime(id: &str) -> Duration {
     LONGEST - Duration::from_secs(offset)
 }
 
-fn prove(
-    value: &Value,
+fn group(
     record: &ContainerRecord,
     (application, instance, service): (&str, &str, &str),
-    limits: &Limits,
-) -> Result<Option<Lifetimes>> {
-    let group = cgroups::workload_group(
+) -> Result<cgroups::Group> {
+    cgroups::workload_group(
         application,
         instance,
         WorkloadKind::Service,
         service,
         &record.ownership,
-    )?;
-    workload_guard::lifetimes(value, &group, limits)
+    )
+}
+
+fn prove(
+    value: &Value,
+    record: &ContainerRecord,
+    scope: (&str, &str, &str),
+    limits: &Limits,
+) -> Result<Option<Lifetimes>> {
+    workload_guard::lifetimes(value, &group(record, scope)?, limits)
 }
 
 /// Keep a full inspection of a healthy service that began at `began`. Without
@@ -123,6 +154,7 @@ pub(super) fn remember(
                 value: Arc::new(value),
                 lifetimes,
                 until: began + lifetime(&record.id),
+                proven: Instant::now(),
             };
             inspections.insert(name, seen, began);
         }
@@ -139,24 +171,69 @@ pub(super) fn recall(
     scope: (&str, &str, &str),
     limits: &Limits,
 ) -> Option<Arc<Value>> {
+    recall_with(
+        record,
+        scope,
+        limits,
+        Duration::ZERO,
+        |seen| matches!(prove(&seen.value, record, scope, limits), Ok(Some(now)) if now == seen.lifetimes),
+    )
+}
+
+/// The same, with the few reads that a change of the running container cannot
+/// pass.
+pub(super) fn glance(
+    record: &ContainerRecord,
+    scope: (&str, &str, &str),
+    limits: &Limits,
+) -> Option<Arc<Value>> {
+    glance_within(record, scope, limits, Duration::ZERO)
+}
+
+/// `glance`, or its answer if this round of the loop already has one.
+pub(super) fn glance_in_round(
+    record: &ContainerRecord,
+    scope: (&str, &str, &str),
+    limits: &Limits,
+) -> Option<Arc<Value>> {
+    glance_within(record, scope, limits, SAME_ROUND)
+}
+
+fn glance_within(
+    record: &ContainerRecord,
+    scope: (&str, &str, &str),
+    limits: &Limits,
+    age: Duration,
+) -> Option<Arc<Value>> {
+    recall_with(record, scope, limits, age, |seen| {
+        group(record, scope)
+            .and_then(|group| workload_guard::alive(&seen.value, &group, limits, &seen.lifetimes))
+            .unwrap_or(false)
+    })
+}
+
+fn recall_with(
+    record: &ContainerRecord,
+    scope: (&str, &str, &str),
+    limits: &Limits,
+    age: Duration,
+    proof: impl FnOnce(&Seen) -> bool,
+) -> Option<Arc<Value>> {
     let name = (scope.0.to_owned(), scope.1.to_owned(), scope.2.to_owned());
+    let now = Instant::now();
     let seen = inspections()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&name, &record.id, limits, Instant::now())?;
-    if matches!(prove(&seen.value, record, scope, limits), Ok(Some(now)) if now == seen.lifetimes) {
+        .get(&name, &record.id, limits, now)?;
+    if now.saturating_duration_since(seen.proven) < age {
         return Some(seen.value);
     }
-    let mut inspections = inspections().lock().unwrap_or_else(|e| e.into_inner());
-    // Another pass can have inspected the container in the meantime.
-    if inspections
-        .seen
-        .get(&name)
-        .is_some_and(|current| current.lifetimes == seen.lifetimes)
-    {
-        inspections.seen.remove(&name);
-    }
-    None
+    let proven = proof(&seen);
+    inspections()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .conclude(&name, &seen.lifetimes, proven.then_some(now));
+    proven.then_some(seen.value)
 }
 
 /// The next round inspects this service again.
@@ -187,6 +264,7 @@ mod tests {
             value: Arc::new(Value::Null),
             lifetimes: Lifetimes::for_test(7, 100),
             until,
+            proven: until - LONGEST,
         }
     }
     fn limits(pids: u32) -> Limits {
@@ -239,6 +317,25 @@ mod tests {
             start + second * 2,
         );
         assert!(inspections.seen.contains_key(&name("production")));
+    }
+
+    #[test]
+    fn a_failed_proof_removes_only_the_inspection_that_it_was_about() {
+        let start = Instant::now();
+        let later = start + Duration::from_secs(1);
+        let mut inspections = Inspections::default();
+        inspections.insert(name("production"), seen("a", start + LONGEST), start);
+        let of = |start| Lifetimes::for_test(7, start);
+        inspections.conclude(&name("production"), &of(100), Some(later));
+        assert_eq!(inspections.seen[&name("production")].proven, later);
+        // A slower proof does not move the time back.
+        inspections.conclude(&name("production"), &of(100), Some(start));
+        assert_eq!(inspections.seen[&name("production")].proven, later);
+        // The same process ID with another start time is another process.
+        inspections.conclude(&name("production"), &of(101), None);
+        assert!(inspections.seen.contains_key(&name("production")));
+        inspections.conclude(&name("production"), &of(100), None);
+        assert!(inspections.seen.is_empty());
     }
 
     #[test]
