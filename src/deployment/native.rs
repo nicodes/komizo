@@ -2141,14 +2141,20 @@ fn stop_owned_service(
         super::engine::service_mounts(&before, record, &document.release.workload.services[name])?;
         if before["State"]["Running"] == true || before["State"]["Paused"] == true {
             let stopped = (|| -> Result<()> {
-                super::engine::workload_group(&before, &group)?;
+                // A kernel kill also ends the monitor, so the engine can still
+                // report an ended service as running. Its stop corrects this.
+                let ended = match super::engine::workload_group(&before, &group) {
+                    Ok(()) => false,
+                    Err(error) if super::workload_guard::process_ended(&error) => true,
+                    Err(error) => return Err(error),
+                };
                 let timeout = document.release.workload.services[name]
                     .stop_timeout_seconds
                     .to_string();
                 let command = engine.run(&["stop", "--time", &timeout, "--", &record.id]);
                 // With its monitor gone the engine reports an error for a stop
-                // that did end a publishing service; the state below decides.
-                if !udp::publishes(installed, name) {
+                // that did end the service; the state below decides.
+                if !ended && !udp::publishes(installed, name) {
                     command?;
                 }
                 let after = engine

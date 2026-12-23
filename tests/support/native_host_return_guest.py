@@ -414,7 +414,7 @@ def fill_disk():
 # ----- cases -----
 
 def case(row, app, how, end, build, *, faults=(), reason=None, seconds=180, act=None, watch=None, clean=None,
-         stopped=False, instance='production', final=False):
+         stopped=False, instance='production', final=False, then=None, kept=None):
     return locals()
 
 
@@ -435,7 +435,7 @@ CASES = {
     'static-stop': case('5', STATIC, 'failure after the stop of the old release', RETURNED, static, faults=['previous-stopped fail']),
     'plain-stop': case('5', PLAIN, 'failure after the stop of the old release', RETURNED, plain, faults=['previous-stopped fail']),
     'pg-half-stop': case('4', DATABASE, 'failure after one of three old services stopped', RETURNED, database,
-        faults=['service-removed fail']),
+        faults=['service-removed fail'], kept=2),
     'pg-stop': case('5', DATABASE, 'failure after the stop of the old release', RETURNED, database, faults=['previous-stopped fail']),
     # The new release has a record.
     'plain-new-network': case('6', PLAIN, 'failure after a new network exists', RETURNED, lambda n: networked(plain(n)),
@@ -467,6 +467,10 @@ CASES = {
     # The public side.
     'plain-proxy-once': case('12', PLAIN, 'the refresh of the proxy fails one time', RETURNED, plain, faults=['proxy-refresh fail']),
     'pg-proxy-once': case('12', DATABASE, 'the refresh of the proxy fails one time', RETURNED, database, faults=['proxy-refresh fail']),
+    'pg-same-again': case('12', DATABASE, 'the job passed, then one failure; then the same release again', RETURNED, database,
+        faults=['proxy-refresh fail'], then='same'),
+    'pg-fails-twice': case('11', DATABASE, 'the job passed, then a service is unhealthy; then a second release fails too', RETURNED,
+        lambda n: unhealthy(database(n)), then='fails'),
     'plain-proxy-broken': case('12', PLAIN, 'the proxy program is gone, also for the return', HELD, plain,
         reason='return_failed', watch='caddy'),
     'static-not-ready': case('13', STATIC, 'the public check never passes', RETURNED, lambda n: not_ready(static(n))),
@@ -710,6 +714,9 @@ def verify(selected, value):
         check(before['reservation'] == after['reservation'], 'another capacity is reserved: ' + json.dumps(after['reservation']))
         if app == DATABASE:
             check(after['rows'] is not None, 'the database does not answer')
+        if selected['kept'] is not None:
+            kept = [key for key in running(app, instance) if before['containers'].get(key, {}).get('state') == 'running']
+            check(len(kept) == selected['kept'], str(len(kept)) + ' services were never stopped')
     if end in {UNCHANGED, 'refused'}:
         check(old == new, 'the installed record changed')
         check(set(running(app, instance)) == {key for key, item in before['containers'].items() if item['state'] == 'running'},
@@ -755,6 +762,8 @@ def after(name):
     elif end in {RETURNED, UNCHANGED, READY, 'nothing', 'refused'}:
         if end == RETURNED and app != STATIC:
             facts['service came back'] = killed(app)
+        if selected['then']:
+            facts['then'] = repeat(name, selected, value)
         base(app)
     elif end == 'stopped':
         result = accepted(app, plain(label('good')), 'prepared_stopped')
@@ -792,6 +801,31 @@ def after(name):
         raise ValueError('volumes are gone or new after the next deployment: ' + json.dumps(changed))
     update(lambda current: current['cases'][name].__setitem__('next', facts or 'a correct deployment passed'))
     note('after ' + name + ': ' + json.dumps(facts))
+
+
+def repeat(name, selected, value):
+    """A second deployment, directly after a return."""
+    app = selected['app']
+    backup()
+    if selected['then'] == 'same':
+        # Its job has the receipt `completed`, so it does not run again.
+        result = accepted(app, selected['build'](value['label']))
+        if result['release_digest'] != value['result']['release_digest']:
+            raise ValueError('the second deployment is another release')
+        answers(app, result['release_digest'])
+        if rows().count(value['label']) != 1:
+            raise ValueError('the job of the same release ran again, or its row is gone')
+        return 'the same release is ready; its job ran one time'
+    old = value['before']['installed']
+    result = deploy(selected['build'](label(name)))
+    record = journal(result.get('operation_id', '-'), 'return.json') or {}
+    current = installed(app)
+    if result.get('phase') != 'failed' or record.get('state') != 'returned':
+        raise ValueError('the second failure did not return: ' + json.dumps([result, record]))
+    if any(current[key] != old[key] for key in ['operation_id', 'release_digest', 'desired_running']):
+        raise ValueError('the record of the old release changed after two returns')
+    answers(app, old['release_digest'])
+    return 'the second failure returned too; the record keeps its first operation ID'
 
 
 def killed(app, instance='production'):
@@ -906,8 +940,14 @@ def reset(app):
         if value['application'] == app and value['instance'] == 'production' and value['reconciliation_required']]
     if current and current['desired_running'] and not blocked:
         return base(app)
-    trail = [action(app, 'stop').get('phase')] if current else []
-    trail += [action(app, 'recover', operation=value['operation_id']).get('phase') for value in blocked]
+    note('state of ' + app + ': ' + json.dumps({'containers': {item['name']: item['state'] for item in containers(app).values()},
+        'networks': podman('network', 'ls', '--format', '{{.Name}}').stdout.decode().split(),
+        'blocked': {value['operation_id']: [value['phase'], *[(journal(value['operation_id'], kind + '.json') or {}).get('context')
+            for kind in ['failure', 'return-failure']]] for value in blocked}}))
+    trail = [action(app, 'stop')] if current else []
+    trail += [action(app, 'recover', operation=value['operation_id'], **(recovery_evidence(app, value['operation_id'],
+        {'return': journal(value['operation_id'], 'return.json')}) if app == DATABASE else {})) for value in blocked]
+    trail = [[value.get('phase'), (journal(value.get('operation_id', '-'), 'failure.json') or {}).get('context')] for value in trail]
     result = deploy(GOOD[app](label('good')))
     if result.get('phase') == 'prepared_stopped':
         result = action(app, 'start', result['release_digest'], timeout_seconds=240)
