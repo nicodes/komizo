@@ -90,6 +90,7 @@ run = [
 description = "Fail deployments on a disposable guest and check that the old release returns"
 run = """python3 -I -B tests/support/native_host_return.py \
   --binary "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/komizo-box" \
+  --client "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/komizo" \
   --proxy-binary .artifacts/native-proxy/caddy_Linux_x86_64 \
   --proxy-receipt .artifacts/native-proxy/caddy_Linux_x86_64.json \
   --group "${TRIAL_GROUP:-failures}" --only "${TRIAL_ONLY:-}" """

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 #[path = "job_ends.rs"]
 mod ends;
-pub(super) use ends::{End, ends, stop};
+pub(super) use ends::{End, ends, open, recorded, require_other_jobs, stop};
 
 const NATIVE_TIMER_RESERVE_SECONDS: u64 = 2;
 
@@ -1246,6 +1246,114 @@ fn finish_abandonment(store: &Store, runtime: &impl Runtime, receipt: &Receipt) 
     Ok(abandoned)
 }
 
+/// The container is certainly gone, by its name and by its recorded identity.
+/// An uncertain answer of the engine is an error.
+fn gone(runtime: &impl Runtime, receipt: &Receipt) -> Result<bool> {
+    Ok(!runtime.exists("container", &receipt.container_name)?
+        && (receipt.container_id.is_empty()
+            || !runtime.exists("container", &receipt.container_id)?))
+}
+
+fn stopped(actual: &serde_json::Value) -> bool {
+    let state = &actual["State"];
+    state["Running"] == false && state["Paused"] == false && state["Pid"] == 0
+}
+
+/// The exit code that the engine proves, if there is one.
+fn native_exit(actual: &serde_json::Value) -> Option<i32> {
+    let state = &actual["State"];
+    let ended = state["Running"] == false
+        && ["exited", "stopped"].contains(&state["Status"].as_str().unwrap_or(""))
+        && state["FinishedAt"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && !s.starts_with("0001-"));
+    state["ExitCode"]
+        .as_i64()
+        .filter(|code| ended && (0..=255).contains(code))
+        .map(|code| code as i32)
+}
+
+/// An older Core accepts a failed job only with an exit code from 1 to 255. So
+/// the receipt of a job without one says 255, and this file says the truth.
+const NO_EXIT_CODE: i32 = 255;
+fn without_exit(store: &Store, receipt: &Receipt) -> std::path::PathBuf {
+    store
+        .root
+        .join("journal")
+        .join(&receipt.operation_id)
+        .join(format!("job-without-exit-{}.json", &receipt.identity[7..]))
+}
+
+/// The exit code of a job, or `None` if nobody knows it.
+fn exit_code(store: &Store, receipt: &Receipt) -> Result<Option<i32>> {
+    if receipt.phase == "failed" && without_exit(store, receipt).try_exists()? {
+        return Ok(None);
+    }
+    Ok(receipt.exit_code)
+}
+
+/// What a recovery accepts for a job that did not succeed.
+#[derive(Clone, Copy)]
+enum Accept<'a> {
+    Nothing,
+    /// Evidence for the data contract: only a job with a proven exit code.
+    Contract,
+    /// Evidence that names each job and how it ended.
+    Jobs(&'a [JobEnd]),
+}
+
+/// An owner looked at the data and says what is there. The jobs in `ended` must
+/// be exactly the open jobs of the host. They end as failed and never run again.
+pub fn reconcile_with_statement(
+    store: &Store,
+    document: &ReleaseDocument,
+    installed: &Installed,
+    operation_id: &str,
+    deadline: std::time::Instant,
+    ended: &[JobEnd],
+) -> Result<()> {
+    reconcile_accepting(
+        store,
+        document,
+        installed,
+        operation_id,
+        &super::engine::Engine { deadline },
+        Accept::Jobs(ended),
+    )
+}
+
+/// End one job as its owner and the host both describe it.
+fn end_with_evidence(
+    store: &Store,
+    runtime: &impl Runtime,
+    mut receipt: Receipt,
+    end: &JobEnd,
+    (value, installed, config_digest): (&Container, &Installed, &str),
+) -> Result<()> {
+    if !gone(runtime, &receipt)? {
+        let actual = owned(runtime, &receipt, value, installed, config_digest)?;
+        ensure!(stopped(&actual), "the container of the job is not stopped");
+    }
+    runtime.retire_empty_group(&job_group(&receipt)?, cleanup_deadline())?;
+    if receipt.phase == "failed" {
+        return Ok(());
+    }
+    if end.end == JobOutcome::NoExitCode {
+        let path = without_exit(store, &receipt);
+        if !path.try_exists()? {
+            store::atomic(
+                &path,
+                &canonical(&json!({"kind":"komizo.job-without-exit","version":1,
+                    "receipt":receipt,"ended_by":"owner_evidence"}))?,
+                0o600,
+            )?;
+        }
+    }
+    receipt.exit_code = Some(end.exit_code.unwrap_or(NO_EXIT_CODE));
+    receipt.phase = "failed".into();
+    save(store, &receipt)
+}
+
 /// The caller must independently authenticate root-owned data recovery evidence
 /// before setting allow_failed. This resolves the operation, never the job cache.
 pub fn reconcile_with_evidence(
@@ -1273,6 +1381,22 @@ fn reconcile_with(
     runtime: &impl Runtime,
     allow_failed: bool,
 ) -> Result<()> {
+    let accept = if allow_failed {
+        Accept::Contract
+    } else {
+        Accept::Nothing
+    };
+    reconcile_accepting(store, document, installed, operation_id, runtime, accept)
+}
+fn reconcile_accepting(
+    store: &Store,
+    document: &ReleaseDocument,
+    installed: &Installed,
+    operation_id: &str,
+    runtime: &impl Runtime,
+    accept: Accept<'_>,
+) -> Result<()> {
+    let allow_failed = matches!(accept, Accept::Contract);
     ensure!(
         hex(operation_id, 32)
             && installed.operation_id == operation_id
@@ -1280,6 +1404,14 @@ fn reconcile_with(
             && installed.release_digest == document.digest,
         "job recovery does not select the staged operation"
     );
+    if let Accept::Jobs(ended) = accept {
+        let mut ended = ended.to_vec();
+        ended.sort_by(|a, b| a.job.cmp(&b.job));
+        ensure!(
+            ends::open_with(store, document, installed, runtime)? == ended,
+            "the evidence differs from the jobs on this host"
+        );
+    }
     for (job, value) in &document.release.workload.jobs {
         let Some(mut receipt) = read(
             store,
@@ -1333,6 +1465,20 @@ fn reconcile_with(
             runtime.retire_group(&job_group(&receipt)?, cleanup_deadline())?;
             continue;
         }
+        if receipt.container_id.is_empty()
+            && ["starting", "uncertain"].contains(&receipt.phase.as_str())
+            && gone(runtime, &receipt)?
+        {
+            ends::never_created(store, &receipt, runtime)?;
+            continue;
+        }
+        if let Accept::Jobs(ended) = accept
+            && let Some(end) = ended.iter().find(|end| end.identity == receipt.identity)
+        {
+            let scope = (value, installed, config_digest.as_str());
+            end_with_evidence(store, runtime, receipt, end, scope)?;
+            continue;
+        }
         ensure!(
             (receipt.phase != "failed" || allow_failed),
             "failed job requires a corrected job identity before deployment"
@@ -1350,21 +1496,13 @@ fn reconcile_with(
             abandon_never_started(store, runtime, receipt, &actual)?;
             continue;
         }
-        let exit = actual["State"]["ExitCode"]
-            .as_i64()
-            .filter(|n| (0..=255).contains(n));
+        let exit = native_exit(&actual);
         ensure!(
-            actual["State"]["Running"] == false
-                && ["exited", "stopped"]
-                    .contains(&actual["State"]["Status"].as_str().unwrap_or(""))
-                && actual["State"]["FinishedAt"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty() && !s.starts_with("0001-"))
-                && exit.is_some(),
+            exit.is_some(),
             "interrupted job has no independently proven native exit"
         );
         runtime.retire_group(&job_group(&receipt)?, cleanup_deadline())?;
-        receipt.exit_code = exit.map(|n| n as i32);
+        receipt.exit_code = exit;
         receipt.phase = if exit == Some(0) {
             "completed"
         } else {

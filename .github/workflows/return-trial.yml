@@ -5,7 +5,9 @@ on:
     paths:
       - .github/workflows/return-trial.yml
       - src/deployment/fault.rs
+      - src/deployment/explain.rs
       - src/deployment/job_ends.rs
+      - src/deployment/repair.rs
       - src/deployment/return_*.rs
       - tests/support/native_host_return_restart_guest.py
       - tests/support/native_host_return.py
@@ -48,7 +50,7 @@ jobs:
           set -euo pipefail
           sudo apt-get install -y --no-install-recommends musl-tools
           rustup target add x86_64-unknown-linux-musl
-          cargo build --locked --release --features fault-injection --bin komizo-box --target x86_64-unknown-linux-musl
+          cargo build --locked --release --features fault-injection --bin komizo-box --bin komizo --target x86_64-unknown-linux-musl
           python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
       - name: Fail deployments on a disposable guest
         env:

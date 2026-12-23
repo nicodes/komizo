@@ -5234,6 +5234,16 @@ impl Native {
                 let snapshots = staged.map_err(|error| {
                     settle_preparation(store, operation, previous.as_ref(), &preparation, error)
                 })?;
+                // Before the first effect on the running release: a release
+                // with a job that already failed can never become ready.
+                if let Some(previous) = &previous {
+                    let mut candidate = previous.clone();
+                    candidate.release_digest = document.digest.clone();
+                    candidate.secret_snapshots = snapshots.clone();
+                    jobs::require_other_jobs(store, &document, &candidate).map_err(|error| {
+                        settle_preparation(store, operation, Some(previous), &preparation, error)
+                    })?;
+                }
                 if let Some(previous) = previous.as_ref().filter(|_| stopped) {
                     let mut resources = previous.resources.clone();
                     resources.udp = ports;
@@ -5540,15 +5550,18 @@ impl Native {
                         .keys()
                         .filter(|name| !installed.resources.containers.contains_key(*name))
                         .collect::<Vec<_>>();
-                    if !missing.is_empty() {
-                        // A start runs no job, so a release that never ran
-                        // completely must be deployed again.
-                        for name in document.release.workload.jobs.keys() {
-                            ensure!(
-                                jobs::completed(store, &document, name, &installed)?,
+                    // A start runs no job, so a release that never ran completely
+                    // must be deployed again. Say so before the first effect.
+                    for name in document.release.workload.jobs.keys() {
+                        ensure!(
+                            jobs::completed(store, &document, name, &installed)?,
+                            super::failure::Failure::new(
+                                super::failure::Reason::JobNotCompleted {
+                                    job: super::failure::Name::new(name),
+                                },
                                 "a job of the installed release never completed"
-                            );
-                        }
+                            )
+                        );
                     }
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
                     capacity::reserve(store, &capacity, policy, &document, job, true)?;
@@ -5778,7 +5791,36 @@ impl Native {
                     } else {
                         false
                     };
-                    if staged_jobs {
+                    if let Some(statement) = &job.request.recovery_statement {
+                        ensure!(
+                            staged_jobs,
+                            "owner data evidence does not select a staged job operation"
+                        );
+                        ensure!(
+                            controller::now()?
+                                .checked_sub(statement.created_at)
+                                .is_some_and(|age| (-5..=86400).contains(&age)),
+                            "the recovery evidence is older than one day"
+                        );
+                        // What the owner found, before it has an effect.
+                        store::atomic(
+                            &store
+                                .root
+                                .join("journal")
+                                .join(&operation.operation_id)
+                                .join("recovery-evidence.json"),
+                            &serde_json::to_vec(statement)?,
+                            0o600,
+                        )?;
+                        jobs::reconcile_with_statement(
+                            store,
+                            &document,
+                            &installed,
+                            target,
+                            job.deadline,
+                            &statement.jobs,
+                        )?;
+                    } else if staged_jobs {
                         jobs::reconcile_with_evidence(
                             store,
                             &document,
@@ -5805,7 +5847,8 @@ impl Native {
                 } else {
                     ensure!(
                         job.request.release_digest == uncertain.release_digest
-                            && job.request.recovery_evidence.is_none(),
+                            && job.request.recovery_evidence.is_none()
+                            && job.request.recovery_statement.is_none(),
                         "uninstalled recovery source differs from interrupted admission"
                     );
                     engine.prove_absent(&units::namespace(application, instance)?)?;

@@ -7,7 +7,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
 };
 
-fn read_document(path: &str, maximum: usize) -> Result<Vec<u8>> {
+pub(super) fn read_document(path: &str, maximum: usize) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
