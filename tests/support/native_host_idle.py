@@ -4,14 +4,16 @@
 Core never deletes operations and unit intents, so the cost of the idle
 controller must not grow with them. The added records are copies of real ones.
 """
+import collections
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import time
 
-from acceptance import ROOT, run, write
+from acceptance import ROOT, run, service_pid, write
 import fixture_runtime as runtime
 
 APPLICATIONS=10
@@ -69,6 +71,31 @@ def fill(folder,total,wanted,identity):
     return added
 
 
+def explain(seconds=10):
+    """Where the idle controller spends its time: threads, programs, files."""
+    pid=service_pid('komizo-controller');ticks=os.sysconf('SC_CLK_TCK')
+    def usage():
+        rows=[int(value) for value in Path('/proc',str(pid),'stat').read_text().rsplit(')',1)[1].split()[11:15]]
+        threads=collections.Counter()
+        for task in Path('/proc',str(pid),'task').iterdir():
+            try:text=(task/'stat').read_text()
+            except OSError:continue
+            values=text.rsplit(')',1)[1].split()
+            threads[text.split('(',1)[1].rsplit(')',1)[0]]+=int(values[11])+int(values[12])
+        return rows,threads
+    (before,old),began=usage(),time.monotonic();time.sleep(SECONDS);(after,new),span=usage(),time.monotonic()-began
+    part=lambda value:round(100*value/ticks/span,2)
+    print('Idle threads '+json.dumps({'daemon_user':part(after[0]-before[0]),'daemon_system':part(after[1]-before[1]),
+        'programs':part(sum(after[2:])-sum(before[2:])),'threads':{name:part(new[name]-old[name]) for name in new if new[name]!=old[name]}},sort_keys=True))
+    traced=run(['timeout',str(seconds),'strace','-f','-qq','-s','200','-e','trace=openat,execve,fsync,statx,newfstatat,lstat,stat,unlink,rename','-p',str(pid)],ok=False,timeout=seconds+20)
+    calls=collections.Counter()
+    for line in traced.stderr.decode(errors='replace').splitlines():
+        line=re.sub(r'^\[pid +[0-9]+\] ','',line);line=re.sub(r'[a-f0-9]{20,}','ID',line);line=re.sub(r' = .*$','',line)
+        line=re.sub(r'idle-[0-9]+|kmz-ID|[0-9]+','N',line);line=re.sub(r'\{.*','',line);calls[line[:170]]+=1
+    print('Idle calls in '+str(seconds)+' seconds: '+str(sum(calls.values())))
+    for line,count in calls.most_common(70):print('  '+str(count)+' '+line)
+
+
 def restart_time(app):
     """Kill a healthy service and wait until the controller started it again."""
     record=runtime.installed(app)['resources']['containers']['api'];before=runtime.container(record)
@@ -89,6 +116,7 @@ def check(report):
         added+=fill(STATE/'unit-intents',INTENTS,lambda row:row['phase']=='committed','identity')
         time.sleep(10)
         used=percent(SECONDS)
+        if used>=BUDGET_PERCENT:explain()
         restarted=restart_time(apps[-1])
     finally:
         for path in added:path.unlink()
