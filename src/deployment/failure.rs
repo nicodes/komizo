@@ -256,10 +256,6 @@ impl std::fmt::Display for Settled {
     }
 }
 
-/// Finds the marker at any depth of the error's context chain, not only
-/// outermost. That is safe because only the native standalone backup
-/// attaches it, after its proofs, and the worker honours it only for a
-/// `backup` request whose operation is still in `jobs`.
 /// Marks a failed deployment or start after which the instance is proven to be
 /// as it was before it: the previous release runs again, or nothing changed.
 /// Only this ends such an operation as `failed` once its effects began.
@@ -274,6 +270,10 @@ pub fn returned(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Returned>().is_some()
 }
 
+/// Finds the marker at any depth of the error's context chain, not only
+/// outermost. That is safe because only the native standalone backup
+/// attaches it, after its proofs, and the worker honours it only for a
+/// `backup` request whose operation is still in `jobs`.
 pub fn settled(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Settled>().is_some()
 }

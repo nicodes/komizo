@@ -665,6 +665,7 @@ fn run_with(
             "new job already executed before its proven native start"
         );
         before_start = Some(created);
+        super::fault::point("job-created")?;
         let start_deadline = deadline
             - std::time::Duration::from_secs(u64::from(timeout) + NATIVE_TIMER_RESERVE_SECONDS);
         ensure!(
@@ -676,6 +677,7 @@ fn run_with(
         owned(runtime, &receipt, value, installed, config_digest)?;
         receipt.phase = "running".into();
         save(store, &receipt)?;
+        super::fault::point("job-started")?;
         let output = runtime.run(&[
             "wait",
             "--condition=stopped",

@@ -1,0 +1,62 @@
+name: Return trial
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - .github/workflows/return-trial.yml
+      - src/deployment/fault.rs
+      - src/deployment/job_ends.rs
+      - src/deployment/return_*.rs
+      - tests/support/native_host_return.py
+      - tests/support/native_host_return_guest.py
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Words in the names of the cases to run, separated by commas
+        type: string
+        default: ''
+
+permissions: {}
+
+env:
+  MISE_LOCKED: 'true'
+
+concurrency:
+  group: return-trial-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  trial:
+    name: Return trial
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Build Core with fault points
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --features fault-injection --bin komizo-box --target x86_64-unknown-linux-musl
+          python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
+      - name: Fail deployments on a disposable guest
+        env:
+          TRIAL_ONLY: ${{ inputs.only }}
+        run: mise run trial:return
+      - name: Keep the trial evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: return-trial-evidence
+          path: |
+            .artifacts/native-return/*.json
+            .artifacts/native-return/*.log
+            .artifacts/native-return/*.md
+          if-no-files-found: warn
+          retention-days: 30
