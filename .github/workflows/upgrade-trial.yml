@@ -1,0 +1,61 @@
+name: Upgrade trial
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - tests/support/native_host_upgrade.py
+      - tests/support/native_host_upgrade_guest.py
+      - .github/workflows/upgrade-trial.yml
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Release installed first and rolled back to
+        type: string
+        default: v0.6.13
+      to:
+        description: Release upgraded to
+        type: string
+        default: v0.9.0
+      old_client:
+        description: Older owner client that applications pin
+        type: string
+        default: v0.8.3
+
+permissions: {}
+
+concurrency:
+  group: upgrade-trial-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  trial:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - Upgrade trial' || 'Upgrade trial' }}
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Upgrade, roll back and upgrade again on a disposable guest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIAL_FROM: ${{ inputs.from || 'v0.6.13' }}
+          TRIAL_TO: ${{ inputs.to || 'v0.9.0' }}
+          TRIAL_OLD_CLIENT: ${{ inputs.old_client || 'v0.8.3' }}
+        run: mise run test:upgrade
+      - name: Keep the trial evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: upgrade-trial-evidence
+          path: |
+            .artifacts/native-upgrade/*.json
+            .artifacts/native-upgrade/*.log
+          if-no-files-found: warn
+          retention-days: 30

@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""Upgrade and roll back released Komizo Core on a disposable guest that runs applications.
+
+The driver outside the guest (native_host_upgrade.py) runs one stage at a time.
+Every stage appends its observations to upgrade-report.json. A stage that needs
+traffic from outside the guest asks for it as one JSON line on stdout and reads
+the answer as one JSON line on stdin.
+
+All names are synthetic fixtures. Nothing here reads owner data.
+"""
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+
+from acceptance import ROOT, BINARY, MiB, run, write, capacity, service_pid
+import fixture_registry as registry
+import fixture_runtime as runtime
+import fixture_tasks
+import fixture_postgres
+import fixture_backup
+import fixture_udp
+
+REPORT = ROOT / 'upgrade-report.json'
+STATIC = 'staticbox'
+DATABASE = 'pgbox'
+UDP = 'udpbox'
+SERVICES = ('komizo-controller', 'komizo-proxy', 'komizo-dns', 'komizo-expiry')
+UDP_PORT = fixture_udp.PRODUCTION
+# The files whose bytes show what an upgrade or rollback changed on the host.
+WATCHED = ['/var/lib/komizo', '/etc/komizo', '/etc/komizo-proxy', '/etc/init.d', '/etc/apparmor.d',
+    '/etc/containers', '/etc/ssh/sshd_config.d', '/etc/ssh/komizo-submit', '/usr/local/libexec', '/usr/local/bin',
+    '/etc/sysctl.d', '/etc/conf.d', '/etc/ufw']
+BEFORE_RULES = Path('/etc/ufw/before.rules')
+MARKER = '# komizo-upgrade-trial: public UDP forward'
+
+
+def report():
+    return json.loads(REPORT.read_bytes()) if REPORT.exists() else {'kind': 'komizo.upgrade-trial', 'version': 1, 'stages': {}}
+
+
+def record(stage, value):
+    current = report()
+    current['stages'][stage] = value
+    write(REPORT, current)
+
+
+def note(message):
+    print(time.strftime('%H:%M:%S ') + message, file=sys.stderr, flush=True)
+
+
+def ask(**request):
+    print(json.dumps(request), flush=True)
+    line = sys.stdin.readline()
+    if not line:
+        raise ValueError('the outside driver disappeared')
+    return json.loads(line)
+
+
+def revision(label):
+    return hashlib.sha1(('komizo-upgrade-trial ' + label).encode()).hexdigest()
+
+
+def source(label):
+    base = fixture_postgres.source()
+    return {'repository': base['repository'], 'repository_id': base['repository_id'], 'revision': revision(label)}
+
+
+def version():
+    return run([BINARY, 'version']).stdout.decode(errors='replace').strip()
+
+
+# ----- host setup, as the v0.6.13 README describes it, behind UFW -----
+
+def firewall():
+    """The owner's firewall: UFW denying incoming and routed traffic by default."""
+    installed = run(['apk', 'add', '--no-interactive', 'ufw'], ok=False, timeout=180)
+    if installed.returncode:
+        raise ValueError('ufw could not be installed: ' + installed.stderr.decode(errors='replace')[-1024:])
+    device, address = fixture_udp.uplink()
+    steps = [['ufw', 'default', 'deny', 'incoming'], ['ufw', 'default', 'allow', 'outgoing'],
+        ['ufw', 'default', 'deny', 'routed'], ['ufw', 'allow', '22/tcp'], ['ufw', 'allow', '80/tcp'],
+        ['ufw', 'allow', '443/tcp']]
+    # One route rule lets the container bridges reach the outside. Prefer the
+    # interface wildcard; Netavark's default subnets are the fallback.
+    bridges = [['ufw', 'route', 'allow', 'in', 'on', 'podman+', 'out', 'on', device],
+        ['ufw', 'route', 'allow', 'from', '10.88.0.0/14', 'out', 'on', device]]
+    results = []
+    def attempt(step):
+        value = run(step, ok=False)
+        results.append({'command': ' '.join(step), 'code': value.returncode,
+            'output': (value.stdout + value.stderr).decode(errors='replace')[-512:]})
+        return value.returncode == 0
+    for step in steps:
+        if not attempt(step):
+            raise ValueError('ufw setup failed: ' + json.dumps(results[-1]))
+    if not any(attempt(step) for step in bridges):
+        raise ValueError('ufw has no route rule for the container bridges: ' + json.dumps(results[-2:]))
+    run(['ufw', '--force', 'enable'], timeout=60)
+    run(['rc-update', 'add', 'ufw', 'default'], ok=False)
+    status = run(['ufw', 'status', 'verbose']).stdout.decode(errors='replace')
+    return {'device': device, 'address': address, 'steps': results, 'status': status,
+        'package': run(['apk', 'info', '--installed', '-v', 'ufw']).stdout.decode().strip(),
+        'iptables': run(['iptables', '--version']).stdout.decode().strip()}
+
+
+def policy(app, *, cpu, memory, pids, backup=None):
+    value = runtime.host_policy(app)
+    value['limits'] = runtime.limits(memory, cpu, pids)
+    if backup is not None:
+        value['backup'] = backup
+    write('/etc/komizo/apps/' + app + '.json', value)
+    return value
+
+
+def backup_policy():
+    program = ROOT / 'capture-pgbox.bundle'
+    return {'program': str(program), 'sha256': registry.digest(program.read_bytes()), 'timeout_seconds': 60,
+        'max_export_bytes': 1 << 20, 'services': ['postgres']}
+
+
+def database_policy():
+    value = policy(DATABASE, cpu=400, memory=192, pids=128, backup=backup_policy())
+    value['max_image_bytes'] = 768 * MiB
+    alias = Path('/etc/komizo/pgbox-owner.env')
+    write(alias, ('PGUSER=fixture\nPGPASSWORD=' + secrets.token_hex(24) + '\n').encode())
+    value['secrets'] = {'postgres-owner': {'path': str(alias), 'services': ['postgres'], 'jobs': ['initialize'],
+        'environment_file': True, 'mount': False, 'generation': 'a' * 32}}
+    write('/etc/komizo/apps/' + DATABASE + '.json', value)
+
+
+def postgres_artifact():
+    """The pinned PostgreSQL image, once, under the first release's source labels."""
+    saved = ROOT / 'postgres-artifact.json'
+    if saved.exists():
+        return tuple(json.loads(saved.read_bytes()))
+    artifact, user = fixture_postgres.postgres_artifact()
+    write(saved, [artifact, user])
+    return artifact, user
+
+
+def database_release(label):
+    """The fixture's PostgreSQL application: a database volume, a job, an API."""
+    artifact, user = postgres_artifact()
+    identity = source(label)
+    document = runtime.release(DATABASE, identity['revision'], dynamic=True, graph=False, source=identity)
+    document['artifacts']['postgres'] = artifact
+    workload = document['workload']
+    workload['volumes'] = {'postgres-data': {}}
+    workload['services']['postgres'] = {'artifact': 'postgres', 'user': user, 'limits': runtime.limits(128, 200, 64),
+        'networks': ['app'], 'environment_files': ['postgres-owner'], 'environment': {'PGDATA': '/data/pg'},
+        'volumes': [{'name': 'postgres-data', 'target': '/data'}],
+        'tmpfs': {'/tmp': {'size_bytes': 16 * MiB, 'mode': 0o1777}},
+        'command': ['sh', '-ec', 'if [ ! -e "$PGDATA/PG_VERSION" ]; then printf %s "$PGPASSWORD" > /tmp/owner-password; initdb -D "$PGDATA" -U "$PGUSER" --pwfile=/tmp/owner-password --auth-local=trust --auth-host=scram-sha-256; rm /tmp/owner-password; printf "host all all 0.0.0.0/0 scram-sha-256\\n" >> "$PGDATA/pg_hba.conf"; fi; exec postgres -D "$PGDATA" -h 0.0.0.0 "$@"',
+            'postgres', '-c', 'unix_socket_directories=/tmp,@/komizo-capture', '-c', 'shared_buffers=8MB', '-c', 'max_connections=8', '-c', 'max_locks_per_transaction=16'],
+        'health': {'command': ['pg_isready', '-h', '127.0.0.1', '-U', 'fixture', '-d', 'postgres'], 'interval_seconds': 2,
+            'timeout_seconds': 2, 'retries': 30, 'start_period_seconds': 30}}
+    # Only the first release creates the table; later ones count their starts.
+    workload['jobs'] = {'initialize': {'artifact': 'postgres', 'user': user, 'limits': runtime.limits(32, 100, 32),
+        'networks': ['app'], 'environment_files': ['postgres-owner'], 'needs': {'postgres': 'healthy'}, 'timeout_seconds': 45,
+        'command': ['psql', '-h', 'postgres', '-U', 'fixture', '-d', 'postgres', '--no-psqlrc', '--set=ON_ERROR_STOP=1',
+            '--command', "CREATE TABLE IF NOT EXISTS evidence(value text NOT NULL); INSERT INTO evidence VALUES ('" + label + "');"]}}
+    workload['services']['api']['needs'] = {'initialize': 'completed'}
+    workload['services']['api']['limits'] = runtime.limits(32, 100, 32)
+    return document
+
+
+def rows():
+    return fixture_postgres.query('SELECT value FROM evidence ORDER BY value').decode().split('\n')
+
+
+def bootstrap():
+    """Install released Core as the v0.6.13 README says, then deploy two applications."""
+    started = time.monotonic()
+    observed = {'version': version(), 'firewall': firewall()}
+    directory = Path('/etc/komizo')
+    directory.mkdir(mode=0o700, exist_ok=True)
+    write(directory / 'capacity.json', capacity())
+    write(directory / 'proxy.json', {'kind': 'komizo.proxy', 'version': 1, 'trusted_proxies': []})
+    write(directory / 'preview-tls.json', {'kind': 'komizo.preview-tls', 'version': 1,
+        'domains': [{'registered_domain': 'preview.localhost', 'max_new_names_per_seven_days': 10}]})
+    run([BINARY, 'install', '--authorized-keys', str(ROOT / 'submission.pub')], timeout=240)
+    observed['install_seconds'] = time.monotonic() - started
+    with Path('/etc/hosts').open('a') as output:
+        output.write('127.0.0.1 ' + DATABASE + '.localhost ' + UDP + '.localhost\n')
+    runtime.setup_registry()
+    policy(STATIC, cpu=50, memory=32, pids=16)
+    database_policy()
+    _, static = runtime.deploy(runtime.release(STATIC, revision('static-1')))
+    if not static.get('ok') or static.get('phase') != 'ready':
+        raise ValueError('static release failed: ' + json.dumps(static))
+    _, database = runtime.deploy(database_release('first'), seconds=240)
+    if not database.get('ok') or database.get('phase') != 'ready':
+        fixture_postgres.diagnostic()
+        raise ValueError('database release failed: ' + json.dumps(database))
+    runtime.fetch(DATABASE, database['release_digest'])
+    fixture_tasks.stop('native-fixture-registry')
+    observed.update({'static': static['release_digest'], 'database': database['release_digest'], 'rows': rows(),
+        'seconds': time.monotonic() - started})
+    record('bootstrap', observed)
+
+
+# ----- observations -----
+
+def files():
+    """The SHA-256 of every regular file under the watched paths."""
+    result = {}
+    for top in WATCHED:
+        base = Path(top)
+        if not base.exists():
+            continue
+        for path in sorted([base, *base.rglob('*')] if base.is_dir() else [base]):
+            try:
+                metadata = path.lstat()
+            except FileNotFoundError:
+                continue
+            if path.is_symlink():
+                result[str(path)] = 'link:' + os.readlink(path)
+            elif path.is_file():
+                result[str(path)] = hashlib.sha256(path.read_bytes()).hexdigest() + ' ' + oct(metadata.st_mode & 0o7777)
+            elif path.is_dir():
+                result[str(path)] = 'dir ' + oct(metadata.st_mode & 0o7777)
+    return result
+
+
+def services():
+    value = {}
+    for name in SERVICES:
+        status = run(['rc-service', name, 'status'], ok=False)
+        entry = {'status': status.stdout.decode(errors='replace').strip()}
+        try:
+            pid = service_pid(name)
+            entry['pid'] = pid
+            entry['exe'] = os.readlink('/proc/' + str(pid) + '/exe')
+            entry['started_ticks'] = int(Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()[19])
+        except (OSError, ValueError) as error:
+            entry['error'] = str(error)[:256]
+        value[name] = entry
+    return value
+
+
+def containers(app):
+    record_path = Path('/var/lib/komizo/instances/' + app + '--production.json')
+    if not record_path.exists():
+        return {}
+    value = {}
+    for service, resource in json.loads(record_path.read_bytes())['resources']['containers'].items():
+        observed = run(['podman', '--remote=false', 'container', 'inspect', resource['name']], ok=False)
+        if observed.returncode:
+            value[service] = {'name': resource['name'], 'exists': False}
+            continue
+        state = json.loads(observed.stdout)[0]
+        value[service] = {'name': resource['name'], 'id': state['Id'], 'running': state['State']['Running'],
+            'started_at': state['State']['StartedAt'], 'pid': state['State']['Pid'],
+            'restarts': state.get('RestartCount')}
+    return value
+
+
+def inspect(app):
+    return runtime.submit(runtime.request(app, 'inspect'))
+
+
+def snapshot(name):
+    apps = [app for app in (STATIC, DATABASE, UDP) if Path('/var/lib/komizo/instances/' + app + '--production.json').exists()]
+    status = run([BINARY, 'status'], ok=False)
+    value = {'at': time.time(), 'version': version(), 'services': services(),
+        'status': json.loads(status.stdout) if status.returncode == 0 else {'error': status.stderr.decode(errors='replace')[-1024:]},
+        'inspect': {app: inspect(app) for app in apps}, 'containers': {app: containers(app) for app in apps},
+        'files': files(), 'policy_check': policy_check()}
+    if DATABASE in apps:
+        try:
+            value['rows'] = rows()
+        except ValueError as error:
+            value['rows'] = {'error': str(error)[:512]}
+    write(ROOT / ('snapshot-' + name + '.json'), value)
+    current = report()
+    current.setdefault('snapshots', []).append(name)
+    write(REPORT, current)
+    note('snapshot ' + name + ' at ' + value['version'])
+
+
+def policy_check():
+    """v0.9.0 checks a host's policy files together; v0.6.13 has no such command."""
+    paths = sorted(str(path) for path in Path('/etc/komizo/apps').glob('*.json'))
+    result = run([BINARY, 'policy', 'check', *paths], ok=False)
+    return {'code': result.returncode, 'stdout': result.stdout.decode(errors='replace')[-2048:],
+        'stderr': result.stderr.decode(errors='replace')[-1024:]}
+
+
+def stable(value):
+    """Drop the fields that change with time alone."""
+    if isinstance(value, dict):
+        return {key: stable(item) for key, item in value.items() if key not in {'observed_at', 'now', 'checked_at', 'uptime_seconds'}}
+    if isinstance(value, list):
+        return [stable(item) for item in value]
+    return value
+
+
+def differences(left, right, path=''):
+    if isinstance(left, dict) and isinstance(right, dict):
+        found = []
+        for key in sorted(set(left) | set(right)):
+            if key not in left:
+                found.append({'path': path + '/' + key, 'added': right[key]})
+            elif key not in right:
+                found.append({'path': path + '/' + key, 'removed': left[key]})
+            else:
+                found.extend(differences(left[key], right[key], path + '/' + key))
+        return found
+    return [] if left == right else [{'path': path, 'before': left, 'after': right}]
+
+
+def compare(first, second):
+    before = json.loads((ROOT / ('snapshot-' + first + '.json')).read_bytes())
+    after = json.loads((ROOT / ('snapshot-' + second + '.json')).read_bytes())
+    changed = {
+        'status': differences(stable(before['status']), stable(after['status'])),
+        'inspect': differences(stable(before['inspect']), stable(after['inspect'])),
+        'containers': differences(before['containers'], after['containers']),
+        'files': differences(before['files'], after['files']),
+        'rows': [before.get('rows'), after.get('rows')],
+    }
+    record('compare ' + first + ' ' + second, changed)
+    note('compare ' + first + ' -> ' + second + ': status ' + str(len(changed['status'])) + ', inspect '
+        + str(len(changed['inspect'])) + ', containers ' + str(len(changed['containers'])) + ', files ' + str(len(changed['files'])))
+
+
+# ----- upgrade and rollback -----
+
+def listener_ready(pid):
+    """The new controller answers on its socket."""
+    if service_pid('komizo-controller') != pid:
+        return False
+    probe = runtime.submit(runtime.request(STATIC, 'inspect'))
+    return probe.get('kind') == 'komizo.instance'
+
+
+def swap(candidate):
+    """Install the selected executable and restart the controller together, as the README says."""
+    source_path = ROOT / candidate
+    digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
+    before = {'version': version(), 'services': services()}
+    old = service_pid('komizo-controller')
+    staged = Path('/usr/local/bin/.komizo-box.new')
+    shutil.copyfile(source_path, staged)
+    staged.chmod(0o755)
+    began = time.monotonic()
+    os.replace(staged, BINARY)
+    restarted = run(['rc-service', 'komizo-controller', 'restart'], ok=False, timeout=120)
+    restart_seconds = time.monotonic() - began
+    ready_seconds = None
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            current = service_pid('komizo-controller')
+            if current != old and listener_ready(current):
+                ready_seconds = time.monotonic() - began
+                break
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        time.sleep(.2)
+    after = {'version': version(), 'services': services()}
+    value = {'candidate': candidate, 'sha256': digest, 'before': before, 'after': after,
+        'restart_code': restarted.returncode, 'restart_output': (restarted.stdout + restarted.stderr).decode(errors='replace')[-2048:],
+        'restart_seconds': restart_seconds, 'controller_ready_seconds': ready_seconds,
+        'log': controller_log()}
+    record('swap ' + candidate + ' ' + time.strftime('%H%M%S'), value)
+    if restarted.returncode or ready_seconds is None:
+        raise ValueError('controller did not come back after the swap: ' + json.dumps(value)[:4096])
+    note('swapped to ' + after['version'] + ' in ' + format(ready_seconds, '.2f') + 's')
+
+
+def controller_log():
+    for path in ['/var/log/komizo-controller.log', '/var/log/komizo/controller.log']:
+        if Path(path).is_file():
+            return Path(path).read_text(errors='replace')[-4096:]
+    return run(['sh', '-c', 'tail -n 40 /var/log/messages 2>/dev/null'], ok=False).stdout.decode(errors='replace')[-4096:]
+
+
+def restart_after_kill(app, service):
+    """Kill one service's process and wait for Komizo to bring it back by itself."""
+    before = containers(app)[service]
+    if not before.get('running'):
+        raise ValueError('service is not running before the kill: ' + json.dumps(before))
+    began = time.monotonic()
+    os.kill(before['pid'], 9)
+    after = None
+    while time.monotonic() - began < 180:
+        current = containers(app).get(service, {})
+        if current.get('running') and (current.get('pid') != before['pid'] or current.get('id') != before['id']):
+            after = current
+            break
+        time.sleep(.5)
+    answered = None
+    if after is not None:
+        installed = runtime.installed(app)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            try:
+                runtime.fetch(app, installed['release_digest'])
+                answered = time.monotonic() - began
+                break
+            except OSError:
+                time.sleep(.5)
+    value = {'application': app, 'service': service, 'before': before, 'after': after,
+        'answering_seconds': answered, 'restarted': after is not None}
+    record('restart ' + app + ' ' + service + ' ' + time.strftime('%H%M%S'), value)
+    note('automatic restart of ' + app + '/' + service + ': ' + ('yes' if after else 'NO'))
+    if after is None or answered is None:
+        raise ValueError('automatic restart did not bring the service back: ' + json.dumps(value)[:4096])
+
+
+def registry_up(tag):
+    name = 'native-fixture-registry-' + tag
+    runtime.start_registry(name)
+    return name
+
+
+def request(label, client):
+    """Write one owner deploy request for a client outside the guest; the registry stays up."""
+    name = registry_up(re.sub('[^a-z0-9-]', '-', label))
+    document = database_release(label)
+    identity = registry.digest(registry.canonical(document))
+    body = runtime.request(DATABASE, 'deploy', identity, release=document)
+    path = ROOT / ('client-request-' + client + '.json')
+    write(path, registry.canonical(body), 0o644)
+    current = report()
+    current.setdefault('requests', {})[client] = {'label': label, 'release_digest': identity, 'registry': name}
+    write(REPORT, current)
+    note('request ' + label + ' for ' + client + ' -> ' + identity)
+
+
+def settle(client):
+    """After the outside client's deploy: the registry stops, and the new release answers."""
+    selected = report()['requests'][client]
+    fixture_tasks.stop(selected['registry'])
+    installed = runtime.installed(DATABASE)
+    if installed['release_digest'] != selected['release_digest']:
+        raise ValueError('outside client deploy did not install its release')
+    runtime.fetch(DATABASE, installed['release_digest'])
+    value = {'release_digest': installed['release_digest'], 'rows': rows()}
+    record('deployed ' + client + ' ' + time.strftime('%H%M%S'), value)
+    note('client ' + client + ' deployed ' + selected['label'])
+
+
+def backup(tag):
+    """One owner backup of the database application, its export, and its integrity."""
+    installed = runtime.installed(DATABASE)['release_digest']
+    began = time.monotonic()
+    capture = runtime.submit(runtime.request(DATABASE, 'backup', installed))
+    seconds = time.monotonic() - began
+    value = {'tag': tag, 'seconds': seconds, 'receipt': capture, 'diagnostics': runtime.LAST_DIAGNOSTICS[:]}
+    if not capture.get('ok') or capture.get('backup', {}).get('status') != 'ready':
+        record('backup ' + tag, value)
+        raise ValueError('backup failed: ' + json.dumps(capture)[:4096])
+    pair = {}
+    for metadata in capture['backup']['files']:
+        pair[metadata['name']] = fixture_backup.export(DATABASE, installed, capture['operation_id'], metadata)
+    receipt = json.loads(pair['receipt.json'])
+    if receipt['ciphertext_sha256'] != hashlib.sha256(pair['snapshot.cms']).hexdigest():
+        raise ValueError('backup ciphertext lost its receipt binding')
+    exported = ROOT / ('backup-' + tag)
+    exported.mkdir(mode=0o700, exist_ok=True)
+    for name, body in pair.items():
+        write(exported / name, body)
+    value['exported'] = {name: len(body) for name, body in pair.items()}
+    record('backup ' + tag, value)
+    note('backup ' + tag + ' ok in ' + format(seconds, '.1f') + 's')
+
+
+# ----- public UDP behind UFW -----
+
+def udp_release(label):
+    document = fixture_udp.application(revision('udp-' + label))
+    for service in document['workload']['services'].values():
+        service['limits'] = runtime.limits(32, 100, 32)
+    return document
+
+
+def forward_rule(device, address, port):
+    return ('-A ufw-before-forward -i ' + device + ' -p udp -m conntrack --ctstate DNAT --ctorigdst ' + address
+        + ' --ctorigdstport ' + str(port) + ' -j ACCEPT')
+
+
+def place_rule(text, rule):
+    """The original before.rules with the rule inserted before its filter table's COMMIT."""
+    lines = text.splitlines()
+    index = max(i for i, line in enumerate(lines) if line.strip() == 'COMMIT')
+    return '\n'.join(lines[:index] + [MARKER, rule] + lines[index:]) + '\n'
+
+
+def ufw_reload():
+    value = run(['ufw', 'reload'], ok=False, timeout=60)
+    return {'code': value.returncode, 'output': (value.stdout + value.stderr).decode(errors='replace')[-1024:]}
+
+
+def echo(port, seconds=10):
+    payload = secrets.token_hex(8)
+    reply = ask(port=port, payload=payload, seconds=seconds)['reply']
+    return {'payload': payload, 'reply': reply, 'echoed': bool(reply) and reply.endswith(payload)}
+
+
+def ssh_alive():
+    return ask(probe='ssh')['ok']
+
+
+def udp():
+    device, address = fixture_udp.uplink()
+    steps = []
+    def step(name, **values):
+        steps.append({'step': name, 'at': time.time(), **values})
+        record('udp', {'device': device, 'address': address, 'steps': steps})
+        note('udp: ' + name + ' ' + json.dumps(values)[:400])
+    original = BEFORE_RULES.read_text()
+    shutil.copyfile(BEFORE_RULES, ROOT / 'before.rules.original')
+    name = registry_up('udp')
+    value = policy(UDP, cpu=200, memory=64, pids=64)
+    value['udp'] = {'public_addresses': [address], 'ports': [UDP_PORT]}
+    write('/etc/komizo/apps/' + UDP + '.json', value)
+    step('policy check with a UDP grant', check=policy_check())
+    _, deployed = runtime.deploy(udp_release('first'))
+    if not deployed.get('ok') or deployed.get('phase') != 'ready':
+        raise ValueError('UDP release failed: ' + json.dumps(deployed)[:4096])
+    fixture_tasks.stop(name)
+    step('deployed', release_digest=deployed['release_digest'],
+        dnat={' '.join(map(str, key)): value for key, value in fixture_udp.mappings().items()})
+    # 1. UFW's default deny for routed traffic drops the datagram.
+    step('no forward rule', echo=echo(UDP_PORT))
+    # 2. A forward rule written as UFW's documented 'route allow' to the
+    #    public address cannot match: the destination is rewritten before filtering.
+    route = run(['ufw', 'route', 'allow', 'in', 'on', device, 'to', address, 'port', str(UDP_PORT), 'proto', 'udp'], ok=False)
+    step('ufw route allow to the public address', code=route.returncode, echo=echo(UDP_PORT))
+    run(['ufw', '--force', 'delete', 'route', 'allow', 'in', 'on', device, 'to', address, 'port', str(UDP_PORT), 'proto', 'udp'], ok=False)
+    # 3. The working form: a conntrack match on the original destination in before.rules.
+    rule = forward_rule(device, address, UDP_PORT)
+    BEFORE_RULES.write_text(place_rule(original, rule))
+    step('before.rules forward rule', rule=rule, reload=ufw_reload(), echo=echo(UDP_PORT), ssh=ssh_alive(),
+        listing=run(['iptables', '-S', 'ufw-before-forward']).stdout.decode(errors='replace'))
+    # 4. A broken before.rules: ufw reload refuses it. SSH must stay reachable.
+    BEFORE_RULES.write_text(place_rule(original, rule + '\n-A ufw-before-forward -p udp --no-such-option -j ACCEPT'))
+    broken = ufw_reload()
+    step('broken before.rules', reload=broken, ssh=ssh_alive(), echo=echo(UDP_PORT),
+        status=run(['ufw', 'status'], ok=False).stdout.decode(errors='replace')[-1024:],
+        input_policy=run(['iptables', '-S', 'INPUT'], ok=False).stdout.decode(errors='replace')[-1024:])
+    # 5. A valid rule for the wrong port: SSH stays, the datagram is dropped.
+    BEFORE_RULES.write_text(place_rule(original, forward_rule(device, address, UDP_PORT + 1)))
+    step('wrong port rule', reload=ufw_reload(), ssh=ssh_alive(), echo=echo(UDP_PORT))
+    # 6. Back to the working rule; it must also survive a controller restart and a UFW restart.
+    BEFORE_RULES.write_text(place_rule(original, rule))
+    step('working rule again', reload=ufw_reload(), ssh=ssh_alive(), echo=echo(UDP_PORT))
+    restarted = run(['rc-service', 'komizo-controller', 'restart'], ok=False, timeout=120)
+    time.sleep(5)
+    step('after controller restart', code=restarted.returncode, echo=echo(UDP_PORT, 30))
+    restarted = run(['rc-service', 'ufw', 'restart'], ok=False, timeout=120)
+    step('after ufw restart', code=restarted.returncode, echo=echo(UDP_PORT, 30), ssh=ssh_alive(),
+        dnat={' '.join(map(str, key)): value for key, value in fixture_udp.mappings().items()})
+    final = steps
+    required = {'no forward rule': False, 'ufw route allow to the public address': False,
+        'before.rules forward rule': True, 'wrong port rule': False, 'working rule again': True,
+        'after controller restart': True, 'after ufw restart': True}
+    for row in final:
+        if row['step'] in required and row['echo']['echoed'] != required[row['step']]:
+            raise ValueError('UDP step did not behave as expected: ' + json.dumps(row)[:2048])
+        if 'ssh' in row and not row['ssh']:
+            raise ValueError('SSH was lost at UDP step: ' + row['step'])
+
+
+def evidence():
+    """Print every recorded observation for the driver."""
+    value = report()
+    value['snapshot_files'] = {}
+    for name in value.get('snapshots', []):
+        value['snapshot_files'][name] = json.loads((ROOT / ('snapshot-' + name + '.json')).read_bytes())
+    print(json.dumps(value, sort_keys=True))
+
+
+if __name__ == '__main__':
+    stage, arguments = sys.argv[1], sys.argv[2:]
+    {'bootstrap': bootstrap, 'snapshot': snapshot, 'compare': compare, 'swap': swap,
+     'restart-after-kill': restart_after_kill, 'request': request, 'settle': settle, 'backup': backup,
+     'udp': udp, 'evidence': evidence}[stage](*arguments)
