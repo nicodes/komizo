@@ -69,7 +69,7 @@ def source(text):
 
 def policy(app, *, cpu, memory, pids, **fields):
     value = runtime.host_policy(app)
-    value.update(limits=runtime.limits(memory, cpu, pids), **fields)
+    value.update(limits=runtime.limits(memory, cpu, pids), operation_timeout_seconds=240, **fields)
     write('/etc/komizo/apps/' + app + '.json', value)
 
 
@@ -1001,7 +1001,7 @@ def reset(app):
         backup()
 
 
-def cases():
+def cases(kind='failures'):
     print(json.dumps({name: {key: value[key] for key in ['row', 'app', 'end', 'stopped', 'instance']}
         for name, value in CASES.items()}))
 

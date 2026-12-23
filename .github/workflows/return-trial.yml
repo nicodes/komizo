@@ -7,6 +7,7 @@ on:
       - src/deployment/fault.rs
       - src/deployment/job_ends.rs
       - src/deployment/return_*.rs
+      - tests/support/native_host_return_restart_guest.py
       - tests/support/native_host_return.py
       - tests/support/native_host_return_guest.py
   workflow_dispatch:
@@ -27,8 +28,12 @@ concurrency:
 
 jobs:
   trial:
-    name: Return trial
+    name: Return trial (${{ matrix.group }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [failures, stop, reset]
     timeout-minutes: 120
     permissions:
       contents: read
@@ -48,12 +53,13 @@ jobs:
       - name: Fail deployments on a disposable guest
         env:
           TRIAL_ONLY: ${{ inputs.only }}
+          TRIAL_GROUP: ${{ matrix.group }}
         run: mise run trial:return
       - name: Keep the trial evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: return-trial-evidence
+          name: return-trial-evidence-${{ matrix.group }}
           path: |
             .artifacts/native-return/*.json
             .artifacts/native-return/*.log
