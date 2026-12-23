@@ -34,6 +34,8 @@ DATABASE = 'pgbox'
 UDP = 'udpbox'
 SERVICES = ('komizo-controller', 'komizo-proxy', 'komizo-dns', 'komizo-expiry')
 UDP_PORT = fixture_udp.PRODUCTION
+UDP_PREVIEW = 'pr-51'
+UDP_PREVIEW_PORT = fixture_udp.POOL[0]
 # The files whose bytes show what an upgrade or rollback changed on the host.
 WATCHED = ['/var/lib/komizo', '/etc/komizo', '/etc/komizo-proxy', '/etc/init.d', '/etc/apparmor.d',
     '/etc/containers', '/etc/ssh/sshd_config.d', '/etc/ssh/komizo-submit', '/usr/local/libexec', '/usr/local/bin',
@@ -867,12 +869,24 @@ def udp():
     name = registry_up('udp')
     value = policy(UDP, cpu=200, memory=64, pids=64)
     value['udp'] = {'public_addresses': [address], 'ports': [UDP_PORT]}
+    value['previews'] = {'environment': 'preview', 'hostname_suffix': 'preview.localhost', 'max_instances': 1,
+        'max_ttl_seconds': 3600, 'limits': runtime.limits(64, 200, 64),
+        'readiness': [{'url': 'https://{instance}.preview.localhost/', 'status': 200},],
+        'udp': {'public_addresses': [address], 'port_range': fixture_udp.POOL, 'max_ports_per_preview': 1}}
     write('/etc/komizo/apps/' + UDP + '.json', value)
+    with Path('/etc/hosts').open('a') as output:
+        output.write('127.0.0.1 ' + UDP_PREVIEW + '.preview.localhost\n')
     step('policy check with a UDP grant', check=policy_check())
-    _, deployed = runtime.deploy(udp_release('first'))
+    document = udp_release('first')
+    _, deployed = runtime.deploy(document)
     if not deployed.get('ok') or deployed.get('phase') != 'ready':
         raise ValueError('UDP release failed: ' + json.dumps(deployed)[:4096])
+    preview = fixture_udp.projected(document, UDP_PREVIEW)
+    previewed = runtime.submit(runtime.request(UDP, 'deploy', registry.digest(registry.canonical(preview)),
+        instance=UDP_PREVIEW, release=preview, ttl_seconds=3600))
     fixture_tasks.stop(name)
+    if not previewed.get('ok') or previewed.get('phase') != 'ready':
+        raise ValueError('UDP preview failed: ' + json.dumps(previewed)[:4096])
     step('deployed', release_digest=deployed['release_digest'],
         dnat={' '.join(map(str, key)): value for key, value in fixture_udp.mappings().items()})
     # 1. UFW's default deny for routed traffic drops the datagram.
@@ -915,6 +929,10 @@ def udp():
     restarted = run(['rc-service', 'ufw', 'restart'], ok=False, timeout=120)
     step('after ufw restart', code=restarted.returncode, echo=echo(UDP_PORT, 30), ssh=ssh_alive(),
         dnat={' '.join(map(str, key)): value for key, value in fixture_udp.mappings().items()})
+    # 7. The same form for the preview pool, beside the production rule.
+    BEFORE_RULES.write_text(place_rule(original, conntrack_rules(device, address)))
+    step('before.rules preview pool', reload=ufw_reload(), ssh=ssh_alive(), echo=echo(UDP_PORT),
+        preview_echo=echo(UDP_PREVIEW_PORT))
     final = steps
     required = {'no forward rule': False, 'ufw route allow to the public address': False,
         'before.rules forward rule': True, 'recover after broken reload': True, 'wrong port rule': False, 'working rule again': True,
@@ -924,6 +942,80 @@ def udp():
             raise ValueError('UDP step did not behave as expected: ' + json.dumps(row)[:2048])
         if 'ssh' in row and not row['ssh']:
             raise ValueError('SSH was lost at UDP step: ' + row['step'])
+    if not steps[-1]['preview_echo']['echoed']:
+        raise ValueError('the preview port did not echo: ' + json.dumps(steps[-1])[:2048])
+
+
+def conntrack_rules(device, address):
+    low, high = fixture_udp.POOL[0], fixture_udp.POOL[-1]
+    return forward_rule(device, address, UDP_PORT) + '\n' + forward_rule(device, address, str(low) + ':' + str(high))
+
+
+def user_rule(device):
+    # After translation the destination is the container address and the container port.
+    return ['route', 'allow', 'in', 'on', device, 'out', 'on', 'podman+', 'proto', 'udp', 'to', 'any',
+        'port', str(fixture_udp.CONTAINER_PORT), 'comment', 'public UDP to containers']
+
+
+def udp_form(form):
+    """Admit the forwarded datagrams with one form only, then check both ports, a reload and the removal."""
+    device, address = fixture_udp.uplink()
+    original = (ROOT / 'before.rules.original').read_text()
+    rows = []
+    def check(label, **values):
+        rows.append({'step': label, 'ssh': ssh_alive(), 'echo': echo(UDP_PORT, 20),
+            'preview_echo': echo(UDP_PREVIEW_PORT, 20), **values})
+    run(['ufw', '--force', 'delete', *user_rule(device)[:-2]], ok=False)
+    if form == 'user':
+        BEFORE_RULES.write_text(original)
+        reload = ufw_reload()
+        check('neither form', reload=reload)
+        added = run(['ufw', *user_rule(device)], ok=False)
+        check('user rule added', code=added.returncode, output=(added.stdout + added.stderr).decode(errors='replace')[-400:],
+            listing=run(['iptables', '-S', 'ufw-user-forward']).stdout.decode(errors='replace'))
+        check('user rule after reload', reload=ufw_reload())
+    else:
+        BEFORE_RULES.write_text(place_rule(original, conntrack_rules(device, address)))
+        check('conntrack rule installed', reload=ufw_reload(),
+            listing=run(['iptables', '-S', 'ufw-before-forward']).stdout.decode(errors='replace'))
+        check('conntrack rule after reload', reload=ufw_reload())
+    record('udp form ' + form, rows)
+    note('udp form ' + form + ': ' + json.dumps([[r['step'], r['echo']['echoed'], r['preview_echo']['echoed']] for r in rows]))
+    bad = [r for r in rows if not r['ssh'] or (r['step'] != 'neither form') != r['echo']['echoed']
+        or (r['step'] != 'neither form') != r['preview_echo']['echoed']]
+    if bad:
+        raise ValueError('UDP form ' + form + ' did not behave as expected: ' + json.dumps(bad)[:3000])
+
+
+def udp_remove(form):
+    """Take one form away and show that both ports close."""
+    device, _ = fixture_udp.uplink()
+    if form == 'user':
+        removed = run(['ufw', '--force', 'delete', *user_rule(device)[:-2]], ok=False)
+        value = {'code': removed.returncode, 'output': (removed.stdout + removed.stderr).decode(errors='replace')[-400:]}
+    else:
+        BEFORE_RULES.write_text((ROOT / 'before.rules.original').read_text())
+        value = ufw_reload()
+    row = {'step': 'removed ' + form, 'removal': value, 'ssh': ssh_alive(), 'echo': echo(UDP_PORT), 'preview_echo': echo(UDP_PREVIEW_PORT)}
+    record('udp remove ' + form, row)
+    if row['echo']['echoed'] or row['preview_echo']['echoed'] or not row['ssh']:
+        raise ValueError('removing the ' + form + ' form left a port open or lost SSH: ' + json.dumps(row)[:2000])
+
+
+def udp_check(label):
+    """After a reboot: both ports answer through the installed form, and the services are back."""
+    deadline = time.monotonic() + 240
+    row = None
+    while time.monotonic() < deadline:
+        row = {'step': label, 'ssh': ssh_alive(), 'echo': echo(UDP_PORT, 10), 'preview_echo': echo(UDP_PREVIEW_PORT, 10),
+            'ufw': run(['ufw', 'status'], ok=False).stdout.decode(errors='replace')[:200]}
+        if row['echo']['echoed'] and row['preview_echo']['echoed']:
+            break
+        time.sleep(5)
+    record('udp check ' + label, row)
+    note('udp check ' + label + ': ' + json.dumps([row['echo']['echoed'], row['preview_echo']['echoed']]))
+    if not (row['echo']['echoed'] and row['preview_echo']['echoed'] and row['ssh']):
+        raise ValueError('UDP did not come back after ' + label + ': ' + json.dumps(row)[:2000])
 
 
 def evidence():
@@ -946,4 +1038,5 @@ if __name__ == '__main__':
     stage, arguments = sys.argv[1], sys.argv[2:]
     {'bootstrap': bootstrap, 'snapshot': snapshot, 'compare': compare, 'swap': swap,
      'restart-after-kill': restart_after_kill, 'request': request, 'settle': settle, 'backup': backup,
-     'udp': udp, 'evidence': evidence, 'body': body, 'dns-stress': dns_stress}[stage](*arguments)
+     'udp': udp, 'evidence': evidence, 'body': body, 'dns-stress': dns_stress,
+     'udp-form': udp_form, 'udp-remove': udp_remove, 'udp-check': udp_check}[stage](*arguments)
