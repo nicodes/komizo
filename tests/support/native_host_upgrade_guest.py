@@ -120,6 +120,15 @@ def policy(app, *, cpu, memory, pids, backup=None):
     return value
 
 
+def static_policy():
+    value = policy(STATIC, cpu=50, memory=32, pids=16)
+    # Previews of the static application exercise the preview path cheaply.
+    value['previews'] = {'environment': 'preview', 'hostname_suffix': 'preview.localhost', 'max_instances': 1,
+        'max_ttl_seconds': 1800, 'limits': runtime.limits(16, 50, 16),
+        'readiness': [{'url': 'https://{instance}.preview.localhost/', 'status': 200}]}
+    write('/etc/komizo/apps/' + STATIC + '.json', value)
+
+
 def backup_policy():
     program = ROOT / 'capture-pgbox.bundle'
     return {'program': str(program), 'sha256': registry.digest(program.read_bytes()), 'timeout_seconds': 60,
@@ -172,6 +181,59 @@ def database_release(label):
     return document
 
 
+PROBE = 'probebox'
+PROBE_JOB = ('/bin/busybox nslookup db > /data/dns 2>&1; echo $? > /data/dns-code; '
+    '/bin/busybox wget -q -T 5 -O- http://db:8080/ > /data/tcp 2>&1; echo $? > /data/tcp-code; true')
+
+
+def probe(label):
+    """Deploy a small application whose job resolves and reaches another service."""
+    document = runtime.release(PROBE, revision('probe-' + label), dynamic=True, job_command=PROBE_JOB)
+    for value in [*document['workload']['services'].values(), *document['workload']['jobs'].values()]:
+        value['limits'] = runtime.limits(16, 20, 12)
+    _, receipt = runtime.deploy(document, seconds=180)
+    volume = runtime.installed(PROBE)['resources']['volumes']['data']['name']
+    mount = Path(run(['podman', '--remote=false', 'volume', 'inspect', volume, '--format={{.Mountpoint}}']).stdout.decode().strip())
+    def read(name):
+        path = mount / name
+        return path.read_text(errors='replace')[-512:].strip() if path.exists() else None
+    return {'receipt_ok': receipt.get('ok'), 'phase': receipt.get('phase'), 'dns_code': read('dns-code'),
+        'dns': read('dns'), 'tcp_code': read('tcp-code'), 'tcp': read('tcp'), 'blocked': blocked()}
+
+
+def blocked():
+    lines = run(['dmesg'], ok=False).stdout.decode(errors='replace').splitlines()
+    return [line[-400:] for line in lines if 'UFW BLOCK' in line][-20:]
+
+
+def firewall_probe():
+    """Find what container traffic the owner's UFW policy lets through, and what it needs."""
+    policy(PROBE, cpu=60, memory=48, pids=36)
+    attempts = [{'rules': [], **probe('1')}]
+    added = []
+    last = attempts[-1]
+    if last['dns_code'] != '0':
+        added.append(['ufw', 'allow', 'in', 'on', 'podman+', 'to', 'any', 'port', '53', 'proto', 'udp'])
+    if last['tcp_code'] != '0':
+        added.append(['ufw', 'route', 'allow', 'in', 'on', 'podman+', 'out', 'on', 'podman+'])
+    if added:
+        for rule in added:
+            run(rule)
+        attempts.append({'rules': [' '.join(rule) for rule in added], **probe('2')})
+    installed = runtime.installed(PROBE)
+    stopped = runtime.submit(runtime.request(PROBE, 'stop', installed['release_digest']))
+    selection = {logical: volume['id'] for logical, volume in runtime.installed(PROBE)['resources']['volumes'].items()}
+    removed = runtime.submit(runtime.request(PROBE, 'remove', installed['release_digest'], remove_volumes=selection))
+    if removed.get('ok'):
+        Path('/etc/komizo/apps/' + PROBE + '.json').unlink()
+    value = {'attempts': attempts, 'stopped': stopped, 'removed': removed, 'status': run(['ufw', 'status', 'verbose']).stdout.decode(errors='replace')}
+    record('firewall probe', value)
+    note('firewall probe: ' + json.dumps([{k: a[k] for k in ['rules', 'dns_code', 'tcp_code', 'phase']} for a in attempts]))
+    final = attempts[-1]
+    if final['dns_code'] != '0' or final['tcp_code'] != '0':
+        raise ValueError('containers cannot resolve or reach each other behind UFW: ' + json.dumps(value)[:4096])
+
+
 def rows():
     return fixture_postgres.query('SELECT value FROM evidence ORDER BY value').decode().split('\n')
 
@@ -185,17 +247,18 @@ def bootstrap():
     write(directory / 'capacity.json', capacity())
     write(directory / 'proxy.json', {'kind': 'komizo.proxy', 'version': 1, 'trusted_proxies': []})
     write(directory / 'preview-tls.json', {'kind': 'komizo.preview-tls', 'version': 1,
-        'domains': [{'registered_domain': 'preview.localhost', 'max_new_names_per_seven_days': 10}]})
+        'domains': [{'registered_domain': 'example.net', 'max_new_names_per_seven_days': 10}]})
     run([BINARY, 'install', '--authorized-keys', str(ROOT / 'submission.pub')], timeout=240)
     observed['install_seconds'] = time.monotonic() - started
     with Path('/etc/hosts').open('a') as output:
-        output.write('127.0.0.1 ' + DATABASE + '.localhost ' + UDP + '.localhost\n')
+        output.write('127.0.0.1 ' + DATABASE + '.localhost ' + UDP + '.localhost ' + PROBE + '.localhost\n')
     runtime.setup_registry()
-    policy(STATIC, cpu=50, memory=32, pids=16)
+    static_policy()
     database_policy()
     _, static = runtime.deploy(runtime.release(STATIC, revision('static-1')))
     if not static.get('ok') or static.get('phase') != 'ready':
         raise ValueError('static release failed: ' + json.dumps(static))
+    firewall_probe()
     _, database = runtime.deploy(database_release('first'), seconds=240)
     if not database.get('ok') or database.get('phase') != 'ready':
         fixture_postgres.diagnostic()
@@ -437,6 +500,47 @@ def request(label, client):
     note('request ' + label + ' for ' + client + ' -> ' + identity)
 
 
+def preview_release(instance, label):
+    document = runtime.release(STATIC, revision('preview-' + label))
+    hostname = instance + '.preview.localhost'
+    for route in document['workload']['routes']:
+        route['host'] = hostname
+    for check in document['workload']['readiness']:
+        check['url'] = 'https://' + hostname + '/'
+    return document
+
+
+def body(kind, client, argument=''):
+    """One owner request for the delivery actions' own submission code outside the guest."""
+    saved = ROOT / ('actions-state-' + client + '.json')
+    state = json.loads(saved.read_bytes()) if saved.exists() else {}
+    if kind == 'inspect':
+        value = runtime.request(DATABASE, 'inspect')
+    elif kind == 'backup':
+        value = runtime.request(DATABASE, 'backup', runtime.installed(DATABASE)['release_digest'])
+    elif kind == 'preview':
+        name = registry_up('preview-' + argument)
+        document = preview_release(argument, client + '-' + argument)
+        identity = registry.digest(registry.canonical(document))
+        value = runtime.request(STATIC, 'deploy', identity, instance=argument, release=document, ttl_seconds=600)
+        state['preview'] = {'instance': argument, 'release_digest': identity, 'registry': name}
+        with Path('/etc/hosts').open('a') as output:
+            output.write('127.0.0.1 ' + argument + '.preview.localhost\n')
+    elif kind == 'preview-remove':
+        preview = state['preview']
+        fixture_tasks.stop(preview['registry'])
+        value = runtime.request(STATIC, 'remove', preview['release_digest'], instance=preview['instance'])
+    elif kind == 'replay':
+        value = state['replay']
+    else:
+        raise ValueError('unknown actions request ' + kind)
+    if kind == 'backup':
+        state['replay'] = value
+    write(saved, state)
+    write(ROOT / ('actions-request-' + client + '.json'), registry.canonical(value), 0o644)
+    note('actions request ' + kind + ' for ' + client)
+
+
 def settle(client):
     """After the outside client's deploy: the registry stops, and the new release answers."""
     selected = report()['requests'][client]
@@ -575,6 +679,13 @@ def udp():
 def evidence():
     """Print every recorded observation for the driver."""
     value = report()
+    value['host'] = {'ufw': run(['ufw', 'status', 'verbose'], ok=False).stdout.decode(errors='replace'),
+        'blocked': blocked(), 'containers': run(['podman', '--remote=false', 'ps', '--all', '--format',
+            '{{.Names}} {{.Status}}'], ok=False).stdout.decode(errors='replace')[-4096:], 'failures': {}}
+    for path in sorted(Path('/var/lib/komizo/journal').glob('*/failure.json'))[-16:]:
+        value['host']['failures'][path.parent.name] = json.loads(path.read_bytes())
+    for path in sorted(Path('/var/lib/komizo/journal').glob('*/*-diagnostic.json'))[-8:]:
+        value['host']['failures'][path.parent.name + ' ' + path.name] = json.loads(path.read_bytes())
     value['snapshot_files'] = {}
     for name in value.get('snapshots', []):
         value['snapshot_files'][name] = json.loads((ROOT / ('snapshot-' + name + '.json')).read_bytes())
@@ -585,4 +696,4 @@ if __name__ == '__main__':
     stage, arguments = sys.argv[1], sys.argv[2:]
     {'bootstrap': bootstrap, 'snapshot': snapshot, 'compare': compare, 'swap': swap,
      'restart-after-kill': restart_after_kill, 'request': request, 'settle': settle, 'backup': backup,
-     'udp': udp, 'evidence': evidence}[stage](*arguments)
+     'udp': udp, 'evidence': evidence, 'body': body}[stage](*arguments)

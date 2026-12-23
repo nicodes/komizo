@@ -145,6 +145,53 @@ class Poller:
         return value
 
 
+# Runs one tag's delivery-action submission code, unchanged, against the guest.
+ACTIONS_RUNNER = """
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import submission
+body = json.loads(Path(sys.argv[3]).read_bytes())
+try:
+    result = submission.submit(sys.argv[2], body, timeout=900)
+    print(json.dumps({'ok': True, 'receipt': result, 'diagnostic': getattr(result, 'diagnostic', None),
+        'failure': submission.failure(result) if hasattr(submission, 'failure') else None}))
+except Exception as error:
+    print(json.dumps({'ok': False, 'error': type(error).__name__ + ': ' + str(error)[:2048]}))
+"""
+
+
+class Actions:
+    """The delivery actions' submission scripts of one release, over a root SSH configuration."""
+    def __init__(self, guest, directory, tag, ssh_port):
+        self.tag = tag
+        self.root = directory / ('actions-' + tag)
+        self.root.mkdir()
+        archive = subprocess.run(['git', '-C', str(ROOT), 'archive', tag, 'actions/scripts'], check=True,
+            capture_output=True, timeout=60).stdout
+        subprocess.run(['tar', '-x', '-C', str(self.root)], input=archive, check=True, timeout=60)
+        self.config = self.root / 'ssh_config'
+        known = guest.directory / 'known_hosts'
+        self.config.write_text('Host deploy-target\n  HostName 127.0.0.1\n  Port ' + str(ssh_port) + '\n  User root\n'
+            '  IdentityFile ' + str(guest.key) + '\n  IdentitiesOnly yes\n  IdentityAgent none\n'
+            '  UserKnownHostsFile ' + str(known) + '\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n')
+        self.config.chmod(0o600)
+        self.runner = self.root / 'runner.py'
+        self.runner.write_text(ACTIONS_RUNNER)
+
+    def __call__(self, body):
+        began = time.monotonic()
+        result = subprocess.run([sys.executable, '-I', '-B', str(self.runner), str(self.root / 'actions/scripts'),
+            str(self.config), str(body)], capture_output=True, timeout=1000)
+        try:
+            value = json.loads(result.stdout)
+        except ValueError:
+            value = {'ok': False, 'error': 'runner: ' + result.stderr.decode(errors='replace')[-2048:]}
+        value['seconds'] = round(time.monotonic() - began, 2)
+        value['stderr'] = result.stderr.decode(errors='replace')[-2048:]
+        return value
+
+
 def outside(port, ca):
     rows = [Poller(port, ca).fetch(host) for host in HOSTS]
     if not all(row['ok'] for row in rows):
@@ -334,6 +381,39 @@ def main():
                     check('deploy_' + label + '_client_' + client.tag, passed, fatal=False, result=value.get('result'))
                     if passed:
                         stage('settle', client.tag, check_name='settle_' + label + '_client_' + client.tag)
+                actions = {tag: Actions(guest, directory, tag, ssh_port) for tag in [args.old_client, args.new]}
+                previews = iter(range(21, 99))
+                def actions_pair(tag, phase):
+                    """Deploy, inspect, back up, be refused and preview through one release's delivery actions."""
+                    client = 'actions-' + tag
+                    submit = actions[tag]
+                    results = {}
+                    def send(kind, path):
+                        local = directory / ('body-' + client + '.json')
+                        guest.fetch(path, local)
+                        value = submit(local)
+                        local.unlink()
+                        results[kind] = value
+                        return value
+                    label = phase + '-' + tag.replace('.', '-')
+                    stage('request', label, client)
+                    deployed = send('deploy', '/root/native-host/client-request-' + client + '.json')
+                    passed = deployed['ok'] and deployed['receipt'].get('ok') is True
+                    if passed:
+                        stage('settle', client, check_name='settle_actions_' + label)
+                    for kind in ['inspect', 'backup', 'replay']:
+                        stage('body', kind, client)
+                        send(kind, '/root/native-host/actions-request-' + client + '.json')
+                    instance = 'pr-' + str(next(previews))
+                    stage('body', 'preview', client, instance)
+                    send('preview', '/root/native-host/actions-request-' + client + '.json')
+                    stage('body', 'preview-remove', client)
+                    send('preview-remove', '/root/native-host/actions-request-' + client + '.json')
+                    expected = {'deploy': True, 'inspect': True, 'backup': True, 'replay': False, 'preview': True, 'preview-remove': True}
+                    outcome = {kind: results[kind]['ok'] and (kind == 'inspect' or results[kind]['receipt'].get('ok') is True)
+                               for kind in expected}
+                    evidence.setdefault('actions', {}).setdefault(phase, {})[tag] = results
+                    check('actions_' + tag + '_against_' + phase, outcome == expected, fatal=False, outcome=outcome)
                 def swap(tag, name):
                     with Poller(https_port, ca) as poller:
                         time.sleep(3)
@@ -351,7 +431,11 @@ def main():
                     stage('backup', name, check_name='backup_' + name)
                     deploy_with(old, label + '-old-client')
                     deploy_with(new, label + '-new-client')
+                    for tag in actions:
+                        actions_pair(tag, name)
                     check('answers_from_outside_after_deploys_' + name, True, rows=outside(https_port, ca))
+                for tag in actions:
+                    actions_pair(tag, 'installed-' + args.old)
                 stage('snapshot', 'installed-' + args.old)
                 projections('installed-' + args.old)
                 # 2. Upgrade in place while the applications run.

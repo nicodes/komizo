@@ -39,6 +39,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          # The trial reads the delivery actions of older release tags.
+          fetch-depth: 0
           persist-credentials: false
       - uses: ./.akros
       - uses: ./.github/actions/host-tools
