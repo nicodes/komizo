@@ -803,7 +803,14 @@ impl Coordinator {
         request.release = None;
         request.release_proof = None;
         request.proof.clear();
-        let returns = ["deploy", "start"].contains(&request.action.as_str());
+        // Effects may still run for a bounded time after the deadline: a
+        // failed deployment may start the previous release again, and a failed
+        // backup may prove that it left nothing behind.
+        let grace = match request.action.as_str() {
+            "deploy" | "start" => super::return_record::GRACE,
+            "backup" => super::native::CLEANUP_GRACE,
+            _ => Duration::ZERO,
+        } + Duration::from_secs(30);
         let (response, receiver) = mpsc::sync_channel(1);
         let queued = self
             .sender
@@ -825,12 +832,6 @@ impl Coordinator {
             return frame(serde_json::to_value(operation)?);
         }
         let store = self.store.clone();
-        // A failed deployment may still start the previous release again.
-        let grace = if returns {
-            super::return_record::GRACE
-        } else {
-            Duration::ZERO
-        } + Duration::from_secs(30);
         Ok(Box::new(move |stream| {
             let operation = receiver
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()) + grace)

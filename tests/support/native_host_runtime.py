@@ -1043,6 +1043,9 @@ def prepare():
     write(ROOT/'report.json',report)
     fixture_backup.failed_task_evidence(report)
     write(ROOT/'report.json',report)
+    import fixture_backup_limit
+    fixture_backup_limit.check(report)
+    write(ROOT/'report.json',report)
     fixture_preview.expire(report,source_candidate=source_candidate)
     write(ROOT/'report.json',report)
     import fixture_idle

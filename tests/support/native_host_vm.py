@@ -971,6 +971,7 @@ def main():
                 guest.copy(ROOT / 'tests/support/native_host_preview.py', '/root/native-host/fixture_preview.py')
                 guest.copy(ROOT / 'tests/support/native_host_udp.py', '/root/native-host/fixture_udp.py')
                 guest.copy(ROOT / 'tests/support/native_host_idle.py', '/root/native-host/fixture_idle.py')
+                guest.copy(ROOT / 'tests/support/native_host_backup_limit.py', '/root/native-host/fixture_backup_limit.py')
                 guest.copy(ROOT / 'tests/support/native_host_performance.py','/root/native-host/fixture_performance.py')
                 guest.copy(FIXTURES / 'baseline.json', '/root/native-host/baseline.json')
                 print('Running native bootstrap and authority boundaries',flush=True)

@@ -1,7 +1,8 @@
 //! Whether a failed standalone backup provably left nothing behind.
 //!
 //! A standalone backup that fails in its task ends as `failed` only when
-//! every fact below is proven, in order, before the job deadline. Anything
+//! every fact below is proven, in order, before the deadline of the proof,
+//! which is a short time after the job deadline. Anything
 //! unproven keeps today's outcome: the operation awaits owner reconciliation.
 //! The host gathers the facts; tests drive the same decision over fakes.
 use anyhow::Result;
@@ -12,10 +13,12 @@ pub(super) enum Stopped {
     /// The task runner reported the program's unsuccessful exit, and the
     /// task's own cleanup handshake was attempted.
     ProgramFailed,
+    /// The host stopped the program at its time limit and killed its group.
+    TimeLimit,
     /// The task completed and its export was refused before any record of
     /// it was saved.
     ExportRefused,
-    /// Anything else: setup, watchdog, deadline or recording failures.
+    /// Anything else: setup, watchdog or recording failures.
     Other,
 }
 
@@ -68,7 +71,7 @@ pub(super) enum Verdict {
 /// The facts a settlement relies on. Each method either proves its fact or
 /// fails; an error is never a reason to skip a proof.
 pub(super) trait Facts {
-    /// The job deadline has passed.
+    /// The deadline of the proof has passed.
     fn expired(&self) -> bool;
     fn pointer_unchanged(&mut self) -> Result<bool>;
     fn installed_unchanged(&mut self) -> Result<bool>;
@@ -231,7 +234,11 @@ mod tests {
 
     #[test]
     fn a_clean_task_failure_settles_and_removes_its_export_last() {
-        for stopped in [Stopped::ProgramFailed, Stopped::ExportRefused] {
+        for stopped in [
+            Stopped::ProgramFailed,
+            Stopped::TimeLimit,
+            Stopped::ExportRefused,
+        ] {
             let mut fake = Fake::default();
             assert_eq!(decide(&mut fake, stopped, false), Verdict::Settled);
             assert_eq!(
