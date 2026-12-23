@@ -93,7 +93,7 @@ run = """python3 -I -B tests/support/native_host_return.py \
   --binary "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/komizo-box" \
   --proxy-binary .artifacts/native-proxy/caddy_Linux_x86_64 \
   --proxy-receipt .artifacts/native-proxy/caddy_Linux_x86_64.json \
-  --only "${TRIAL_ONLY:-}" """
+  --group "${TRIAL_GROUP:-failures}" --only "${TRIAL_ONLY:-}" """
 
 [tasks."test:security"]
 description = "Scan source, and fail for new advisories about the Rust dependencies"
