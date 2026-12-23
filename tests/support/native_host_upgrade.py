@@ -241,7 +241,7 @@ def main():
             """One guest stage. A named check records its failure and lets the trial go on."""
             began = time.monotonic()
             try:
-                guest.converse('cd /root/native-host && python3 -I -B upgrade.py ' + ' '.join(words), answer, timeout=timeout)
+                guest.converse('cd /root/native-host && python3 -B upgrade.py ' + ' '.join(words), answer, timeout=timeout)
             except (ValueError, OSError, subprocess.SubprocessError) as error:
                 step('guest ' + ' '.join(words) + ' FAILED', seconds=round(time.monotonic() - began, 2), error=str(error)[:2048])
                 if check_name is None:
@@ -382,7 +382,7 @@ def main():
                 evidence['ok'] = not failed
             finally:
                 try:
-                    body = guest.command('cd /root/native-host && python3 -I -B upgrade.py evidence', timeout=60, capture_output=True, check=False).stdout
+                    body = guest.command('cd /root/native-host && python3 -B upgrade.py evidence', timeout=60, capture_output=True, check=False).stdout
                     (args.output / 'guest-report.json').write_bytes(body)
                     logs = guest.command('tail -c 262144 /var/log/messages; ls -la /var/log', timeout=30, capture_output=True, check=False).stdout
                     (args.output / 'guest-messages.log').write_bytes(logs)
