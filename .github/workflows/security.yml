@@ -24,6 +24,8 @@ jobs:
           persist-credentials: false
       - uses: ./.akros
       - run: mise run test:security
+      - if: always()
+        run: mise run trivy
       - name: Report security check failure
         if: failure()
         env:
