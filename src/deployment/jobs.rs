@@ -1207,11 +1207,11 @@ fn finish_abandonment(store: &Store, runtime: &impl Runtime, receipt: &Receipt) 
     // controller dies. Finish metadata only; absence without that
     // exact proof never establishes that an uncertain job was unused.
     let proof = crate::strict::value(
-        &store::read_protected(&abandonment_path(store, &receipt), 64 << 10)?,
+        &store::read_protected(&abandonment_path(store, receipt), 64 << 10)?,
         64 << 10,
     )?;
     ensure!(
-        canonical(&proof["receipt"])? == canonical(&serde_json::to_value(&receipt)?)?,
+        canonical(&proof["receipt"])? == canonical(&serde_json::to_value(receipt)?)?,
         "never-started original receipt changed before finalization"
     );
     let mut abandoned = receipt.clone();
@@ -1223,7 +1223,7 @@ fn finish_abandonment(store: &Store, runtime: &impl Runtime, receipt: &Receipt) 
             && !runtime.exists("container", &receipt.container_id)?,
         "never-started removal proof still has a native identity"
     );
-    runtime.retire_empty_group(&job_group(&receipt)?, cleanup_deadline())?;
+    runtime.retire_empty_group(&job_group(receipt)?, cleanup_deadline())?;
     save(store, &abandoned)?;
     Ok(abandoned)
 }
