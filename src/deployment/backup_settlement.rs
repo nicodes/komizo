@@ -91,6 +91,8 @@ pub(super) trait Facts {
     /// Remove only partial `snapshot.cms` and `receipt.json` and the then
     /// empty export directory.
     fn remove_export(&mut self) -> Result<()>;
+    /// Why a proof could not be made, for the record of the failure.
+    fn refused(&mut self, _cause: &anyhow::Error) {}
 }
 
 /// The proofs after the origin, in the order they are evaluated.
@@ -143,6 +145,9 @@ pub(super) fn decide(facts: &mut impl Facts, stopped: Stopped, backup_saved: boo
             Proof::Export => facts.remove_export().map(|()| true),
             Proof::Origin => Ok(false),
         };
+        if let Err(cause) = &held {
+            facts.refused(cause);
+        }
         if !matches!(held, Ok(true)) {
             return blocked(proof);
         }
