@@ -30,7 +30,7 @@ import fixture_postgres
 REPORT = ROOT / 'return-report.json'
 STATE = Path('/var/lib/komizo')
 FAULTS = Path('/run/komizo-fault')
-STATIC, PLAIN, DATABASE, FRESH = 'staticbox', 'plainbox', 'pgbox', 'freshbox'
+STATIC, PLAIN, DATABASE, FRESH, LAST = 'staticbox', 'plainbox', 'pgbox', 'freshbox', 'lastbox'
 PREVIEW = 'pr-61'
 CADDY = Path('/usr/local/bin/caddy')
 FILLER = Path('/var/lib/komizo-return-filler')
@@ -86,7 +86,8 @@ def member_login():
 def policies():
     policy(STATIC, cpu=50, memory=32, pids=16)
     policy(PLAIN, cpu=250, memory=96, pids=96, previews=previews())
-    policy(FRESH, cpu=250, memory=96, pids=96)
+    for app in [FRESH, LAST]:
+        policy(app, cpu=250, memory=96, pids=96)
     program = ROOT / 'capture-pgbox.bundle'
     owner, member = Path('/etc/komizo/pgbox-owner.env'), Path('/etc/komizo/pgbox-member.env')
     write(owner, ('PGUSER=fixture\nPGPASSWORD=' + secrets.token_hex(24) + '\n').encode())
@@ -170,7 +171,7 @@ def database(name, *, contract='1', migrate='', after='', shared=(), timeout=45)
     document['stateful_contract'] = {'version': 1, 'source_revision': identity['revision'],
         'schema': {'minimum': 1, 'maximum': 1, 'write': 1}, 'data_revision': 'data-' + contract,
         'credential_revision': 'login-1', 'migrations': [{'identity': 'evidence', 'sha256': '1' * 64}],
-        'recovery_action': 'image_rollback'}
+        'recovery_action': 'forward_only'}
     workload = document['workload']
     workload['volumes'] = {'postgres-data': {}}
     command = ('if [ ! -e "$PGDATA/PG_VERSION" ]; then printf %s "$PGPASSWORD" > /tmp/owner-password; '
@@ -195,8 +196,8 @@ def database(name, *, contract='1', migrate='', after='', shared=(), timeout=45)
         + MEMBER + migrate)
     workload['jobs'] = {'initialize': {**base, 'limits': runtime.limits(32, 100, 32), 'timeout_seconds': timeout,
         'environment_files': ['postgres-owner', 'member-login'], 'needs': {'postgres': 'healthy'},
-        'command': ['sh', '-ec', "psql -h postgres -U fixture -d postgres --no-psqlrc --set=ON_ERROR_STOP=1 "
-            "--set=member=\"$MEMBER_PASSWORD\" <<'SQL'\n" + sql + "\nSQL\n" + after]}}
+        'command': ['sh', '-ec', 'printf %s "$1" | psql -h postgres -U fixture -d postgres --no-psqlrc '
+            '--set=ON_ERROR_STOP=1 --set=member="$MEMBER_PASSWORD"; ' + after, 'initialize', sql]}}
     workload['services']['api'].update(needs={'member': 'healthy'}, limits=runtime.limits(32, 100, 32))
     return document
 
@@ -211,7 +212,8 @@ def sidecar(document):
     return document
 
 
-GOOD = {STATIC: static, PLAIN: plain, DATABASE: database, FRESH: lambda name: plain(name, app=FRESH)}
+GOOD = {STATIC: static, PLAIN: plain, DATABASE: database, FRESH: lambda name: plain(name, app=FRESH),
+    LAST: lambda name: plain(name, app=LAST)}
 
 
 # ----- requests and observations -----
@@ -352,7 +354,7 @@ def base(app, stopped=''):
 
 
 def document_label(document):
-    return document['workload']['jobs']['initialize']['command'][2].split("VALUES ('", 1)[1].split("'", 1)[0]
+    return document['workload']['jobs']['initialize']['command'][4].split("VALUES ('", 1)[1].split("'", 1)[0]
 
 
 # ----- failures that a fault point cannot cause -----
@@ -412,7 +414,7 @@ def fill_disk():
 # ----- cases -----
 
 def case(row, app, how, end, build, *, faults=(), reason=None, seconds=180, act=None, watch=None, clean=None,
-         stopped=False, instance='production', request=None):
+         stopped=False, instance='production', final=False):
     return locals()
 
 
@@ -455,7 +457,6 @@ CASES = {
         lambda n: database(n, after='sleep 60', timeout=12), reason='job_uncertain'),
     'pg-job-fails': case('10', DATABASE, 'the job writes a row and then exits with 7', HELD,
         lambda n: database(n, after='exit 7'), reason='job_failed'),
-    'plain-job-fails': case('10', PLAIN, 'the job exits with 7', HELD, lambda n: plain(n, command='exit 7'), reason='job_failed'),
     'pg-after-job': case('11', DATABASE, 'the job passed, then the public service is unhealthy; equal data contracts', RETURNED,
         lambda n: unhealthy(database(n))),
     'pg-after-job-contract': case('11', DATABASE, 'the same with a different data contract', HELD,
@@ -494,8 +495,6 @@ CASES = {
         lambda n: unhealthy(database(n)), reason='return_failed', watch='rotate'),
     # Other starting points.
     'fresh-unhealthy': case('20', FRESH, 'the first release is unhealthy; no job, no data', 'nothing', lambda n: unhealthy(plain(n, app=FRESH))),
-    'fresh-job-fails': case('20', FRESH, 'the job of the first release exits with 7', HELD,
-        lambda n: plain(n, app=FRESH, command='exit 7'), reason='job_failed'),
     'plain-stopped': case('21', PLAIN, 'the owner stopped the instance; the record of the new release fails', 'stopped', plain,
         faults=['release-prepared-recorded fail'], stopped=True),
     'pg-start-stop': case('22', DATABASE, 'the start of a prepared release fails after the stop of the old one', 'prepared', database,
@@ -506,6 +505,12 @@ CASES = {
         lambda n: unhealthy(database(n, contract='2')), reason='data_may_have_changed', stopped=True),
     'preview-unhealthy': case('11', PLAIN, 'a new release of a preview is unhealthy', RETURNED,
         lambda n: preview(n, unhealthy), instance=PREVIEW),
+    # Without a data contract no owner evidence exists for a failed job, so
+    # today nothing repairs these two. They are the last ones of their application.
+    'plain-job-fails': case('10', PLAIN, 'the job exits with 7', HELD, lambda n: plain(n, command='exit 7'),
+        reason='job_failed', final=True),
+    'last-job-fails': case('20', LAST, 'the job of the first release exits with 7', HELD,
+        lambda n: plain(n, app=LAST, command='exit 7'), reason='job_failed', final=True),
     'pg-disk-full': case('18', DATABASE, 'the disk is full while the job runs', 'interrupted',
         lambda n: database(n, after='sleep 12'), watch='disk'),
 }
@@ -765,6 +770,11 @@ def after(name):
         if not started.get('ok'):
             raise ValueError('the prepared release does not start: ' + json.dumps(started))
         backup()
+    elif selected['final']:
+        refused = deploy(selected['build'](label('good')))
+        if refused.get('kind') != 'komizo.error':
+            raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
+        facts['owner'] = 'the next deployment is refused'
     elif end in {HELD, 'interrupted'}:
         facts['owner'] = owner(app, value)
     if app == DATABASE:
@@ -813,7 +823,7 @@ def owner(app, value):
         raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
     operation = value['result'].get('operation_id') or value['interrupted']
     step('stop', action(app, 'stop'))
-    step('recover', action(app, 'recover', operation=operation))
+    step('recover', action(app, 'recover', operation=operation, **recovery_evidence(app, operation, value)))
     result = step('deploy', deploy(GOOD[app](label('good'))))
     if result['phase'] == 'prepared_stopped':
         step('start', action(app, 'start', result['release_digest'], timeout_seconds=240))
@@ -821,6 +831,22 @@ def owner(app, value):
     if app == DATABASE:
         backup()
     return steps
+
+
+def recovery_evidence(app, operation, value):
+    """A failed or uncertain job needs an owner who says that the data is good."""
+    record = installed(app)
+    reason = (value['return'] or {}).get('reason') or 'job'
+    if not reason.startswith('job') or record['operation_id'] != operation:
+        return {}
+    contract = json.loads((STATE / 'releases' / (record['release_digest'][7:] + '.json')).read_bytes())['stateful_contract']
+    body = registry.canonical({'kind': 'komizo.recovery-evidence', 'version': 1, 'application': app, 'instance': 'production',
+        'operation_id': operation, 'release_digest': record['release_digest'], 'action': 'forward', 'schema_version': 1,
+        'data_revision': contract['data_revision'], 'credential_revision': contract['credential_revision'],
+        'created_at': int(time.time())})
+    (STATE / 'recovery-evidence').mkdir(mode=0o700, exist_ok=True)
+    write(STATE / 'recovery-evidence' / (operation + '.json'), body)
+    return {'recovery_evidence': registry.digest(body)}
 
 
 def interrupted(name):
@@ -852,7 +878,7 @@ def bootstrap():
         'domains': [{'registered_domain': 'example.net', 'max_new_names_per_seven_days': 10}]})
     run([BINARY, 'install', '--authorized-keys', str(ROOT / 'submission.pub')], timeout=240)
     with Path('/etc/hosts').open('a') as output:
-        output.write('127.0.0.1 ' + ' '.join([PLAIN + '.localhost', DATABASE + '.localhost', FRESH + '.localhost',
+        output.write('127.0.0.1 ' + ' '.join([PLAIN + '.localhost', DATABASE + '.localhost', FRESH + '.localhost', LAST + '.localhost',
             PREVIEW + '.preview.localhost']) + '\n')
     runtime.setup_registry()
     fixture_tasks.stop('native-fixture-registry')

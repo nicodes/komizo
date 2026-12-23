@@ -200,13 +200,12 @@ pub fn never_ran(store: &Store, installed: &Installed) -> Result<bool> {
     if installed.desired_running || installed.removed {
         return Ok(false);
     }
-    let operation = store.operation(&installed.operation_id)?;
-    Ok(operation.phase == "failed"
-        && read(store, &installed.operation_id)?.is_some_and(|record| {
-            record.goal == Goal::Nothing
-                && record.state == State::Returned
-                && record.release_digest == installed.release_digest
-        }))
+    let first = read(store, &installed.operation_id)?.is_some_and(|record| {
+        record.goal == Goal::Nothing
+            && record.state == State::Returned
+            && record.release_digest == installed.release_digest
+    });
+    Ok(first && store.operation(&installed.operation_id)?.phase == "failed")
 }
 
 /// Move the finished creation and removal intents of an operation out of the

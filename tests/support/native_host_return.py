@@ -37,7 +37,7 @@ GUEST_FILES = {
     'native_host_registry.py': 'fixture_registry.py', 'native_host_postgres.py': 'fixture_postgres.py',
 }
 HOSTS = {'staticbox': 'staticbox.localhost', 'plainbox': 'plainbox.localhost', 'pgbox': 'pgbox.localhost',
-    'freshbox': 'freshbox.localhost', 'preview': 'pr-61.preview.localhost'}
+    'freshbox': 'freshbox.localhost', 'lastbox': 'lastbox.localhost', 'preview': 'pr-61.preview.localhost'}
 
 
 def log(message):
