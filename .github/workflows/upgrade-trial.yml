@@ -50,7 +50,7 @@ jobs:
           TRIAL_FROM: ${{ inputs.from || 'v0.6.13' }}
           TRIAL_TO: ${{ inputs.to || 'v0.9.0' }}
           TRIAL_OLD_CLIENT: ${{ inputs.old_client || 'v0.8.3' }}
-        run: mise run test:upgrade
+        run: mise run trial:upgrade
       - name: Keep the trial evidence
         if: always()
         uses: actions/upload-artifact@v7

@@ -416,8 +416,51 @@ def listener_ready(pid):
     return probe.get('kind') == 'komizo.instance'
 
 
-def swap(candidate, expect='ready'):
-    """Install the selected executable and restart the controller together, as the README says."""
+def restart_service(name, timeout=90):
+    """Restart one OpenRC service; a supervisor that gave up is stopped and zapped first."""
+    began = time.monotonic()
+    try:
+        result = run(['rc-service', name, 'restart'], ok=False, timeout=timeout)
+        code, output = result.returncode, (result.stdout + result.stderr).decode(errors='replace')[-1024:]
+    except subprocess.TimeoutExpired:
+        code, output = 'timeout', ''
+    if code != 0:
+        run(['rc-service', name, 'stop'], ok=False, timeout=60)
+        run(['rc-service', name, 'zap'], ok=False, timeout=30)
+        try:
+            result = run(['rc-service', name, 'start'], ok=False, timeout=timeout)
+            output += '\nafter zap: ' + (result.stdout + result.stderr).decode(errors='replace')[-1024:]
+            code = 'recovered' if result.returncode == 0 else result.returncode
+        except subprocess.TimeoutExpired:
+            code = 'timeout after zap'
+    return {'service': name, 'code': code, 'output': output, 'seconds': time.monotonic() - began}
+
+
+def wait_controller(old, began, seconds):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            current = service_pid('komizo-controller')
+            if current != old and listener_ready(current):
+                return time.monotonic() - began
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        time.sleep(.2)
+    return None
+
+
+def dns_guard_output():
+    result = run([str(BINARY), 'dns-guard'], ok=False, timeout=30)
+    return {'code': result.returncode, 'output': (result.stdout + result.stderr).decode(errors='replace')[-1024:]}
+
+
+def swap(candidate, order='readme'):
+    """Install the selected executable and restart services in the chosen order.
+
+    readme: restart only the controller, as the README says; if it does not come
+    back, record why, then restart DNS and the controller. dns-first: restart DNS,
+    then the controller. refused: the controller is expected to refuse its state.
+    """
     source_path = ROOT / candidate
     digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
     before = {'version': version(), 'services': services()}
@@ -430,34 +473,38 @@ def swap(candidate, expect='ready'):
     staged.chmod(0o755)
     began = time.monotonic()
     os.replace(staged, BINARY)
-    restarted = run(['rc-service', 'komizo-controller', 'restart'], ok=False, timeout=120)
-    restart_seconds = time.monotonic() - began
-    ready_seconds = None
-    deadline = time.monotonic() + 120
-    while time.monotonic() < deadline:
-        try:
-            current = service_pid('komizo-controller')
-            if current != old and listener_ready(current):
-                ready_seconds = time.monotonic() - began
-                break
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
-        time.sleep(.2)
-    after = {'version': version(), 'services': services()}
-    value = {'candidate': candidate, 'sha256': digest, 'before': before, 'after': after,
-        'restart_code': restarted.returncode, 'restart_output': (restarted.stdout + restarted.stderr).decode(errors='replace')[-2048:],
-        'restart_seconds': restart_seconds, 'controller_ready_seconds': ready_seconds,
-        'log': controller_log()}
+    steps = []
+    if order == 'dns-first':
+        steps.append(restart_service('komizo-dns'))
+    steps.append(restart_service('komizo-controller', timeout=60 if order != 'dns-first' else 90))
+    ready_seconds = wait_controller(old, began, 30 if order != 'dns-first' else 120)
+    value = {'candidate': candidate, 'order': order, 'sha256': digest, 'before': before}
+    if ready_seconds is None:
+        value['readme_refusal'] = {'dns_guard': dns_guard_output(), 'log': controller_log()}
+        value['readme_ready'] = False
+        if order == 'readme':
+            steps.append(restart_service('komizo-dns'))
+            steps.append(restart_service('komizo-controller'))
+            ready_seconds = wait_controller(old, began, 120)
+    elif order == 'readme':
+        value['readme_ready'] = True
+        # Every service then runs the installed executable, the DNS runner included.
+        steps.append(restart_service('komizo-dns'))
+    value.update({'after': {'version': version(), 'services': services()}, 'steps': steps,
+        'controller_ready_seconds': ready_seconds, 'total_seconds': time.monotonic() - began,
+        'dns_guard_after': dns_guard_output(), 'log': controller_log()})
     record('swap ' + candidate + ' ' + time.strftime('%H%M%S'), value)
-    if expect == 'refused':
+    if order == 'refused':
         # Past the point of no return the older controller must refuse to start.
-        if ready_seconds is not None:
+        if value.get('readme_ready', ready_seconds is not None) and 'readme_refusal' not in value:
             raise ValueError('the older controller started on state it cannot read')
-        note('the older controller refused to start, as expected: ' + value['log'][-600:])
+        note('the older controller refused to start, as expected: ' + value['readme_refusal']['log'][-600:])
         return
-    if restarted.returncode or ready_seconds is None:
-        raise ValueError('controller did not come back after the swap: ' + json.dumps(value)[:4096])
-    note('swapped to ' + after['version'] + ' in ' + format(ready_seconds, '.2f') + 's')
+    if ready_seconds is None:
+        raise ValueError('controller did not come back after the swap: ' + json.dumps(value)[:6144])
+    note('swapped to ' + value['after']['version'] + ' (' + order + ', README alone ' +
+        ('worked' if value.get('readme_ready', True) else 'did not work') + ') controller ready in ' +
+        format(ready_seconds, '.2f') + 's')
 
 
 def controller_log():

@@ -95,7 +95,7 @@ run = [
   'python3 -I -B tests/acceptance/independent_deployment_test.py --binary .artifacts/build/komizo --source "$(git rev-parse HEAD)"',
 ]
 
-[tasks."test:upgrade"]
+[tasks."trial:upgrade"]
 description = "Upgrade released Core in place on a disposable guest, roll it back and upgrade again"
 run = 'python3 -I -B tests/support/native_host_upgrade.py --from "${TRIAL_FROM:-v0.6.13}" --to "${TRIAL_TO:-v0.9.0}" --old-client "${TRIAL_OLD_CLIENT:-v0.8.3}"'
 

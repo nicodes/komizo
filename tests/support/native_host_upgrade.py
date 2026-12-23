@@ -414,10 +414,10 @@ def main():
                                for kind in expected}
                     evidence.setdefault('actions', {}).setdefault(phase, {})[tag] = results
                     check('actions_' + tag + '_against_' + phase, outcome == expected, fatal=False, outcome=outcome)
-                def swap(tag, name):
+                def swap(tag, name, order='readme'):
                     with Poller(https_port, ca) as poller:
                         time.sleep(3)
-                        stage('swap', 'komizo-box-' + tag)
+                        stage('swap', 'komizo-box-' + tag, order)
                         time.sleep(10)
                     summary = poller.summary()
                     (args.output / ('poll-' + name + '.json')).write_text(json.dumps(poller.rows, indent=1) + '\n')
@@ -453,7 +453,8 @@ def main():
                 stage('compare', 'after-upgrade', 'rolled-back')
                 verify('after-rollback', args.old, 'third')
                 # 4. Upgrade again, then public UDP behind UFW.
-                swap(args.new, 'second-upgrade')
+                # The order the procedure uses: the DNS runner first, then the controller.
+                swap(args.new, 'second-upgrade', 'dns-first')
                 stage('snapshot', 'upgraded-again')
                 stage('compare', 'after-rollback', 'upgraded-again')
                 check('answers_from_outside_upgraded_again', True, rows=outside(https_port, ca))
