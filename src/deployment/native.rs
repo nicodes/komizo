@@ -1,4 +1,5 @@
 //! Serialized native effects. Every retained object has protected ownership.
+use super::return_record::Goal;
 use super::{
     capacity,
     controller::{self, Backend, Job, advance},
@@ -32,6 +33,10 @@ mod service_maintenance;
 
 #[path = "backup_settlement.rs"]
 mod backup_settlement;
+#[path = "return_decision.rs"]
+mod return_decision;
+#[path = "return_effects.rs"]
+mod return_effects;
 #[path = "task_lifetime.rs"]
 mod task_lifetime;
 #[path = "task_process.rs"]
@@ -1874,11 +1879,86 @@ fn preview_capacity(store: &Store, policy: &Policy, instance: &str) -> Result<()
     Ok(())
 }
 
+/// A preview deployment failed after its preparation program could run, and
+/// before anything of the running preview changed. It ends as failed only if
+/// the program is proven gone.
+fn settle_preparation(
+    store: &Store,
+    operation: &Operation,
+    previous: Option<&Installed>,
+    preparation: &TaskEnd,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if operation.phase != "jobs" {
+        return error;
+    }
+    let settled = (|| -> Result<bool> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let installed = store
+            .installed(&operation.application, &operation.instance)?
+            .filter(|installed| !installed.removed);
+        reconcile_tasks(store, operation, &System { deadline })?;
+        Ok(preparation.watchdog_exited
+            && serde_json::to_value(installed)? == serde_json::to_value(previous)?
+            && super::cgroups::empty(&super::cgroups::task_group(
+                "prepare",
+                &operation.operation_id,
+            )?)?)
+    })();
+    if settled.unwrap_or(false) {
+        error.context(super::failure::Returned)
+    } else {
+        error
+    }
+}
+
+/// Keep a new release for the next start of a stopped instance. If this fails,
+/// the instance is as it was: stopped, with the release that was prepared
+/// before.
+fn prepare_stopped(
+    store: &Store,
+    previous: &Installed,
+    prepared: &Installed,
+    operation: &mut Operation,
+) -> Result<()> {
+    let path = prepared_path(store, &previous.application, &previous.instance)?;
+    let before = if path.try_exists()? {
+        Some(store::read_protected(&path, MAX_DOCUMENT_BYTES)?)
+    } else {
+        None
+    };
+    let effect = (|| {
+        store::atomic(&path, &serde_json::to_vec(prepared)?, 0o600)?;
+        super::fault::point("release-prepared")?;
+        let mut stopped = previous.clone();
+        stopped.expires_at = prepared.expires_at;
+        store.save_installed(&stopped)?;
+        advance(store, operation, "installing")?;
+        super::fault::point("release-prepared-recorded")?;
+        advance(store, operation, "prepared_stopped")
+    })();
+    effect.map_err(|error| {
+        if operation.terminal() {
+            return error;
+        }
+        let restored = store.save_installed(previous).and_then(|()| match &before {
+            Some(body) => store::atomic(&path, body, 0o600),
+            None if path.try_exists()? => Ok(fs::remove_file(&path)?),
+            None => Ok(()),
+        });
+        match restored {
+            Ok(()) => error.context(super::failure::Returned),
+            Err(_) => error,
+        }
+    })
+}
+
 fn prepare_preview(
     store: &Store,
     policy: &Policy,
     job: &Job,
     operation: &mut Operation,
+    end: &mut TaskEnd,
 ) -> Result<()> {
     preview_capacity(store, policy, &job.request.instance)?;
     if job.request.instance == "production" {
@@ -1929,7 +2009,7 @@ fn prepare_preview(
             ("LANG".into(), "C.UTF-8".into()),
         ]),
         deadline,
-        None,
+        Some(end),
     )?;
     store::atomic(&marker, &expected, 0o600)
 }
@@ -2061,14 +2141,20 @@ fn stop_owned_service(
         super::engine::service_mounts(&before, record, &document.release.workload.services[name])?;
         if before["State"]["Running"] == true || before["State"]["Paused"] == true {
             let stopped = (|| -> Result<()> {
-                super::engine::workload_group(&before, &group)?;
+                // A kernel kill also ends the monitor, so the engine can still
+                // report an ended service as running. Its stop corrects this.
+                let ended = match super::engine::workload_group(&before, &group) {
+                    Ok(()) => false,
+                    Err(error) if super::workload_guard::process_ended(&error) => true,
+                    Err(error) => return Err(error),
+                };
                 let timeout = document.release.workload.services[name]
                     .stop_timeout_seconds
                     .to_string();
                 let command = engine.run(&["stop", "--time", &timeout, "--", &record.id]);
                 // With its monitor gone the engine reports an error for a stop
-                // that did end a publishing service; the state below decides.
-                if !udp::publishes(installed, name) {
+                // that did end the service; the state below decides.
+                if !ended && !udp::publishes(installed, name) {
                     command?;
                 }
                 let after = engine
@@ -2132,29 +2218,23 @@ fn stop_services(
     let mut ordered = order(&document)?;
     ordered.reverse();
     for name in ordered {
+        if remove {
+            remove_service(
+                store,
+                installed,
+                &document,
+                &name,
+                engine,
+                system,
+                operation_id,
+            )?;
+            super::fault::point("service-removed")?;
+            continue;
+        }
         let Some(record) = installed.resources.containers.get(&name).cloned() else {
             continue;
         };
         verified_service_configuration(store, installed, &document, &name)?;
-        let path = units::config_path(&record.name)?;
-        if remove {
-            let intent = ServiceIntent {
-                kind: "komizo.service-removal".into(),
-                version: 1,
-                application: installed.application.clone(),
-                instance: installed.instance.clone(),
-                operation_id: operation_id.into(),
-                release_digest: installed.release_digest.clone(),
-                service: name.clone(),
-                record: record.clone(),
-                unit_body: None,
-            };
-            store::atomic(
-                &service_intent_path(store, operation_id, "removal", &name)?,
-                &serde_json::to_vec(&intent)?,
-                0o600,
-            )?;
-        }
         stop_owned_service(
             store,
             operation_id,
@@ -2164,26 +2244,65 @@ fn stop_services(
             &record,
             engine,
         )?;
-        if remove {
-            if engine.exists("container", &record.name)? {
-                engine.run(&["rm", "--", &record.id])?;
-            }
-            system::remove_for_operation(
-                store,
-                &path,
-                &installed.application,
-                &installed.instance,
-                operation_id,
-                system.deadline,
-            )?;
-            installed.resources.containers.remove(&name);
-            store.save_installed(installed)?;
-        }
     }
     if !remove {
         wanted(store, installed, false, system, operation_id)?;
     }
     Ok(())
+}
+
+/// Stop one recorded service and remove its container, unit and record.
+fn remove_service(
+    store: &Store,
+    installed: &mut Installed,
+    document: &ReleaseDocument,
+    name: &str,
+    engine: &Engine,
+    system: &System,
+    operation_id: &str,
+) -> Result<()> {
+    let Some(record) = installed.resources.containers.get(name).cloned() else {
+        return Ok(());
+    };
+    verified_service_configuration(store, installed, document, name)?;
+    let intent = ServiceIntent {
+        kind: "komizo.service-removal".into(),
+        version: 1,
+        application: installed.application.clone(),
+        instance: installed.instance.clone(),
+        operation_id: operation_id.into(),
+        release_digest: installed.release_digest.clone(),
+        service: name.into(),
+        record: record.clone(),
+        unit_body: None,
+    };
+    store::atomic(
+        &service_intent_path(store, operation_id, "removal", name)?,
+        &serde_json::to_vec(&intent)?,
+        0o600,
+    )?;
+    stop_owned_service(
+        store,
+        operation_id,
+        installed,
+        document,
+        name,
+        &record,
+        engine,
+    )?;
+    if engine.exists("container", &record.name)? {
+        engine.run(&["rm", "--", &record.id])?;
+    }
+    system::remove_for_operation(
+        store,
+        &units::config_path(&record.name)?,
+        &installed.application,
+        &installed.instance,
+        operation_id,
+        system.deadline,
+    )?;
+    installed.resources.containers.remove(name);
+    store.save_installed(installed)
 }
 
 fn wanted(
@@ -2395,64 +2514,130 @@ fn install_units(
     document: &ReleaseDocument,
     system: &System,
 ) -> Result<()> {
-    for (name, container) in &document.release.workload.services {
-        let ownership = store::identity()?;
-        let config = service_configuration(store, installed, document, name, &ownership, true)?;
-        let body = String::from_utf8(config.bytes()?)?;
-        let Artifact::Image {
-            reference,
-            config_digest,
-            ..
-        } = &document.release.artifacts[&container.artifact]
-        else {
-            return Err(anyhow!("service image missing"));
-        };
-        let record = store::ContainerRecord {
-            name: config.container_name.clone(),
-            id: String::new(),
-            image: reference.clone(),
-            config_digest: config_digest.clone(),
-            release_digest: document.digest.clone(),
-            ownership,
-            unit_sha256: document_digest(body.as_bytes()),
-            volumes: container
-                .volumes
-                .iter()
-                .map(|mount| {
-                    (
-                        mount.name.clone(),
-                        installed.resources.volumes[&mount.name].name.clone(),
-                    )
-                })
-                .collect(),
-        };
+    let operation_id = installed.operation_id.clone();
+    for name in document.release.workload.services.keys() {
+        install_unit(
+            store,
+            installed,
+            document,
+            name,
+            true,
+            system,
+            &operation_id,
+            true,
+        )?;
+        super::fault::point("unit-installed")?;
+    }
+    Ok(())
+}
+
+/// Record one service of the installed release and write its unit, under the
+/// operation that needs it. With `journalled`, a recovery of that operation
+/// can complete the unit.
+#[allow(clippy::too_many_arguments)]
+fn install_unit(
+    store: &Store,
+    installed: &mut Installed,
+    document: &ReleaseDocument,
+    name: &str,
+    wanted: bool,
+    system: &System,
+    operation_id: &str,
+    journalled: bool,
+) -> Result<()> {
+    let container = document
+        .release
+        .workload
+        .services
+        .get(name)
+        .ok_or_else(|| anyhow!("service is not declared"))?;
+    let ownership = store::identity()?;
+    let config = service_configuration(store, installed, document, name, &ownership, wanted)?;
+    let body = String::from_utf8(config.bytes()?)?;
+    let Artifact::Image {
+        reference,
+        config_digest,
+        ..
+    } = &document.release.artifacts[&container.artifact]
+    else {
+        return Err(anyhow!("service image missing"));
+    };
+    let record = store::ContainerRecord {
+        name: config.container_name.clone(),
+        id: String::new(),
+        image: reference.clone(),
+        config_digest: config_digest.clone(),
+        release_digest: document.digest.clone(),
+        ownership,
+        unit_sha256: document_digest(body.as_bytes()),
+        volumes: container
+            .volumes
+            .iter()
+            .map(|mount| {
+                (
+                    mount.name.clone(),
+                    installed.resources.volumes[&mount.name].name.clone(),
+                )
+            })
+            .collect(),
+    };
+    if journalled {
         let intent = ServiceIntent {
             kind: "komizo.service-creation".into(),
             version: 1,
             application: installed.application.clone(),
             instance: installed.instance.clone(),
-            operation_id: installed.operation_id.clone(),
+            operation_id: operation_id.into(),
             release_digest: document.digest.clone(),
-            service: name.clone(),
+            service: name.into(),
             record: record.clone(),
             unit_body: Some(body.clone()),
         };
         store::atomic(
-            &service_intent_path(store, &installed.operation_id, "creation", name)?,
+            &service_intent_path(store, operation_id, "creation", name)?,
             &serde_json::to_vec(&intent)?,
             0o600,
         )?;
-        installed.resources.containers.insert(name.clone(), record);
-        store.save_installed(installed)?;
-        system::install_for_operation(
-            store,
-            &units::config_path(&config.container_name)?,
-            &installed.application,
-            &installed.instance,
-            body.as_bytes(),
-            &installed.operation_id,
-            system.deadline,
-        )?;
+    }
+    installed.resources.containers.insert(name.into(), record);
+    store.save_installed(installed)?;
+    system::install_for_operation(
+        store,
+        &units::config_path(&config.container_name)?,
+        &installed.application,
+        &installed.instance,
+        body.as_bytes(),
+        operation_id,
+        system.deadline,
+    )?;
+    Ok(())
+}
+
+/// Write the units that an installed release lacks. A return that failed after
+/// it wrote the record of the previous release leaves such an instance.
+fn install_missing(
+    store: &Store,
+    installed: &mut Installed,
+    document: &ReleaseDocument,
+    wanted: bool,
+    system: &System,
+    operation_id: &str,
+) -> Result<()> {
+    for name in document.release.workload.services.keys() {
+        if !installed.resources.containers.contains_key(name) {
+            // Without a creation intent: a recovery would compare it with the
+            // release of the operation, and that can be another one.
+            install_unit(
+                store,
+                installed,
+                document,
+                name,
+                wanted,
+                system,
+                operation_id,
+                false,
+            )?;
+        }
     }
     Ok(())
 }
@@ -4041,18 +4226,16 @@ fn activate(
     document: &ReleaseDocument,
     job: &Job,
     operation: &mut Operation,
+    deadline: Instant,
 ) -> Result<()> {
-    let system = System {
-        deadline: job.deadline,
-    };
-    let engine = Engine {
-        deadline: job.deadline,
-    };
+    let system = System { deadline };
+    let engine = Engine { deadline };
     if operation.phase == "staging" {
         advance(store, operation, "jobs")?;
     }
     system::instance_allocation(store, &system, policy, &installed.instance)?;
     retained(store, installed, document, &engine)?;
+    super::fault::point("objects-created")?;
     data::require(store, installed, document, &engine)?;
     install_units(store, installed, document, &system)?;
     installed.desired_running = true;
@@ -4066,20 +4249,59 @@ fn activate(
                 installed,
                 &name,
                 &job.operation_id,
-                job.deadline,
+                deadline,
             )?;
+            super::fault::point("job-completed")?;
         } else {
             start_service(store, policy, installed, document, &name, &engine, &system)?;
+            super::fault::point("service-started")?;
         }
     }
     advance(store, operation, "installing")?;
     advance(store, operation, "activating")?;
-    proxy::refresh(store, job.deadline)?;
+    super::fault::point("proxy-refresh")?;
+    proxy::refresh(store, deadline)?;
     advance(store, operation, "readiness")?;
-    readiness(document, policy, &installed.instance, job.deadline)?;
-    let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-    capacity::reserve(store, &capacity, policy, document, job, false)?;
-    advance(store, operation, "ready")
+    readiness(document, policy, &installed.instance, deadline)?;
+    accept(store, policy, document, job, operation)
+}
+
+/// The release passed its checks. From here on it keeps running: a failure to
+/// record that is repeated for a short time, and never answered with a return.
+fn accept(
+    store: &Store,
+    policy: &Policy,
+    document: &ReleaseDocument,
+    job: &Job,
+    operation: &mut Operation,
+) -> Result<()> {
+    let settled = super::fault::point("capacity-settle").and_then(|()| {
+        let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
+        capacity::reserve(store, &capacity, policy, document, job, false)
+    });
+    if settled.is_err() {
+        // The host limits were lowered during the deployment, or its deadline
+        // passed. The release only gives back the memory of its start.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let _ = capacity::release_startup(store, operation, false, deadline);
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let recorded = super::fault::point("ready-record").and_then(|()| {
+            if operation.phase == "ready" {
+                store.save_operation(operation)
+            } else {
+                advance(store, operation, "ready")
+            }
+        });
+        match recorded {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() >= until => {
+                return Err(error.context(return_effects::Accepted));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+        }
+    }
 }
 
 fn readiness(
@@ -4892,7 +5114,15 @@ impl Native {
                     retained_topology(&store.release(&previous.release_digest)?, &document)?;
                 }
                 preview_capacity(store, policy, instance)?;
-                if previous.as_ref().is_none_or(|p| p.desired_running) {
+                // Komizo itself stopped a first release that failed. The next
+                // deployment activates; only an owner stop keeps it stopped.
+                let failed_first = match &previous {
+                    Some(previous) => super::return_record::never_ran(store, previous)?,
+                    None => true,
+                };
+                let stopped =
+                    !failed_first && previous.as_ref().is_some_and(|p| !p.desired_running);
+                if !stopped {
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
                     capacity::preflight(store, &capacity, policy, &document, job)?;
                 }
@@ -4901,11 +5131,14 @@ impl Native {
                 let ports = udp::reserve(store, policy, &document.release, instance)?;
                 super::tls::reserve(store, &document, instance, controller::now()?)?;
                 stage(store, policy, &document, job)?;
-                prepare_preview(store, policy, job, operation)?;
-                let snapshots = secrets::stage(&store.root, &document, policy, instance)?;
-                if let Some(previous) = &previous
-                    && !previous.desired_running
-                {
+                let mut preparation = TaskEnd::default();
+                let staged = prepare_preview(store, policy, job, operation, &mut preparation)
+                    .and_then(|()| super::fault::point("prepared"))
+                    .and_then(|()| secrets::stage(&store.root, &document, policy, instance));
+                let snapshots = staged.map_err(|error| {
+                    settle_preparation(store, operation, previous.as_ref(), &preparation, error)
+                })?;
+                if let Some(previous) = previous.as_ref().filter(|_| stopped) {
                     let mut resources = previous.resources.clone();
                     resources.udp = ports;
                     let prepared = Installed {
@@ -4924,62 +5157,92 @@ impl Native {
                         resources,
                         secret_snapshots: snapshots,
                     };
-                    store::atomic(
-                        &prepared_path(store, application, instance)?,
-                        &serde_json::to_vec(&prepared)?,
-                        0o600,
-                    )?;
-                    let mut stopped = previous.clone();
-                    stopped.expires_at = prepared.expires_at;
-                    store.save_installed(&stopped)?;
-                    advance(store, operation, "installing")?;
-                    return advance(store, operation, "prepared_stopped");
+                    return prepare_stopped(store, previous, &prepared, operation);
                 }
-                let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-                capacity::reserve(store, &capacity, policy, &document, job, true)?;
-                let mut resources = Resources::default();
-                if let Some(mut previous) = previous {
-                    if needs_backup(policy, instance, &document) {
-                        require_backup(store, &previous)?;
-                    }
-                    if operation.phase == "staging" {
-                        advance(store, operation, "jobs")?;
-                    }
-                    stop_services(
-                        store,
-                        &mut previous,
-                        &engine,
-                        &system,
-                        true,
-                        &job.operation_id,
-                    )?;
-                    resources = previous.resources;
-                    // activation's jobs transition is entered below; the stop
-                    // effect is journalled before touching the prior services.
-                }
-                resources.udp = ports;
-                let mut installed = Installed {
-                    kind: "komizo.installed".into(),
-                    version: 1,
-                    application: application.clone(),
-                    instance: instance.clone(),
-                    release_digest: document.digest.clone(),
-                    operation_id: operation.operation_id.clone(),
-                    desired_running: false,
-                    removed: false,
-                    expires_at: job
-                        .request
-                        .ttl_seconds
-                        .map(|n| job.admitted_at + i64::from(n)),
-                    resources,
-                    secret_snapshots: snapshots,
+                let goal = if failed_first {
+                    Goal::Nothing
+                } else {
+                    Goal::PreviousRelease
                 };
-                let prepared = prepared_path(store, application, instance)?;
-                if prepared.try_exists()? {
-                    fs::remove_file(prepared)?;
-                }
-                store.save_installed(&installed)?;
-                activate(store, policy, &mut installed, &document, job, operation)
+                // The backup is proven before the capacity changes, and both
+                // before the first effect on the previous release.
+                let planned = capacity::allocation(store, application, instance)
+                    .and_then(|allocation| {
+                        return_effects::plan(
+                            store,
+                            policy,
+                            operation,
+                            &document,
+                            return_effects::Before {
+                                goal,
+                                previous: previous.as_ref(),
+                                allocation,
+                            },
+                            job.deadline,
+                        )
+                    })
+                    .and_then(|plan| {
+                        let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
+                        capacity::reserve(store, &capacity, policy, &document, job, true)?;
+                        Ok(plan)
+                    });
+                let plan = planned.map_err(|error| {
+                    settle_preparation(store, operation, previous.as_ref(), &preparation, error)
+                })?;
+                let effects = |operation: &mut Operation, deadline: Instant| {
+                    let engine = Engine { deadline };
+                    let system = System { deadline };
+                    let mut resources = Resources::default();
+                    if let Some(mut previous) = previous {
+                        if operation.phase == "staging" {
+                            advance(store, operation, "jobs")?;
+                        }
+                        stop_services(
+                            store,
+                            &mut previous,
+                            &engine,
+                            &system,
+                            true,
+                            &job.operation_id,
+                        )?;
+                        resources = previous.resources;
+                        // activation's jobs transition is entered below; the stop
+                        // effect is journalled before touching the prior services.
+                    }
+                    super::fault::point("previous-stopped")?;
+                    resources.udp = ports;
+                    let mut installed = Installed {
+                        kind: "komizo.installed".into(),
+                        version: 1,
+                        application: application.clone(),
+                        instance: instance.clone(),
+                        release_digest: document.digest.clone(),
+                        operation_id: operation.operation_id.clone(),
+                        desired_running: false,
+                        removed: false,
+                        expires_at: job
+                            .request
+                            .ttl_seconds
+                            .map(|n| job.admitted_at + i64::from(n)),
+                        resources,
+                        secret_snapshots: snapshots,
+                    };
+                    let prepared = prepared_path(store, application, instance)?;
+                    if prepared.try_exists()? {
+                        fs::remove_file(prepared)?;
+                    }
+                    store.save_installed(&installed)?;
+                    activate(
+                        store,
+                        policy,
+                        &mut installed,
+                        &document,
+                        job,
+                        operation,
+                        deadline,
+                    )
+                };
+                return_effects::attempt(store, policy, operation, plan, effects)
             }
             "backup" => {
                 ensure!(
@@ -5066,6 +5329,7 @@ impl Native {
                     udp::preflight(&document.release, job.deadline)?;
                     let ports = udp::reserve(store, policy, &document.release, instance)?;
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
+                    let allocation = capacity::allocation(store, application, instance)?;
                     capacity::reserve(store, &capacity, policy, &document, job, true)?;
                     if backup_first {
                         // Bring up only the previous release's data services;
@@ -5077,6 +5341,14 @@ impl Native {
                         system::instance_allocation(store, &system, policy, instance)?;
                         installed.desired_running = true;
                         store.save_installed(&installed)?;
+                        install_missing(
+                            store,
+                            &mut installed,
+                            &old_document,
+                            true,
+                            &system,
+                            &job.operation_id,
+                        )?;
                         wanted(store, &mut installed, true, &system, &job.operation_id)?;
                         for name in order(&old_document)? {
                             if policy
@@ -5106,23 +5378,43 @@ impl Native {
                             &mut BackupProgress::embedded(),
                         )?;
                     }
-                    if operation.phase == "staging" {
-                        advance(store, operation, "jobs")?;
-                    }
-                    stop_services(
+                    let plan = return_effects::plan(
                         store,
-                        &mut installed,
-                        &engine,
-                        &system,
-                        true,
-                        &job.operation_id,
+                        policy,
+                        operation,
+                        &document,
+                        return_effects::Before {
+                            goal: Goal::PreparedRelease,
+                            previous: Some(&installed),
+                            allocation,
+                        },
+                        job.deadline,
                     )?;
-                    next.resources = installed.resources;
-                    next.resources.udp = ports;
-                    next.operation_id = job.operation_id.clone();
-                    store.save_installed(&next)?;
-                    fs::remove_file(prepared)?;
-                    activate(store, policy, &mut next, &document, job, operation)
+                    let effects = |operation: &mut Operation, deadline: Instant| {
+                        let engine = Engine { deadline };
+                        let system = System { deadline };
+                        if operation.phase == "staging" {
+                            advance(store, operation, "jobs")?;
+                        }
+                        stop_services(
+                            store,
+                            &mut installed,
+                            &engine,
+                            &system,
+                            true,
+                            &job.operation_id,
+                        )?;
+                        super::fault::point("previous-stopped")?;
+                        next.resources = installed.resources;
+                        next.resources.udp = ports;
+                        next.operation_id = job.operation_id.clone();
+                        store.save_installed(&next)?;
+                        fs::remove_file(prepared)?;
+                        activate(
+                            store, policy, &mut next, &document, job, operation, deadline,
+                        )
+                    };
+                    return_effects::attempt(store, policy, operation, plan, effects)
                 } else {
                     let document = store.release(&installed.release_digest)?;
                     let admission = bounded_value(
@@ -5145,6 +5437,23 @@ impl Native {
                     udp::preflight(&document.release, job.deadline)?;
                     proxy::check_routes(&document.release)?;
                     data::require(store, &installed, &document, &engine)?;
+                    let missing = document
+                        .release
+                        .workload
+                        .services
+                        .keys()
+                        .filter(|name| !installed.resources.containers.contains_key(*name))
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        // A start runs no job, so a release that never ran
+                        // completely must be deployed again.
+                        for name in document.release.workload.jobs.keys() {
+                            ensure!(
+                                jobs::completed(store, &document, name, &installed)?,
+                                "a job of the installed release never completed"
+                            );
+                        }
+                    }
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
                     capacity::reserve(store, &capacity, policy, &document, job, true)?;
                     advance(store, operation, "jobs")?;
@@ -5162,6 +5471,16 @@ impl Native {
                     installed.desired_running = true;
                     installed.operation_id = job.operation_id.clone();
                     store.save_installed(&installed)?;
+                    if !missing.is_empty() {
+                        install_missing(
+                            store,
+                            &mut installed,
+                            &document,
+                            true,
+                            &system,
+                            &job.operation_id,
+                        )?;
+                    }
                     wanted(store, &mut installed, true, &system, &job.operation_id)?;
                     for name in order(&document)? {
                         if document.release.workload.services.contains_key(&name) {

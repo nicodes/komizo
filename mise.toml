@@ -87,6 +87,14 @@ run = [
   'python3 -I -B tests/acceptance/independent_deployment_test.py --binary .artifacts/build/komizo --source "$(git rev-parse HEAD)"',
 ]
 
+[tasks."trial:return"]
+description = "Fail deployments on a disposable guest and check that the old release returns"
+run = """python3 -I -B tests/support/native_host_return.py \
+  --binary "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/komizo-box" \
+  --proxy-binary .artifacts/native-proxy/caddy_Linux_x86_64 \
+  --proxy-receipt .artifacts/native-proxy/caddy_Linux_x86_64.json \
+  --only "${TRIAL_ONLY:-}" """
+
 [tasks."test:security"]
 description = "Scan source, and fail for new advisories about the Rust dependencies"
 run = "akros recipe security --cargo"
