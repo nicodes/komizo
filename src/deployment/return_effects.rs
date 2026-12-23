@@ -16,16 +16,16 @@ use super::{
 const RESERVE: Duration = Duration::from_secs(180);
 
 pub(super) struct Plan {
-    record: Return,
-    previous: Option<Installed>,
+    pub(super) record: Return,
+    pub(super) previous: Option<Installed>,
     /// The new release must be ready before this time.
     pub(super) work: Instant,
     /// The return must be complete before this time.
-    back: Instant,
+    pub(super) back: Instant,
 }
 
 /// The time that is left for the new release. With no return, all of it.
-fn work_deadline(now: Instant, deadline: Instant, returns: bool) -> Instant {
+pub(super) fn work_deadline(now: Instant, deadline: Instant, returns: bool) -> Instant {
     if !returns {
         return deadline;
     }
@@ -225,14 +225,14 @@ pub(super) fn attempt(
     }
 }
 
-fn contained<T>(effect: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn contained<T>(effect: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(effect))
         .unwrap_or_else(|_| Err(anyhow!("native effects ended unexpectedly")))
 }
 
 /// Keep why the return itself failed. The text stays on the host, and it
 /// contains no command output that could hold a private value.
-fn note(store: &Store, operation_id: &str, error: &anyhow::Error) {
+pub(super) fn note(store: &Store, operation_id: &str, error: &anyhow::Error) {
     let text = error.downcast_ref::<StartupFailure>().map_or_else(
         || {
             error
@@ -261,59 +261,45 @@ fn note(store: &Store, operation_id: &str, error: &anyhow::Error) {
 /// Whose record is installed. The new release is recorded only after the
 /// previous one has stopped and lost its containers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
+pub(super) enum Side {
     New,
     Previous,
 }
 
-struct Host<'a> {
-    store: &'a Store,
+pub(super) struct Host<'a> {
+    pub(super) store: &'a Store,
     /// The policy that admitted the deployment.
     admitted: &'a Policy,
-    operation: &'a Operation,
-    engine: Engine,
-    system: System,
-    document: ReleaseDocument,
-    previous: Option<(Installed, ReleaseDocument)>,
+    pub(super) operation: &'a Operation,
+    pub(super) engine: Engine,
+    pub(super) system: System,
+    pub(super) document: ReleaseDocument,
+    pub(super) previous: Option<(Installed, ReleaseDocument)>,
 }
 
 /// `true` when the instance is as it was before the deployment.
-fn settle(store: &Store, policy: &Policy, operation: &Operation, plan: &mut Plan) -> Result<bool> {
+pub(super) fn settle(
+    store: &Store,
+    policy: &Policy,
+    operation: &Operation,
+    plan: &mut Plan,
+) -> Result<bool> {
     // If this cannot be written, no later step could be recorded either.
     plan.record.enter(store, State::Stopping)?;
-    let host = Host {
-        store,
-        admitted: policy,
-        operation,
-        engine: Engine {
-            deadline: plan.back,
-        },
-        system: System {
-            deadline: plan.back,
-        },
-        document: store.release(&operation.release_digest)?,
-        previous: plan
-            .previous
-            .as_ref()
-            .map(|previous| {
-                Ok::<_, anyhow::Error>((previous.clone(), store.release(&previous.release_digest)?))
-            })
-            .transpose()?,
-    };
+    super::super::fault::point("return-stopping")?;
+    let host = Host::new(store, policy, operation, plan.previous.as_ref(), plan.back)?;
     let record = &mut plan.record;
     let installed = store.installed(&operation.application, &operation.instance)?;
-    let recorded = installed.as_ref().filter(|installed| !installed.removed);
-    let (mut current, side) = match (recorded, &host.previous) {
-        (Some(current), _) if current.operation_id == operation.operation_id => {
-            (current.clone(), Side::New)
-        }
-        (Some(current), Some((previous, _)))
-            if current.operation_id == previous.operation_id
-                && current.release_digest == previous.release_digest =>
-        {
-            (current.clone(), Side::Previous)
-        }
-        (None, None) => {
+    let recorded = installed.filter(|installed| !installed.removed);
+    let (mut current, side) = match recorded {
+        Some(current) => match host.side(&current) {
+            Some(side) => (current, side),
+            None => {
+                record.held(store, "installed_changed", false)?;
+                return Ok(false);
+            }
+        },
+        None if host.previous.is_none() => {
             host.engine.prove_absent(&units::namespace(
                 &operation.application,
                 &operation.instance,
@@ -322,7 +308,7 @@ fn settle(store: &Store, policy: &Policy, operation: &Operation, plan: &mut Plan
             record.enter(store, State::Returned)?;
             return Ok(true);
         }
-        _ => {
+        None => {
             record.held(store, "installed_changed", false)?;
             return Ok(false);
         }
@@ -353,6 +339,7 @@ fn settle(store: &Store, policy: &Policy, operation: &Operation, plan: &mut Plan
     if let Err(error) = &stopped {
         note(store, &operation.operation_id, error);
     }
+    super::super::fault::point("return-stopped")?;
     let verdict = return_decision::decide(
         &mut HostFacts {
             host: &host,
@@ -375,20 +362,88 @@ fn settle(store: &Store, policy: &Policy, operation: &Operation, plan: &mut Plan
     }
     record.enter(store, State::Returning)?;
     let result = contained(|| host.bring_back(record, current, side));
-    if let Err(error) = result {
-        note(store, &operation.operation_id, &error);
-        record.attempts += 1;
-        host.hold_failed_return();
-        record.held(store, "return_failed", false)?;
-        return Ok(false);
-    }
-    record.enter(store, State::Returned)?;
-    Ok(true)
+    host.finish(record, result)
 }
 
-impl Host<'_> {
-    fn id(&self) -> &str {
+impl<'a> Host<'a> {
+    pub(super) fn new(
+        store: &'a Store,
+        admitted: &'a Policy,
+        operation: &'a Operation,
+        previous: Option<&Installed>,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Ok(Self {
+            store,
+            admitted,
+            operation,
+            engine: Engine { deadline },
+            system: System { deadline },
+            document: store.release(&operation.release_digest)?,
+            previous: previous
+                .map(|previous| {
+                    Ok::<_, anyhow::Error>((
+                        previous.clone(),
+                        store.release(&previous.release_digest)?,
+                    ))
+                })
+                .transpose()?,
+        })
+    }
+
+    pub(super) fn id(&self) -> &str {
         &self.operation.operation_id
+    }
+
+    pub(super) fn side(&self, current: &Installed) -> Option<Side> {
+        if current.operation_id == self.operation.operation_id {
+            return Some(Side::New);
+        }
+        let (previous, _) = self.previous.as_ref()?;
+        (current.operation_id == previous.operation_id
+            && current.release_digest == previous.release_digest)
+            .then_some(Side::Previous)
+    }
+
+    /// Record how the return ended. `true` when it is complete.
+    pub(super) fn finish(&self, record: &mut Return, result: Result<()>) -> Result<bool> {
+        if let Err(error) = result {
+            note(self.store, self.id(), &error);
+            record.attempts += 1;
+            self.hold_failed_return();
+            record.held(self.store, "return_failed", false)?;
+            return Ok(false);
+        }
+        record.enter(self.store, State::Returned)?;
+        Ok(true)
+    }
+
+    /// Continue a return after a stop of Core in any of its steps, or after it
+    /// failed. The proofs held before its first step and are on record. They
+    /// cannot be repeated, because their containers may be gone.
+    pub(super) fn continue_return(&self, record: &mut Return) -> Result<bool> {
+        record.enter(self.store, State::Returning)?;
+        let result = contained(|| {
+            let mut current = self
+                .store
+                .installed(&self.operation.application, &self.operation.instance)?
+                .filter(|installed| !installed.removed)
+                .ok_or_else(|| anyhow!("instance disappeared during its return"))?;
+            let side = self
+                .side(&current)
+                .ok_or_else(|| anyhow!("another release was installed during the return"))?;
+            self.complete_removals(&mut current)?;
+            self.find_containers(&mut current)?;
+            self.bring_back(record, current, side)
+        });
+        self.finish(record, result)
+    }
+
+    /// Complete the records of services whose creation was interrupted.
+    pub(super) fn find_containers(&self, installed: &mut Installed) -> Result<()> {
+        let document = self.store.release(&installed.release_digest)?;
+        self.forget_absent(installed)?;
+        reconcile_container_ids(self.store, installed, &document, &self.engine, self.id())
     }
 
     /// The capacity of the previous release, without memory for a start.
@@ -425,8 +480,7 @@ impl Host<'_> {
                     &self.engine,
                 )?;
             }
-            self.forget_absent(installed)?;
-            reconcile_container_ids(self.store, installed, &document, &self.engine, self.id())
+            self.find_containers(installed)
         })();
         results.push(records);
         let mut names = order(&document)?;
@@ -646,6 +700,8 @@ impl Host<'_> {
         self.install_missing(installed, document, true)?;
         installed.desired_running = true;
         store.save_installed(installed)?;
+        // A return that failed before left its units stopped.
+        wanted(store, installed, true, &self.system, self.id())?;
         for name in order(document)? {
             if document.release.workload.jobs.contains_key(&name) {
                 ensure!(

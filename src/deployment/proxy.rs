@@ -465,6 +465,7 @@ fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<
             op.reconciliation_required
                 && !backup_preserved_installation(store, op, &installed).unwrap_or(false)
                 && !preparation_preserved_installation(store, op, &installed).unwrap_or(false)
+                && !super::return_record::returning(store, op, &installed).unwrap_or(false)
         }) {
             continue;
         }
