@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 #[path = "job_ends.rs"]
 mod ends;
-pub(super) use ends::{End, ends};
+pub(super) use ends::{End, ends, stop};
 
 const NATIVE_TIMER_RESERVE_SECONDS: u64 = 2;
 
@@ -194,6 +194,10 @@ trait Runtime {
         cleanup_deadline: std::time::Instant,
     ) -> Result<()>;
     fn run(&self, arguments: &[&str]) -> Result<Vec<u8>>;
+    /// Before the ID of a created container is recorded.
+    fn persist(&self) -> Result<()> {
+        Ok(())
+    }
     fn start(
         &self,
         id: &str,
@@ -238,6 +242,9 @@ impl Runtime for super::engine::Engine {
     }
     fn run(&self, arguments: &[&str]) -> Result<Vec<u8>> {
         self.run(arguments)
+    }
+    fn persist(&self) -> Result<()> {
+        self.persist()
     }
     fn retire_empty_group(
         &self,
@@ -653,6 +660,7 @@ fn run_with(
             hex(id, 64),
             "job creation returned no complete native identity"
         );
+        runtime.persist()?;
         receipt.container_id = id.to_owned();
         save(store, &receipt)?;
         let created = owned(runtime, &receipt, value, installed, config_digest)?;

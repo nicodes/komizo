@@ -250,6 +250,7 @@ fn create_object(
     }
     args.push(physical);
     engine.run(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    engine.persist()?;
     let record = object_evidence(&intent, &engine.inspect(kind, &intent.name)?)?;
     intent.identity = Some(record.id.clone());
     store::atomic(&path, &serde_json::to_vec(&intent)?, 0o600)?;
@@ -2982,6 +2983,7 @@ fn start_service(
                 hex(created, 64),
                 "native service create did not return its exact container identity"
             );
+            engine.persist()?;
             record.id = created.into();
             stage = StartupStage::Register;
             let before = engine
