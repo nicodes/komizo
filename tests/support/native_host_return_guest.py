@@ -881,7 +881,7 @@ class Owner:
         _, out, text = self.type('komizo operation show ' + operation + ' --host ' + HOST)
         shown = json.loads(out)
         self.steps[-1]['told'] = text
-        if '255' in text:
+        if 'exit code 255' in text:
             raise ValueError('the text has an exit code that nobody observed: ' + text)
         return shown, [line[4:] for line in text.splitlines() if line.startswith('    komizo ')]
 
