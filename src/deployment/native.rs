@@ -489,6 +489,11 @@ fn spawn_task_entry(
 /// What a caller that may settle a failed task learns about how it ended.
 #[derive(Debug, Default)]
 struct TaskEnd {
+    /// When the caller wants the program stopped, before the deadline of its
+    /// watchdog. Without it only the deadline ends a program.
+    stop_at: Option<Instant>,
+    /// The program still ran at `stop_at`, and the host killed it.
+    stopped: bool,
     /// The runner reported an unsuccessful program and the task error below
     /// is the program's own failure.
     program_failed: bool,
@@ -514,7 +519,7 @@ fn run_task(
         "invalid protected task scope"
     );
     let (boot_id, deadline_monotonic_ns) =
-        task_lifetime::deadline(deadline, program.timeout_seconds)?;
+        task_lifetime::deadline(deadline, task_seconds(program, end.as_deref()))?;
     ensure!(
         document_digest(&store::read_protected(
             Path::new(&program.program),
@@ -655,6 +660,7 @@ fn run_task(
     };
     // The writer moves into the runner's command and closes here after spawn.
     let (receiver, report) = super::evidence::channel().unzip();
+    let began = Instant::now();
     let mut child = spawn_task_entry(
         operation_id,
         kind,
@@ -672,6 +678,27 @@ fn run_task(
             watchdog.try_wait()?.is_none(),
             "independent task watchdog exited before completion"
         );
+        if let Some(end) = end.as_deref_mut()
+            && end.stop_at.is_some_and(|at| Instant::now() >= at)
+        {
+            // The host ends the program itself, while the watchdog still has
+            // time. So the watchdog can prove the empty task group and exit
+            // successfully, which it cannot do at its own deadline.
+            end.stopped = true;
+            end.watchdog_exited =
+                finish_watchdog(&system, &group, &mut owner, &mut watchdog, deadline).is_ok();
+            if end.watchdog_exited {
+                _fence.channel = None;
+            }
+            return Err(anyhow::Error::from(super::failure::Failure::new(
+                super::failure::Reason::DeadlineExceeded,
+                "the host stopped the program to leave time for its cleanup",
+            ))
+            .context(format!(
+                "{kind} program still ran at its time limit of {} seconds",
+                began.elapsed().as_secs()
+            )));
+        }
         ensure!(
             Instant::now() < deadline && task_lifetime::monotonic_ns()? < deadline_monotonic_ns,
             "protected task absolute deadline expired"
@@ -736,9 +763,18 @@ fn run_task(
     Ok(())
 }
 
-/// After a failed program: kill the task group, wait for it to empty, ask
-/// the watchdog to verify that, and wait a bounded time for it to exit
-/// successfully.
+/// The longest lifetime of the task: the limit of its program, and the time
+/// of the watchdog after it if the host stops the program itself.
+fn task_seconds(program: &ProtectedTask, end: Option<&TaskEnd>) -> u32 {
+    let margin = end
+        .and_then(|end| end.stop_at)
+        .map_or(0, |_| WATCHDOG_MARGIN.as_secs() as u32);
+    program.timeout_seconds.saturating_add(margin)
+}
+
+/// After a failed or stopped program: kill the task group, wait for it to
+/// empty, ask the watchdog to verify that, and wait a bounded time for it to
+/// exit successfully.
 fn finish_watchdog(
     system: &System,
     group: &super::cgroups::Group,
@@ -747,7 +783,7 @@ fn finish_watchdog(
     deadline: Instant,
 ) -> Result<()> {
     use std::io::Write;
-    let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let deadline = deadline.min(Instant::now() + WATCHDOG_MARGIN);
     System { deadline }.kill_group(group)?;
     ensure!(
         system.group_empty(group)?,
@@ -983,6 +1019,7 @@ fn startup_quiescent(store: &Store, operation: &Operation) -> Result<bool> {
 }
 
 fn reconcile_tasks(store: &Store, operation: &Operation, system: &System) -> Result<()> {
+    release_cleanup_space(store, &operation.operation_id)?;
     let journal = store.root.join("journal").join(&operation.operation_id);
     for kind in ["backup", "prepare", "reconcile"] {
         let path = journal.join(format!("{kind}-task.json"));
@@ -4496,6 +4533,26 @@ struct BackupProgress {
     /// and reaper hand-off and is never settled.
     settles: bool,
 }
+
+/// The time at the end of a standalone backup that its program cannot use.
+/// The host proves in it that a stopped program left nothing behind.
+const CLEANUP_RESERVE: Duration = Duration::from_secs(120);
+/// How long that proof may still run after the deadline of the operation.
+pub(super) const CLEANUP_GRACE: Duration = Duration::from_secs(120);
+/// The watchdog of a program that the host stops itself is armed this much
+/// later. It ends the program if the host does not.
+const WATCHDOG_MARGIN: Duration = Duration::from_secs(30);
+
+/// When the host stops the program of a standalone backup, and when its
+/// watchdog does. The watchdog never outlives the operation.
+fn backup_limits(now: Instant, deadline: Instant, timeout_seconds: u32) -> (Instant, Instant) {
+    let remaining = deadline.saturating_duration_since(now);
+    let program = (remaining - CLEANUP_RESERVE.min(remaining / 4))
+        .min(Duration::from_secs(u64::from(timeout_seconds)));
+    let stop = now + program;
+    (stop, deadline.min(stop + WATCHDOG_MARGIN))
+}
+
 impl BackupProgress {
     fn standalone() -> Self {
         Self {
@@ -4510,11 +4567,12 @@ impl BackupProgress {
     fn task_end(&mut self) -> Option<&mut TaskEnd> {
         self.settles.then_some(&mut self.task)
     }
-    /// Only the program's own failure, or a refused export of a completed
-    /// task, can settle; setup, watchdog, deadline and recording failures
+    /// Only the program's own failure, its time limit, or a refused export of
+    /// a completed task can settle; setup, watchdog and recording failures
     /// cannot.
     fn stopped(&self) -> backup_settlement::Stopped {
         match self.stage {
+            BackupStage::Task if self.task.stopped => backup_settlement::Stopped::TimeLimit,
             BackupStage::Task if self.task.program_failed => {
                 backup_settlement::Stopped::ProgramFailed
             }
@@ -4556,10 +4614,27 @@ fn backup(
         fs::read_dir(&directory)?.next().is_none(),
         "backup output directory is not fresh"
     );
-    let deadline =
-        deadline.min(Instant::now() + Duration::from_secs(u64::from(task.timeout_seconds)));
-    let unix =
-        controller::now()? + deadline.saturating_duration_since(Instant::now()).as_secs() as i64;
+    let now = Instant::now();
+    // The program learns the time at which it ends, whoever ends it.
+    let (program_end, task_deadline) = if progress.settles {
+        let (stop, watchdog) = backup_limits(now, deadline, task.timeout_seconds);
+        progress.task.stop_at = Some(stop);
+        (stop, watchdog)
+    } else {
+        let end = deadline.min(now + Duration::from_secs(u64::from(task.timeout_seconds)));
+        (end, end)
+    };
+    // A standalone backup has until the end of the operation for the check of
+    // its export. A backup inside another action keeps the program's limit.
+    let deadline = if progress.settles {
+        deadline
+    } else {
+        program_end
+    };
+    let unix = controller::now()?
+        + program_end
+            .saturating_duration_since(Instant::now())
+            .as_secs() as i64;
     let environment = BTreeMap::from([
         ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
         ("HOME".into(), "/root".into()),
@@ -4583,20 +4658,25 @@ fn backup(
     if operation.phase == "admitted" {
         advance(store, operation, "staging")?;
     }
+    if progress.settles {
+        hold_cleanup_space(store, &operation.operation_id)?;
+    }
     if operation.phase == "staging" {
         advance(store, operation, "jobs")?;
     }
     progress.stage = BackupStage::Task;
-    run_task(
+    let ran = run_task(
         store,
         &operation.operation_id,
         "backup",
         task,
         &input,
         &environment,
-        deadline,
+        task_deadline,
         progress.task_end(),
-    )?;
+    );
+    release_cleanup_space(store, &operation.operation_id)?;
+    ran?;
     progress.stage = BackupStage::Verifying;
     ensure!(
         fs::read_dir(&directory)?.count() == 2,
@@ -4651,6 +4731,49 @@ fn backup(
     )
 }
 
+/// The space that the host keeps for itself while a backup program runs. A
+/// program that fills the disk leaves it enough to record the failure and to
+/// remove what the program wrote.
+const CLEANUP_SPACE: u64 = 8 << 20;
+
+fn cleanup_space(store: &Store, operation_id: &str) -> PathBuf {
+    store
+        .root
+        .join("journal")
+        .join(operation_id)
+        .join("cleanup-space")
+}
+
+/// Called before the operation counts as started, so a full disk still ends
+/// it as failed.
+fn hold_cleanup_space(store: &Store, operation_id: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = cleanup_space(store, operation_id);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)?;
+    // Written bytes and not a length, so that the blocks really belong to it.
+    let block = vec![0_u8; 1 << 20];
+    let held = (0..CLEANUP_SPACE >> 20)
+        .try_for_each(|_| file.write_all(&block))
+        .and_then(|()| file.sync_data());
+    if held.is_err() {
+        let _ = fs::remove_file(&path);
+    }
+    held.context("cannot reserve disk space for the cleanup of a backup")
+}
+
+fn release_cleanup_space(store: &Store, operation_id: &str) -> Result<()> {
+    match fs::remove_file(cleanup_space(store, operation_id)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 fn backup_pointer(store: &Store, installed: &Installed) -> Result<PathBuf> {
     Ok(store.root.join("backups").join(format!(
         "{}.json",
@@ -4701,7 +4824,7 @@ fn standalone_backup(
         installed,
         pointer,
         watchdog_exited: progress.task.watchdog_exited,
-        deadline: job.deadline,
+        deadline: job.deadline + CLEANUP_GRACE,
     };
     let saved = operation.backup.is_some();
     Err(settlement_error(
@@ -6114,6 +6237,7 @@ mod recovery_tests {
             task: TaskEnd {
                 program_failed,
                 watchdog_exited: true,
+                ..TaskEnd::default()
             },
             settles: true,
         };
@@ -6126,6 +6250,62 @@ mod recovery_tests {
         ] {
             assert_eq!(progress(stage, program_failed).stopped(), expected);
         }
+    }
+
+    /// The program of a standalone backup ends early enough for the proof, its
+    /// watchdog comes after it, and neither outlives the operation.
+    #[test]
+    fn a_backup_program_leaves_time_for_its_cleanup() {
+        let now = Instant::now();
+        let limits = |remaining, timeout| {
+            let (stop, watchdog) =
+                backup_limits(now, now + Duration::from_secs(remaining), timeout);
+            ((stop - now).as_secs(), (watchdog - now).as_secs())
+        };
+        assert_eq!(limits(1500, 1500), (1380, 1410));
+        assert_eq!(limits(900, 900), (780, 810));
+        // The policy's own limit is smaller than the time of the operation.
+        assert_eq!(limits(1500, 900), (900, 930));
+        assert_eq!(limits(1500, 1370), (1370, 1400));
+        // A short operation gives a quarter of its time.
+        assert_eq!(limits(180, 90), (90, 120));
+        assert_eq!(limits(12, 90), (9, 12));
+        assert_eq!(limits(0, 90), (0, 0));
+        // The same request limit as the program limit: the longest lifetime
+        // that the task accepts is not smaller than its watchdog.
+        let end = TaskEnd {
+            stop_at: Some(now),
+            ..TaskEnd::default()
+        };
+        let program: ProtectedTask = serde_json::from_value(json!({
+            "program":"/x","sha256":"x","timeout_seconds":900,"max_export_bytes":1,"services":[]
+        }))
+        .unwrap();
+        assert_eq!(task_seconds(&program, Some(&end)), 930);
+        assert_eq!(task_seconds(&program, Some(&TaskEnd::default())), 900);
+        assert_eq!(task_seconds(&program, None), 900);
+    }
+
+    #[test]
+    fn the_space_for_a_cleanup_is_held_once_and_released_always() {
+        let fixture = ExportFixture::new();
+        let id = &fixture.operation.operation_id;
+        let path = cleanup_space(&fixture.store, id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        release_cleanup_space(&fixture.store, id).unwrap();
+        hold_cleanup_space(&fixture.store, id).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), CLEANUP_SPACE);
+        assert!(hold_cleanup_space(&fixture.store, id).is_err());
+        release_cleanup_space(&fixture.store, id).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_backup_stopped_at_its_time_limit_can_settle() {
+        let mut progress = BackupProgress::standalone();
+        progress.stage = BackupStage::Task;
+        progress.task_end().unwrap().stopped = true;
+        assert_eq!(progress.stopped(), backup_settlement::Stopped::TimeLimit);
     }
 
     /// Only a standalone backup asks `run_task` to finish the watchdog of a

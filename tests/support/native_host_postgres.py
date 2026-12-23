@@ -191,6 +191,8 @@ def prepare(report):
         raise ValueError('owner alias rotation silently restarted PostgreSQL')
     import fixture_backup
     fixture_backup.capture_postgres(report)
+    import fixture_backup_limit
+    fixture_backup_limit.stopped_dump(report)
     report['postgres']={'release_digest':receipt['release_digest'],'base_reference':BASE,'image':artifact['config_digest']}
     report['checks'].update({'real_postgresql_api_dag':'passed','immutable_postgresql_base':'passed',
         'postgresql_rows_preserved_by_secret_rotation':'passed','initialized_postgresql_credentials_unchanged':'passed'})
