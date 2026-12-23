@@ -81,6 +81,9 @@ jobs:
           platform: ${{ matrix.platform }}
           arch: ${{ matrix.arch }}
           tag: ${{ needs.plan.outputs.tag }}
+      # Pull requests do not run Trivy, so a release checks all locked dependencies here.
+      - if: matrix.platform == 'Linux' && matrix.arch == 'x86_64'
+        run: mise run trivy
 
   accept:
     name: Attest the native build

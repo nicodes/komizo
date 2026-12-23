@@ -8,7 +8,7 @@
 "node" = "26.7.0"
 "actionlint" = "1.7.12"
 
-"github:nicodes/akros" = "0.8.0"
+"github:nicodes/akros" = "0.10.1"
 gh = "2.83.0"
 gitleaks = "8.30.1"
 
@@ -88,12 +88,14 @@ run = [
 ]
 
 [tasks."test:security"]
-description = "Scan source and the Rust inventory"
+description = "Scan source, and fail for new advisories about the Rust dependencies"
+run = "akros recipe security --cargo"
+
+[tasks.trivy]
+description = "Scan all locked dependencies with Trivy; the daily Security workflow runs this"
 run = [
-  "akros recipe security",
   "bash tests/support/trivy-db.sh",
   "trivy fs --skip-db-update --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --skip-dirs .artifacts .",
-  "cargo audit --file Cargo.lock",
 ]
 
 [tasks.clean]
