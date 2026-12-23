@@ -305,7 +305,9 @@ def stopped_dump(report):
         holder.kill();holder.wait()
         for pid in sessions()-known:fixture_postgres.query('SELECT pg_terminate_backend('+str(int(pid))+')')
         write(ROOT/'stopped-dump.json',results);print('Stopped dump '+json.dumps(results,sort_keys=True),flush=True)
-    backup.capture('pgbox',report,'postgresql-package-v2')
+    # The owner restores one export of each application, so this one is not in
+    # the report.
+    backup.capture('pgbox',{},'postgresql-package-v2')
     if fixture_postgres.query('SELECT count(*) FROM evidence')!=rows:raise ValueError('a stopped dump changed the rows')
     report['checks'].update({'stopped_dump_leaves_no_session':'passed','backup_after_a_stopped_dump':'passed'})
 
