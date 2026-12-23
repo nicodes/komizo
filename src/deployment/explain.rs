@@ -195,12 +195,16 @@ pub fn after(repair: &Value, access: &Access<'_>) -> String {
             .into()
     };
     match repair["then"].as_str().unwrap_or("") {
-        "start_previous" => {
-            format!("  Then start the old release again. It is still installed:\n    {start}\n")
+        then @ ("start_previous" | "start_installed") => {
+            let release = if then == "start_previous" {
+                "old release again. It is still installed:"
+            } else {
+                "installed release again:"
+            };
+            format!(
+                "  Then repair the cause, and start the {release}\n    {start}\n  Or deploy a corrected release. {deploy}\n    {start}\n"
+            )
         }
-        "start_installed" => format!(
-            "  Then repair the cause, and start the installed release again:\n    {start}\n  Or deploy a corrected release. {deploy}\n    {start}\n"
-        ),
         "deploy" => {
             let changed = jobs(repair)
                 .map(|job| format!("\"{}\"", job.job))
@@ -297,7 +301,7 @@ mod tests {
             (
                 sample("recover", "start_previous", json!([])),
                 "start the old release again",
-                vec![recover.clone(), start.clone()],
+                vec![recover.clone(), start.clone(), start.clone()],
             ),
             (
                 sample("recover", "start_installed", json!([])),

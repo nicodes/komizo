@@ -530,7 +530,7 @@ CASES = {
     'plain-job-fails': case('10', PLAIN, 'the job exits with 7', HELD, lambda n: plain(n, command='exit 7'),
         reason='job_failed'),
     'plain-job-timeout': case('9', PLAIN, 'the job exceeds its time; no data contract', HELD,
-        lambda n: plain(n, command='sleep 60', timeout_seconds=12), reason='job_uncertain'),
+        lambda n: plain(n, command='while :; do :; done', timeout_seconds=12), reason='job_uncertain'),  # The image has no sleep.
     'pg-job-gone': case('9', DATABASE, 'the job exceeds its time, then its container is lost', HELD,
         lambda n: database(n, after='sleep 60', timeout=12), reason='job_uncertain', gone=True),
     'pg-good-contract': case('12', DATABASE, 'the job passed, then one failure; the release is good, with a different data contract', HELD,
@@ -957,13 +957,7 @@ def owner(app, value, gone=False):
     if gone and repair['logs']:
         raise ValueError('the lost container has a log: ' + json.dumps(repair))
     then, good = repair['then'], GOOD[app](label('good'))
-    if then == 'start_previous' and 'login' not in value['how']:
-        person.type(commands[0])
-        answers(app, value['before']['installed']['release_digest'])
-        if app == DATABASE:
-            backup()
-        accepted(app, good)
-    elif then == 'start_installed':
+    if then in {'start_previous', 'start_installed'}:
         # It runs if the cause is gone. If not, Komizo explains that failure too.
         code, out, text = person.type(commands[0], ok=False)
         if not code:

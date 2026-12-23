@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 880807945ee45fe9957f701afb0a14bffeea88f86dd47b9cc021c00ad1097afe -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 7fd23547b11680b6acc85d1d79ca7bc626bb4e59be14c91ef058af1d3576ebe7 -->
 
 # komizo
 
@@ -545,9 +545,9 @@ komizo operation show OPERATION_ID --host server.example
 | Reason | What the application does now | Commands that end it |
 | --- | --- | --- |
 | `job_failed`: a job ended with an exit code that is not zero | It is stopped. The data can be changed. | `recover` with evidence. Then deploy a release with a corrected job, and `start`. |
-| `job_uncertain`: a job started and has no exit code, for example after its time limit or a reset of the host | It is stopped. The data can be changed. | `recover` with evidence. Then deploy a release with a corrected job, and `start`. |
+| `job_uncertain`: a job started, and Komizo did not see it end, for example after its time limit or a reset of the host | It is stopped. The data can be changed. | `recover` with evidence. Then deploy a release with a corrected job, and `start`. |
 | `data_may_have_changed`, `data_service_started`, `backup_missing`, `policy_refuses`, `files_missing`, `deadline_exceeded`, `previous_not_running` | It is stopped. The new release is still installed. | `recover`. If all jobs passed and the cause is gone, `start` runs the installed release. If not, deploy a corrected release, and `start`. |
-| `return_failed`: all facts were proven, but the old release did not start | It is stopped. In most cases the old release is installed again. | Repair the cause. Then `recover` and `start`. |
+| `return_failed`: all facts were proven, but the old release did not start | It is stopped. In most cases the old release is installed again. | Repair the cause. Then `recover` and `start`. If the old release cannot run any more, `recover`, deploy a corrected release, and `start`. |
 | `new_release_not_stopped`, `installed_changed` | One container can still run. | `stop`. Then ask again. |
 
 A deployment to a held instance is refused until `recover` is done. After that, the instance is still stopped, so a deployment only prepares its release. `start` then runs it.
@@ -561,7 +561,7 @@ komizo recover --host server.example --application mailroom --operation OPERATIO
 
 The first command changes nothing on the host. It writes the job, its identity, its container and its end into the file, but no setting, command or secret. Look at the data, and write in the field `found` what is there. The second command sends the file. The host compares each fact again, and proves that the container of the job is stopped or gone. If one fact is different, it refuses. The file is valid for one day.
 
-The job then counts as failed. **Komizo never runs the same job again.** A release that contains it is refused with the reason `job_must_change`, before the running release stops. Change the image, the command, the settings or the secret of the job, and deploy again.
+The job then counts as failed. If nobody knows its exit code, `operation show` says so: `"exit_code": null` and `"ended_by_owner_evidence": true`. **Komizo never runs the same job again.** A release that contains it is refused with the reason `job_must_change`, before the running release stops. Change the image, the command, the settings or the secret of the job, and deploy again.
 
 Komizo starts the old release only if it can prove all of these facts:
 
