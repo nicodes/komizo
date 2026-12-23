@@ -105,16 +105,54 @@ pub fn maintenance_lease(
     application: &str,
     instance: &str,
 ) -> Result<Option<MaintenanceLease>> {
+    background_lease(store, application, instance, Duration::ZERO)
+}
+
+/// How long one service observation waits for another one of its instance.
+const SERVICE_LEASE_WAIT: Duration = Duration::from_secs(5);
+
+/// The services of one instance share its lease, and one observation needs the
+/// lease several times. Without a wait, the health checks of the other services
+/// can win each time, and a stopped service stays off. An admitted operation
+/// still goes first: then this returns nothing at once.
+pub fn service_lease(
+    store: &Store,
+    application: &str,
+    instance: &str,
+) -> Result<Option<MaintenanceLease>> {
+    background_lease(store, application, instance, SERVICE_LEASE_WAIT)
+}
+
+fn background_lease(
+    store: &Store,
+    application: &str,
+    instance: &str,
+    wait: Duration,
+) -> Result<Option<MaintenanceLease>> {
     let key = (
         store.root.clone(),
         Store::instance_key(application, instance)?,
     );
-    let (mutex, _) = maintenance_owners();
+    let deadline = Instant::now() + wait;
+    let (mutex, changed) = maintenance_owners();
     let mut owners = mutex
         .lock()
         .map_err(|_| anyhow!("maintenance lease registry failed"))?;
-    if owners.held.contains(&key) || owners.waiting.contains_key(&key) {
-        return Ok(None);
+    loop {
+        if owners.waiting.contains_key(&key) {
+            return Ok(None);
+        }
+        if !owners.held.contains(&key) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(None);
+        }
+        owners = changed
+            .wait_timeout(owners, remaining)
+            .map_err(|_| anyhow!("maintenance lease registry failed"))?
+            .0;
     }
     let Some(guard) = store.try_lock(application, instance)? else {
         return Ok(None);
@@ -961,6 +999,61 @@ mod lease_tests {
         );
         drop(maintenance);
         assert!(store.lock("example", "production").is_ok());
+    }
+
+    #[test]
+    fn a_service_observation_waits_for_another_one_but_never_for_an_operation() {
+        let (_directory, store) = store();
+        let key = (
+            store.root.clone(),
+            Store::instance_key("example", "production").unwrap(),
+        );
+        // One round starts the observations of all services at the same moment.
+        // The one that loses the lease must get it after the other one.
+        for _ in 0..5 {
+            let held = service_lease(&store, "example", "production")
+                .unwrap()
+                .unwrap();
+            let waiting_store = store.clone();
+            let waiting = std::thread::spawn(move || {
+                service_lease(&waiting_store, "example", "production")
+                    .unwrap()
+                    .is_some()
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held);
+            assert!(waiting.join().unwrap());
+        }
+        // An operation goes first: the observation does not wait for it, if it
+        // runs already or if it waits for the lease.
+        let started = Instant::now();
+        let operation = store.lock("example", "production").unwrap();
+        assert!(
+            service_lease(&store, "example", "production")
+                .unwrap()
+                .is_none()
+        );
+        drop(operation);
+        let held = maintenance_lease(&store, "example", "production")
+            .unwrap()
+            .unwrap();
+        let change = |waiting: bool| {
+            let mut owners = maintenance_owners().0.lock().unwrap();
+            if waiting {
+                owners.waiting.insert(key.clone(), 1);
+            } else {
+                owners.waiting.remove(&key);
+            }
+        };
+        change(true);
+        assert!(
+            service_lease(&store, "example", "production")
+                .unwrap()
+                .is_none()
+        );
+        change(false);
+        assert!(started.elapsed() < SERVICE_LEASE_WAIT);
+        drop(held);
     }
 
     #[test]
