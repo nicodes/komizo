@@ -58,6 +58,9 @@ impl Inspections {
     fn forget(&mut self, application: &str, instance: &str, now: Instant) {
         self.seen
             .retain(|(a, i, _), _| a != application || i != instance);
+        // No inspection takes this long, so an older time decides nothing.
+        self.operations
+            .retain(|_, at| now.saturating_duration_since(*at) < LONGEST);
         self.operations
             .insert((application.to_owned(), instance.to_owned()), now);
     }

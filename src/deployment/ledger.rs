@@ -266,7 +266,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
-        let store = Store::new(directory.path().to_owned()).unwrap();
+        let store = Store::new(directory.path().canonicalize().unwrap()).unwrap();
         (directory, store)
     }
     /// The clock after `seconds`, so that a test need not wait.
@@ -276,6 +276,11 @@ mod tests {
             wall + Duration::from_secs(seconds),
             tick + Duration::from_secs(seconds),
         )
+    }
+    /// A test with a later clock says that time passed, so it must also pass
+    /// for the kernel: its times are only as fine as its tick.
+    fn pass() {
+        std::thread::sleep(Duration::from_millis(50));
     }
     fn open(store: &Store, seconds: u64) -> Vec<String> {
         let found = unresolved_at(store, "alpha", "production", later(seconds)).unwrap();
@@ -353,11 +358,13 @@ mod tests {
         }
         assert!(open(&store, 10).is_empty());
         assert_eq!(closed(&store), ["a", "b"]);
+        pass();
         // Core itself writes it.
         store
             .save_operation(&operation("a", "needs_reconciliation"))
             .unwrap();
         assert_eq!(open(&store, 11), ["a"]);
+        pass();
         // Another writer replaces the file, and Core does not know it.
         let path = store
             .root
@@ -374,6 +381,7 @@ mod tests {
         let (_directory, store) = fixture();
         store.create_operation(&operation("a", "ready")).unwrap();
         assert!(open(&store, 10).is_empty());
+        pass();
         let path = store
             .root
             .join("operations")
@@ -391,6 +399,7 @@ mod tests {
         let (_directory, store) = fixture();
         store.create_operation(&operation("a", "ready")).unwrap();
         assert!(open(&store, 10).is_empty());
+        pass();
         let operations = store.root.join("operations");
         let bad = operations.join(format!("{}.json", "b".repeat(32)));
         store::atomic(&bad, b"{", 0o600).unwrap();
