@@ -458,6 +458,9 @@ def main():
                 stage('compare', 'after-rollback', 'upgraded-again')
                 check('answers_from_outside_upgraded_again', True, rows=outside(https_port, ca))
                 stage('udp', timeout=1200, check_name='udp_behind_ufw')
+                # 5. After a UDP release, the older release can no longer start: the point of no return.
+                stage('swap', 'komizo-box-' + args.old, 'refused', check_name='rollback_refused_after_udp')
+                swap(args.new, 'after-refused-rollback')
                 stage('restart-after-kill', 'pgbox', 'api', check_name='automatic_restart_final')
                 stage('snapshot', 'final')
                 check('answers_from_outside_final', True, rows=outside(https_port, ca))

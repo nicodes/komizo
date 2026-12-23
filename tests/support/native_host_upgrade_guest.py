@@ -39,7 +39,7 @@ WATCHED = ['/var/lib/komizo', '/etc/komizo', '/etc/komizo-proxy', '/etc/init.d',
     '/etc/containers', '/etc/ssh/sshd_config.d', '/etc/ssh/komizo-submit', '/usr/local/libexec', '/usr/local/bin',
     '/etc/sysctl.d', '/etc/conf.d', '/etc/ufw']
 BEFORE_RULES = Path('/etc/ufw/before.rules')
-MARKER = '# komizo-upgrade-trial: public UDP forward'
+MARKER = 'Komizo public UDP forward'
 
 
 def report():
@@ -79,36 +79,47 @@ def version():
 
 # ----- host setup, as the v0.6.13 README describes it, behind UFW -----
 
+SAME_BRIDGE = ('# BEGIN same-bridge container traffic\n'
+    '-A {chain} -i podman+ -o podman+ -m physdev --physdev-is-bridged -j ACCEPT\n'
+    '# END same-bridge container traffic\n')
+
+
+def insert_before_commit(path, block):
+    lines = path.read_text().splitlines(keepends=True)
+    index = max(i for i, line in enumerate(lines) if line.strip() == 'COMMIT')
+    path.write_text(''.join(lines[:index]) + block + ''.join(lines[index:]))
+
+
 def firewall():
-    """The owner's firewall: UFW denying incoming and routed traffic by default."""
+    """An owner's UFW firewall: deny incoming and routed traffic, allow container DNS, egress and same-bridge traffic."""
     installed = run(['apk', 'add', '--no-interactive', 'ufw'], ok=False, timeout=180)
     if installed.returncode:
         raise ValueError('ufw could not be installed: ' + installed.stderr.decode(errors='replace')[-1024:])
     device, address = fixture_udp.uplink()
     steps = [['ufw', 'default', 'deny', 'incoming'], ['ufw', 'default', 'allow', 'outgoing'],
-        ['ufw', 'default', 'deny', 'routed'], ['ufw', 'allow', '22/tcp'], ['ufw', 'allow', '80/tcp'],
-        ['ufw', 'allow', '443/tcp']]
-    # One route rule lets the container bridges reach the outside. Prefer the
-    # interface wildcard; Netavark's default subnets are the fallback.
-    bridges = [['ufw', 'route', 'allow', 'in', 'on', 'podman+', 'out', 'on', device],
-        ['ufw', 'route', 'allow', 'from', '10.88.0.0/14', 'out', 'on', device]]
+        ['ufw', 'default', 'deny', 'routed'], ['ufw', 'allow', '22/tcp'],
+        ['ufw', 'allow', '80/tcp', 'comment', 'HTTP'], ['ufw', 'allow', '443/tcp', 'comment', 'HTTPS'],
+        ['ufw', 'allow', 'in', 'on', 'podman+', 'to', 'any', 'port', '53', 'proto', 'udp', 'comment', 'container DNS'],
+        ['ufw', 'allow', 'in', 'on', 'podman+', 'to', 'any', 'port', '53', 'proto', 'tcp', 'comment', 'container DNS'],
+        ['ufw', 'route', 'allow', 'in', 'on', 'podman+', 'out', 'on', device, 'comment', 'container egress']]
     results = []
-    def attempt(step):
+    for step in steps:
         value = run(step, ok=False)
         results.append({'command': ' '.join(step), 'code': value.returncode,
             'output': (value.stdout + value.stderr).decode(errors='replace')[-512:]})
-        return value.returncode == 0
-    for step in steps:
-        if not attempt(step):
+        if value.returncode:
             raise ValueError('ufw setup failed: ' + json.dumps(results[-1]))
-    if not any(attempt(step) for step in bridges):
-        raise ValueError('ufw has no route rule for the container bridges: ' + json.dumps(results[-2:]))
+    insert_before_commit(BEFORE_RULES, SAME_BRIDGE.format(chain='ufw-before-forward'))
+    insert_before_commit(Path('/etc/ufw/before6.rules'), SAME_BRIDGE.format(chain='ufw6-before-forward'))
     run(['ufw', '--force', 'enable'], timeout=60)
     run(['rc-update', 'add', 'ufw', 'default'], ok=False)
     status = run(['ufw', 'status', 'verbose']).stdout.decode(errors='replace')
     return {'device': device, 'address': address, 'steps': results, 'status': status,
         'package': run(['apk', 'info', '--installed', '-v', 'ufw']).stdout.decode().strip(),
-        'iptables': run(['iptables', '--version']).stdout.decode().strip()}
+        'iptables': run(['iptables', '--version']).stdout.decode().strip(),
+        'ip_forward': Path('/proc/sys/net/ipv4/ip_forward').read_text().strip(),
+        'br_netfilter': Path('/sys/module/br_netfilter').exists(),
+        'tables': run(['nft', 'list', 'tables'], ok=False).stdout.decode(errors='replace')}
 
 
 def policy(app, *, cpu, memory, pids, backup=None):
@@ -405,12 +416,15 @@ def listener_ready(pid):
     return probe.get('kind') == 'komizo.instance'
 
 
-def swap(candidate):
+def swap(candidate, expect='ready'):
     """Install the selected executable and restart the controller together, as the README says."""
     source_path = ROOT / candidate
     digest = hashlib.sha256(source_path.read_bytes()).hexdigest()
     before = {'version': version(), 'services': services()}
-    old = service_pid('komizo-controller')
+    try:
+        old = service_pid('komizo-controller')
+    except (OSError, ValueError):
+        old = None
     staged = Path('/usr/local/bin/.komizo-box.new')
     shutil.copyfile(source_path, staged)
     staged.chmod(0o755)
@@ -435,6 +449,12 @@ def swap(candidate):
         'restart_seconds': restart_seconds, 'controller_ready_seconds': ready_seconds,
         'log': controller_log()}
     record('swap ' + candidate + ' ' + time.strftime('%H%M%S'), value)
+    if expect == 'refused':
+        # Past the point of no return the older controller must refuse to start.
+        if ready_seconds is not None:
+            raise ValueError('the older controller started on state it cannot read')
+        note('the older controller refused to start, as expected: ' + value['log'][-600:])
+        return
     if restarted.returncode or ready_seconds is None:
         raise ValueError('controller did not come back after the swap: ' + json.dumps(value)[:4096])
     note('swapped to ' + after['version'] + ' in ' + format(ready_seconds, '.2f') + 's')
@@ -594,10 +614,10 @@ def forward_rule(device, address, port):
 
 
 def place_rule(text, rule):
-    """The original before.rules with the rule inserted before its filter table's COMMIT."""
+    """The original before.rules with a marked UDP block inserted before its filter table's COMMIT."""
     lines = text.splitlines()
     index = max(i for i, line in enumerate(lines) if line.strip() == 'COMMIT')
-    return '\n'.join(lines[:index] + [MARKER, rule] + lines[index:]) + '\n'
+    return '\n'.join(lines[:index] + ['# BEGIN ' + MARKER, rule, '# END ' + MARKER] + lines[index:]) + '\n'
 
 
 def ufw_reload():
