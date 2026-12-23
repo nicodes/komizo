@@ -30,18 +30,25 @@ pub(super) fn resume(
         "the interrupted operation needs its owner"
     );
     advance(store, operation, "staging")?;
-    let quick = Instant::now() + Duration::from_secs(60);
-    reconcile_tasks(store, &target, &System { deadline: quick })?;
+    let quick = || Instant::now() + Duration::from_secs(60);
+    reconcile_tasks(store, &target, &System { deadline: quick() })?;
     ensure!(
-        !capture_residue(store, id)?
-            && super::super::cgroups::empty(&super::super::cgroups::task_group("prepare", id)?)?,
+        super::super::cgroups::empty(&super::super::cgroups::task_group("prepare", id)?)?,
         "a protected task of the interrupted operation needs its owner"
     );
-    advance(store, operation, "jobs")?;
+    // The backup of a start leaves its helper records, also after its end. As
+    // in an owner recovery, the original bundle proves that no helper remains.
+    if capture_residue(store, id)? {
+        let cleanup = capture_cleanup(store, &target, job.deadline)?;
+        advance(store, operation, "jobs")?;
+        run_capture_cleanup(store, &target, &operation.operation_id, &cleanup)?;
+    } else {
+        advance(store, operation, "jobs")?;
+    }
     adopt(store, &target)?;
     let finished = match return_record::read(store, id)? {
         Some(record) => planned(store, policy, &target, record, operation)?,
-        None => unplanned(store, &target, quick)?,
+        None => unplanned(store, &target, quick())?,
     };
     ensure!(finished, "the interrupted deployment is held");
     let deadline = Instant::now() + Duration::from_secs(5);
