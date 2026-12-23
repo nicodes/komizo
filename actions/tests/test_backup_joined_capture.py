@@ -80,7 +80,8 @@ class JoinedCapture(unittest.TestCase):
             'ACTIONS_ID_TOKEN_REQUEST_URL': 'https://fixture.actions.githubusercontent.com/token',
             'ACTIONS_ID_TOKEN_REQUEST_TOKEN': 'nonsecret-fixture'}
 
-    def joined(self, change=None):
+    def joined(self, change=None, **limit):
+        limit = limit or {'timeout': 15}
         self.mutation_ran = False
         real_popen = subprocess.Popen
         encoded = json.dumps({n: base64.b64encode(b).decode() for n, b in self.pair.items()})
@@ -91,7 +92,7 @@ class JoinedCapture(unittest.TestCase):
         def produce(stage, descriptors):
             self.stage = stage
             if change is None:
-                return receiver.capture('mailroom', stage, self.environment, pass_fds=descriptors, timeout=15)
+                return receiver.capture('mailroom', stage, self.environment, pass_fds=descriptors, **limit)
             # Mutation is a race fixture, not a replacement for real downloads.
             original = receiver.export_readers
             def changed(*args):
@@ -111,6 +112,17 @@ class JoinedCapture(unittest.TestCase):
         for name, body in self.pair.items():
             self.assertEqual((final / name).read_bytes(), body)
             self.assertEqual((final / name).stat().st_mode & 0o777, 0o600)
+
+    def test_one_backup_can_use_the_whole_time_that_a_host_accepts(self):
+        real, limits = submission.request, []
+        def recorded(*args, **kwargs):
+            body = real(*args, **kwargs); limits.append((body['action'], body['timeout_seconds'])); return body
+        with patch.object(submission, 'request', recorded):
+            # The backup command uses the default of the receiver.
+            self.assertEqual(self.joined(timeout=receiver.capture.__kwdefaults__['timeout']), 'export')
+        self.assertEqual([action for action, _ in limits], ['inspect', 'backup', 'export', 'export'])
+        for action, seconds in limits:
+            with self.subTest(action=action): self.assertTrue(1440 < seconds <= 1500, seconds)
 
     def test_final_ciphertext_or_receipt_corruption_refuses_without_publication(self):
         for name in self.pair:

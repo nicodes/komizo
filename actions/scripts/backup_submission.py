@@ -97,7 +97,7 @@ def export_header(raw, request, expected):
     return value
 
 
-def download(config, request, expected, target, *, timeout=900, arguments=None, pass_fds=()):
+def download(config, request, expected, target, *, timeout=1500, arguments=None, pass_fds=()):
     if request.get('action') != 'export' or request.get('export_name') != expected['name']:
         raise ValueError('ciphertext retrieval requires an exact export request')
     argv = arguments or submission.ssh_arguments(config)
@@ -149,7 +149,7 @@ def download(config, request, expected, target, *, timeout=900, arguments=None, 
         for pipe in [process.stdin, process.stdout, process.stderr]: pipe.close()
 
 
-def capture(project, stage, environment, *, pass_fds=(), timeout=900):
+def capture(project, stage, environment, *, pass_fds=(), timeout=1500):
     owned_parent(stage, pass_fds)
     deadline = time.monotonic() + timeout
     def remaining():

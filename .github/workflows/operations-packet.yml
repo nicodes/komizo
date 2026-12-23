@@ -21,7 +21,7 @@ name: Operations packet
       timeout-minutes:
         description: Original protected runner deadline from the application
         type: number
-        default: 30
+        default: 40
       backup-upload:
         description: Also retain the encrypted pair in the configured object store
         type: boolean

@@ -506,6 +506,17 @@ To retire production, stop the instance and inspect its installed release and vo
 
 Protected backup bundles capture the actual installed descriptor and data, encrypt snapshots to the owner's public recovery certificate and export exact ciphertext/receipt pairs. The private recovery key stays with the owner. Retained data can be captured when an API never started. Migration or credential recovery requires independently verified owner evidence.
 
+Four time limits apply to a requested backup. Each one must leave time for the limits above it:
+
+| Limit | Set in | Value | It covers |
+| --- | --- | --- | --- |
+| Program | `backup.timeout_seconds` in the application's host policy | 1 to 1500 seconds | The backup program only |
+| Core | `timeout_seconds` in the request, and `operation_timeout_seconds` in the policy | At most 1500 seconds each; the smaller one counts | The program and the checks after it |
+| Client | `packet_backup.py capture` in the workflows | 1500 seconds, not configurable | The inspection, the operation in Core and the download |
+| Job | `timeout-minutes` of the caller workflow | `operations-packet.yml`: 40 minutes by default, at most 45. `deploy-packet.yml`: 35 minutes by default, at most 180 | Everything, with an upload of at most 10 minutes and, in a deployment, the deployment itself |
+
+The client sends Core the time that it has left, and never more than the job has left. So a program limit near 1500 seconds leaves no time for the download: 1200 seconds is a good maximum. For a deployment with a long backup, set `timeout-minutes` to the time of the backup, the upload and the deployment together. A longer time in the client or the job does not make the program limit longer.
+
 A requested backup whose program fails, or whose export is refused after the program succeeded, ends as `failed` when the host proves before the operation's deadline that it left nothing behind: no backup record was saved and the instance's backup and installed records are unchanged, the task's resource group is gone and its watchdog exited, any capture helpers and plaintext staging were removed by the bundle's own cleanup task inside the operation, no job of the instance is running, and the partial export was deleted. Later backups and deploys are then admitted without owner action. Otherwise, and whenever the controller stops during a backup, the operation awaits owner reconciliation and blocks the instance's other requests until an owner `recover` resolves it. A failure recorded after the backup task started keeps its phase, code and reason either way: `task_failed` with the program's exit code or signal when the program failed, and `unclassified` for a refused export. The `context` of its owner-only failure record begins with `failed backup left nothing behind:` when it ended as `failed`, or `failed backup awaits owner reconciliation:` followed by the proof that did not hold, such as `captures not proven`, when it blocks. A backup taken as part of another action, such as Start before a migration, always awaits owner reconciliation when it fails.
 
 Secret values live in private immutable versions. Owner `secret-set` requests contain a finite `secret_updates` batch with expected generations. Komizo validates the complete batch and changes policy references in one atomic commit. Installed secret snapshots remain immutable until a later activation.

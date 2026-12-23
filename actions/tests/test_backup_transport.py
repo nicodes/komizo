@@ -77,6 +77,13 @@ class AtomicBackupPublication(unittest.TestCase):
         self.assertEqual((original / 'foreign').read_bytes(), b'foreign')
         self.assertEqual((original.with_name('retained') / 'retained-evidence').read_bytes(), b'preserve')
 
+    def test_capture_admits_only_a_deadline_that_a_host_accepts(self):
+        for timeout in [0, 1501, 1500.0, True]:
+            def unexpected(*_): self.fail('capture must not run without a bounded deadline')
+            with self.subTest(timeout=timeout), self.assertRaises(ValueError):
+                transport.capture(self.root, Path('.artifacts/backup'), 'mailroom', unexpected, timeout=timeout)
+        self.assertEqual(transport.capture(self.root, Path('.artifacts/backup'), 'mailroom', self.produce, timeout=1500), 'export')
+
     def test_parent_symlinks_platform_and_storage_authority_refuse(self):
         with patch.object(transport.sys, 'platform', 'darwin'), self.assertRaises(RuntimeError): self.capture()
         with patch.dict(os.environ, {'AWS_SECRET_ACCESS_KEY': 'fixture'}), self.assertRaises(ValueError): self.capture()
