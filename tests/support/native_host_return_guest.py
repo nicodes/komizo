@@ -37,6 +37,8 @@ CADDY = Path('/usr/local/bin/caddy')
 FILLER = Path('/var/lib/komizo-return-filler')
 # The owner of the host types each printed command here, on the guest itself.
 OWNER = Path('/root/owner')
+# Each answer to a deployment, byte for byte, for the delivery actions of older pins.
+ANSWERS = ROOT / 'answers.jsonl'
 HOST = '127.0.0.1'
 
 
@@ -229,6 +231,10 @@ def submit(body):
         value = json.loads(result.stdout)
     except ValueError:
         raise ValueError('submit returned no JSON: ' + result.stderr.decode(errors='replace')[-2048:]) from None
+    if body['action'] == 'deploy':
+        with ANSWERS.open('a') as output:
+            output.write(json.dumps({'request': {key: body[key] for key in ['action', 'application', 'instance', 'release_digest', 'nonce']},
+                'stdout': result.stdout.decode(), 'stderr': result.stderr.decode(errors='replace')}) + '\n')
     value['diagnostics'] = [json.loads(line) for line in result.stderr.splitlines()
         if line.startswith(b'{"kind":"komizo.diagnostic"')]
     return value
@@ -1103,6 +1109,8 @@ def cases(kind='failures'):
 def evidence():
     value = report()
     value['containers'] = podman('ps', '--all', '--format', '{{.Names}} {{.Status}}', ok=False).stdout.decode()[-8192:]
+    # A reset of the guest can cut the last line off.
+    value['answers'] = [json.loads(line) for line in ANSWERS.read_text().splitlines() if line.endswith('}')]
     print(json.dumps(value, sort_keys=True))
 
 

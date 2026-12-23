@@ -3,7 +3,7 @@
     "previous_not_running": "the old release was not running before the deployment",
     "new_release_not_stopped": "Komizo could not prove that the new release has stopped",
     "job_failed": "a job of the new release failed, so the data may have changed",
-    "job_uncertain": "a job of the new release started, and nobody knows how it ended",
+    "job_uncertain": "a job of the new release started, and Komizo did not see it end",
     "data_service_started": "a service that holds the data started with a new image, new settings or new secrets",
     "data_may_have_changed": "the new release can have changed the data, and the data contracts do not say that the old release accepts it",
     "backup_missing": "the backup from before the stop is not the current one or is not complete",
