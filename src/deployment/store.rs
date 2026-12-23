@@ -802,13 +802,16 @@ impl Store {
         }
         atomic(&path, &document.canonical, 0o600)
     }
-    pub fn release(&self, digest_value: &str) -> Result<ReleaseDocument> {
+    pub(super) fn release_path(&self, digest_value: &str) -> Result<PathBuf> {
         ensure!(digest(digest_value), "invalid release identity");
+        Ok(self
+            .root
+            .join("releases")
+            .join(format!("{}.json", &digest_value[7..])))
+    }
+    pub fn release(&self, digest_value: &str) -> Result<ReleaseDocument> {
         let doc = read_release(&read_protected(
-            &self
-                .root
-                .join("releases")
-                .join(format!("{}.json", &digest_value[7..])),
+            &self.release_path(digest_value)?,
             MAX_DOCUMENT_BYTES,
         )?)?;
         ensure!(

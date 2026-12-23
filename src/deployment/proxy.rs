@@ -15,6 +15,7 @@ use std::{
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -228,29 +229,38 @@ pub fn asset_root(document: &ReleaseDocument) -> PathBuf {
 }
 
 pub fn instances(store: &Store) -> Result<Vec<Installed>> {
-    let mut records = Vec::new();
+    instance_files(store)?
+        .iter()
+        .map(|path| instance(store, path))
+        .collect()
+}
+
+/// Each complete record of the instance ledger.
+pub(super) fn instance_files(store: &Store) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
     for entry in fs::read_dir(store.root.join("instances"))? {
         let path = entry?.path();
-        if store::pending(&path, MAX_DOCUMENT_BYTES as u64)? {
-            continue;
+        if !store::pending(&path, MAX_DOCUMENT_BYTES as u64)? {
+            paths.push(path);
         }
-        let record: Installed =
-            serde_json::from_slice(&store::read_protected(&path, MAX_DOCUMENT_BYTES)?)?;
-        ensure!(
-            path.file_name().and_then(|p| p.to_str())
-                == Some(&format!(
-                    "{}.json",
-                    Store::instance_key(&record.application, &record.instance)?
-                )),
-            "instance ledger scope changed"
-        );
-        records.push(
-            store
-                .installed(&record.application, &record.instance)?
-                .ok_or_else(|| anyhow!("instance ledger disappeared"))?,
-        );
     }
-    Ok(records)
+    Ok(paths)
+}
+
+pub(super) fn instance(store: &Store, path: &Path) -> Result<Installed> {
+    let record: Installed =
+        serde_json::from_slice(&store::read_protected(path, MAX_DOCUMENT_BYTES)?)?;
+    ensure!(
+        path.file_name().and_then(|p| p.to_str())
+            == Some(&format!(
+                "{}.json",
+                Store::instance_key(&record.application, &record.instance)?
+            )),
+        "instance ledger scope changed"
+    );
+    store
+        .installed(&record.application, &record.instance)?
+        .ok_or_else(|| anyhow!("instance ledger disappeared"))
 }
 
 pub fn upstreams(
@@ -277,7 +287,7 @@ fn upstreams_background(
             name,
         );
         let limits = &document.release.workload.services[name].limits;
-        match super::inspections::recall(record, scope, limits) {
+        match super::inspections::glance_in_round(record, scope, limits) {
             Some(value) => Ok(Some((*value).clone())),
             None => {
                 engine.owned_container(record, &installed.application, &installed.instance, name)
@@ -417,7 +427,12 @@ fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<
     let mut body = globals(&policy);
     body.push_str(&platform_site(&policy));
     let mut hosts = BTreeMap::new();
-    for installed in instances(store)?.into_iter().filter(|r| r.desired_running) {
+    let installations = if background {
+        super::ledger::instances(store)?
+    } else {
+        instances(store)?.into_iter().map(Arc::new).collect()
+    };
+    for installed in installations.into_iter().filter(|r| r.desired_running) {
         let unresolved = if background {
             super::ledger::unresolved(store, &installed.application, &installed.instance)?
         } else {
@@ -432,7 +447,11 @@ fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<
         }) {
             continue;
         }
-        let document = store.release(&installed.release_digest)?;
+        let document = if background {
+            super::ledger::release(store, &installed.release_digest)?
+        } else {
+            Arc::new(store.release(&installed.release_digest)?)
+        };
         policy.check_routes(&document.release)?;
         super::tls::require(store, &document, &installed.instance)?;
         for host in document

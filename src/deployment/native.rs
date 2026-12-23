@@ -3439,6 +3439,8 @@ struct Trace {
     running: Option<bool>,
     ineligible: bool,
     steady: bool,
+    /// How long until the next health probe is due.
+    quiet: Option<Duration>,
     restarted: bool,
     healthy: bool,
     force_stuck: Option<&'static str>,
@@ -3514,7 +3516,7 @@ impl Trace {
     fn conclude(&self, scope: &service_maintenance::Scope, result: &Result<()>) {
         if self.steady && result.is_ok() && self.skipped.is_none() {
             if let Some(fingerprint) = &self.fingerprint {
-                service_maintenance::steady_mark(scope, fingerprint.clone());
+                service_maintenance::steady_mark(scope, fingerprint.clone(), self.quiet);
             }
         } else {
             service_maintenance::steady_clear(scope);
@@ -3738,6 +3740,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     let mut probe_attempted = false;
     let mut unhealthy_running = false;
     let mut steady = false;
+    let mut quiet = None;
     // The newest full inspection of this pass, if it says healthy.
     let mut healthy = None;
     let observed = (|| -> Result<Option<bool>> {
@@ -3818,6 +3821,11 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
                 // monitor, AppArmor, exact cgroups and kernel hard limits.
                 let status = before["State"]["Health"]["Status"].as_str().unwrap_or("");
                 steady = status == "healthy";
+                quiet = previous
+                    .as_ref()
+                    .and_then(|record| record["checked_at"].as_i64())
+                    .and_then(|at| u64::try_from(at + i64::from(interval) - now).ok())
+                    .map(Duration::from_secs);
                 if steady && !unchanged {
                     healthy = Some(before.clone());
                 }
@@ -3900,6 +3908,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     trace.no_reading = decision.no_reading;
     trace.skipped = decision.skipped.map(str::to_owned).or(trace.skipped.take());
     trace.steady = decision.steady;
+    trace.quiet = quiet;
     trace.healthy = decision.healthy;
     trace.force_stuck = decision.force_stuck;
     let observed = decision.observed;
@@ -4204,11 +4213,11 @@ fn maintenance_eligible(
 fn maintain_services(store: &Store) -> Result<()> {
     let mut live = BTreeSet::new();
     let mut checked = 0;
-    for installed in proxy::instances(store)? {
+    for installed in super::ledger::instances(store)? {
         if installed.removed || !installed.desired_running {
             continue;
         }
-        let document = store.release(&installed.release_digest)?;
+        let document = super::ledger::release(store, &installed.release_digest)?;
         for service in order(&document)? {
             if !document.release.workload.services.contains_key(&service) {
                 continue;
@@ -4225,8 +4234,9 @@ fn maintain_services(store: &Store) -> Result<()> {
                     .health
                     .is_some(),
             );
-            // A healthy, unchanged service gets a pass every few seconds. In
-            // between, the kernel proves each second that it still runs.
+            // A healthy, unchanged service gets a pass when its next health
+            // probe is due. In between, the kernel proves each second that it
+            // still runs.
             // Anything else keeps the one-second reaction.
             if service_maintenance::steady_skip(
                 &scope,
@@ -4236,7 +4246,7 @@ fn maintain_services(store: &Store) -> Result<()> {
                 .containers
                 .get(&scope.service)
                 .is_some_and(|record| {
-                    inspections::recall(
+                    inspections::glance(
                         record,
                         (&scope.application, &scope.instance, &scope.service),
                         &document.release.workload.services[&scope.service].limits,

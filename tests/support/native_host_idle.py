@@ -87,6 +87,20 @@ def explain(seconds=10):
     part=lambda value:round(100*value/ticks/span,2)
     print('Idle threads '+json.dumps({'daemon_user':part(after[0]-before[0]),'daemon_system':part(after[1]-before[1]),
         'programs':part(sum(after[2:])-sum(before[2:])),'threads':{name:part(new[name]-old[name]) for name in new if new[name]!=old[name]}},sort_keys=True))
+    # The programs that the controller starts, with their arguments.
+    started=run(['timeout',str(seconds*2),'strace','-f','-qq','-s','120','-v','-e','trace=execve','-p',str(pid)],ok=False,timeout=seconds*2+20)
+    programs=collections.Counter()
+    for line in started.stderr.decode(errors='replace').splitlines():
+        found=re.search(r'execve\("([^"]+)", \[(.*?)\]',line)
+        if found:programs[re.sub(r'[a-f0-9]{20,}','ID',re.sub(r'[0-9.]+s"','N"',found[1]+' '+found[2]))[:260]]+=1
+    print('Idle programs in '+str(seconds*2)+' seconds: '+str(sum(programs.values())))
+    for line,count in programs.most_common(30):print('  '+str(count)+' '+line)
+    members=[]
+    for item in GROUP.rglob('cgroup.procs'):
+        for member in item.read_text().split():
+            try:members.append(member+' '+Path('/proc',member,'cmdline').read_bytes().replace(b'\0',b' ').decode(errors='replace')[:100])
+            except OSError:continue
+    print('Idle group members: '+json.dumps(members))
     traced=run(['timeout',str(seconds),'strace','-f','-qq','-s','200','-e','trace=openat,execve,fsync,statx,newfstatat,lstat,stat,unlink,rename','-p',str(pid)],ok=False,timeout=seconds+20)
     calls=collections.Counter()
     for line in traced.stderr.decode(errors='replace').splitlines():
