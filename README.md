@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 4aea84fd8ecd5c6a6afb97ab9022545557699424d2953480ceafe270e4b79053 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 880807945ee45fe9957f701afb0a14bffeea88f86dd47b9cc021c00ad1097afe -->
 
 # komizo
 
@@ -33,6 +33,7 @@ komizo backup --host server.example --application mailroom
 komizo logs --host server.example --application mailroom --service migrate
 komizo operations --host server.example --application mailroom --failed
 komizo operation show OPERATION_ID --host server.example
+komizo recover --host server.example --application mailroom --operation OPERATION_ID
 ```
 
 `--instance` selects `production` or an admitted `pr-N` preview. Logical Backup is available for production instances. If an action fails or its reply is lost, inspect the application before you try again.
@@ -45,7 +46,7 @@ komizo request --host server.example --file request.json
 
 Request files can contain credentials. Keep them private. Requests travel over SSH stdin; secrets and bearer proofs are never command arguments.
 
-`operations` lists the host's operations as a `komizo.operations` document, newest admission first and at most 200, including failed first deploys and previews that `status` does not show. `--unresolved` selects operations that are still running or await owner reconciliation; `--failed` selects operations that ended without success. `operation show` prints one operation's record, admission, failure, protected task evidence, retention records and reconciliation as a `komizo.operation-evidence` document. Both are read-only and take no locks. A journal file that cannot be read is reported in `errors` as `unsafe`, `oversized`, `invalid` or `unreadable`; the rest of the answer is still returned. As root on the host, `komizo-box operations` and `komizo-box operation show OPERATION_ID` print the same documents.
+`operations` lists the host's operations as a `komizo.operations` document, newest admission first and at most 200, including failed first deploys and previews that `status` does not show. `--unresolved` selects operations that are still running or await owner reconciliation; `--failed` selects operations that ended without success. `operation show` prints one operation's record, admission, failure, protected task evidence, retention records, jobs and reconciliation as a `komizo.operation-evidence` document. If the operation needs its owner, `operation show` also prints on stderr why, and the exact commands that work now. Both are read-only and take no locks. A journal file that cannot be read is reported in `errors` as `unsafe`, `oversized`, `invalid` or `unreadable`; the rest of the answer is still returned. As root on the host, `komizo-box operations` and `komizo-box operation show OPERATION_ID` print the same documents.
 
 When a protected task such as a backup program or preview preparation exits unsuccessfully, the host keeps its exit status and the last 16 KiB of its standard error in a root-only journal file, `<task>-diagnostic.json`. The runner waits at most 250 ms for the end of the stream, hands the tail to the controller, and then the task's processes are killed; redaction and the file write happen afterwards. The controller redacts the text against every secret value Komizo knows to be relevant to the task: every installed secret of the application, in any instance, and for preview preparation the preview secret grants it was given. It also redacts any part of a secret of 4 bytes or more that was cut off at either end of the capture. The record says `redacted` only if every one of those secret files was read completely, verified and turned into values. Otherwise it says `unavailable`, the text is not stored, and `unavailable_reason` gives one code: `secret_source_missing`, `secret_source_unsafe` (a link, not a regular file, not owned by root, writable by group or others, or with extra hard links), `secret_source_oversized` (over 128 KiB), `secret_source_unreadable`, `secret_source_changed` (an installed secret no longer matches its recorded digest), `secret_source_not_text`, `grant_inventory_invalid`, `instance_record_unreadable`, `release_record_unreadable` or `too_many_values`. One redaction applies at most 1,024 distinct secret values whose escaped pattern is at most 128 KiB; past either limit the text is `too_many_values`. Only the task's own application counts: its instance records are found by their file name, `<application>--<instance>.json`. Another application's records are never read, and a file whose name attributes it to no application is ignored. A record named for the application that cannot be read or validated makes the text `unavailable`, since it may hold the application's secrets. Redaction is best effort and has known limits. It cannot catch a value that is encoded, transformed or derived from a secret, or a secret the program itself generated or fetched, which Komizo never sees. A grant file the program had only partly written when it failed is redacted only up to what was on disk. Up to 3 trailing bytes of a secret cut off at the end of the capture can remain.
 
@@ -533,6 +534,35 @@ A deployment stops the old release before it starts the new one. If the deployme
 - **The old release runs again.** Komizo stopped the new release, proved that the old release can use the data, and started the old release. The operation ends as `failed`. You can deploy again at once, without `recover`.
 - **The instance is held.** One fact was not proven. All containers of the instance are stopped, and all data is kept. The operation ends as `needs_reconciliation`, and it needs an owner.
 
+#### A held instance and the way out
+
+Ask the host first. It prints the reason and the exact commands for the state that it finds now:
+
+```sh
+komizo operation show OPERATION_ID --host server.example
+```
+
+| Reason | What the application does now | Commands that end it |
+| --- | --- | --- |
+| `job_failed`: a job ended with an exit code that is not zero | It is stopped. The data can be changed. | `recover` with evidence. Then deploy a release with a corrected job, and `start`. |
+| `job_uncertain`: a job started and has no exit code, for example after its time limit or a reset of the host | It is stopped. The data can be changed. | `recover` with evidence. Then deploy a release with a corrected job, and `start`. |
+| `data_may_have_changed`, `data_service_started`, `backup_missing`, `policy_refuses`, `files_missing`, `deadline_exceeded`, `previous_not_running` | It is stopped. The new release is still installed. | `recover`. If all jobs passed and the cause is gone, `start` runs the installed release. If not, deploy a corrected release, and `start`. |
+| `return_failed`: all facts were proven, but the old release did not start | It is stopped. In most cases the old release is installed again. | Repair the cause. Then `recover` and `start`. |
+| `new_release_not_stopped`, `installed_changed` | One container can still run. | `stop`. Then ask again. |
+
+A deployment to a held instance is refused until `recover` is done. After that, the instance is still stopped, so a deployment only prepares its release. `start` then runs it.
+
+**Evidence for a job.** Only an owner can end a job that did not succeed, because only a person can say what is in the data:
+
+```sh
+komizo recover --host server.example --application mailroom --operation OPERATION_ID --write-evidence evidence.json
+komizo recover --host server.example --application mailroom --operation OPERATION_ID --evidence evidence.json
+```
+
+The first command changes nothing on the host. It writes the job, its identity, its container and its end into the file, but no setting, command or secret. Look at the data, and write in the field `found` what is there. The second command sends the file. The host compares each fact again, and proves that the container of the job is stopped or gone. If one fact is different, it refuses. The file is valid for one day.
+
+The job then counts as failed. **Komizo never runs the same job again.** A release that contains it is refused with the reason `job_must_change`, before the running release stops. Change the image, the command, the settings or the secret of the job, and deploy again.
+
 Komizo starts the old release only if it can prove all of these facts:
 
 1. Each container of the new release has stopped. Komizo selects a container only by its recorded identity.
@@ -560,7 +590,7 @@ Some instances start from a different state:
 - **An instance that the owner stopped** stays stopped. If the `start` of a prepared release fails and the data is proven usable, the instance is again stopped with the same prepared release.
 - **A preview** follows the same rules and keeps its old end time. It needs no backup.
 
-`journal/<operation>/return.json` on the host records the decision, and which fact was not proven. The reason `return_failed` means that all facts were proven, but the old release did not start. Repair the cause, and then use `stop` and `recover`. If `komizo inspect` then names the old release as installed, `start` starts it again. If not, deploy it again.
+`journal/<operation>/return.json` on the host records the decision, and which fact was not proven.
 
 **After a stop of the controller or of the host.** The interrupted operation ends as `needs_reconciliation`, and this record does not change. After its next start, the controller finishes the work in an operation of its own, with the action `recover`. If this operation ends as `ready`, the instance is not held, and you can deploy again:
 
