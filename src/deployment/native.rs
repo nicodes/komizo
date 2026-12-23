@@ -32,6 +32,8 @@ mod service_maintenance;
 
 #[path = "backup_settlement.rs"]
 mod backup_settlement;
+#[path = "return_decision.rs"]
+mod return_decision;
 #[path = "task_lifetime.rs"]
 mod task_lifetime;
 #[path = "task_process.rs"]
