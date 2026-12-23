@@ -49,11 +49,11 @@ def applications():
     while len(running())<APPLICATIONS:
         app='idle-'+str(len(added)+1);added.append(app)
         with Path('/etc/hosts').open('a') as output:output.write('127.0.0.1 '+app+'.localhost\n')
-        runtime.host_policy(app)
+        policy=runtime.host_policy(app);policy['limits']=runtime.limits(24,60,24);write('/etc/komizo/apps/'+app+'.json',policy)
         document=runtime.release(app,'a'*40,dynamic=True,graph=False)
-        document['workload']['services']['api']['health']['interval_seconds']=30
+        service=document['workload']['services']['api'];service['health']['interval_seconds']=30;service['limits']=runtime.limits(16,50,16)
         _,result=runtime.deploy(document)
-        if not result.get('ok'):raise ValueError('idle application did not start: '+json.dumps(result))
+        if not result.get('ok'):raise ValueError('idle application did not start: '+json.dumps([result,runtime.LAST_DIAGNOSTICS]))
         if len(added)>APPLICATIONS:raise ValueError('idle applications do not stay running')
     return added
 
