@@ -606,6 +606,21 @@ impl Engine {
     pub fn run(&self, arguments: &[&str]) -> Result<Vec<u8>> {
         Ok(checked_output(self.capture(arguments)?)?.stdout)
     }
+    /// Podman does not sync all the files that it writes for a new object. After
+    /// a loss of power the object would be gone or damaged, but the record of
+    /// Komizo, which is synced, would still name it. So sync the object first.
+    pub fn persist(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        for directory in ["/etc/containers", "/var/lib/containers"] {
+            use std::os::fd::AsRawFd;
+            let directory = std::fs::File::open(directory)?;
+            ensure!(
+                unsafe { libc::syncfs(directory.as_raw_fd()) } == 0,
+                "native engine state could not be synced"
+            );
+        }
+        Ok(())
+    }
     /// Have the engine drop the port mapping of a container whose payload has
     /// ended. Its monitor normally does so, but may be killed first. `cleanup`
     /// succeeds without effect while the engine still believes the container
