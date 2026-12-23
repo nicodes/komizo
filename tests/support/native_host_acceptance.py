@@ -200,7 +200,7 @@ def capacity():
         'limits':{'memory_bytes':physical-512*MiB,'memory_swap_bytes':physical-512*MiB,'milli_cpus':cpus-250,'pids':1024},
         'production':limits(768,1000,256),'previews':limits(256,500,128),
         'control':infrastructure(256,96,500,256),'proxy':infrastructure(256,64,500,128),
-        'infrastructure_reserve_bytes':192*MiB,'startup_memory_bytes':128*MiB,'disk_reserve_bytes':512*MiB,'max_instances':12}
+        'infrastructure_reserve_bytes':192*MiB,'startup_memory_bytes':128*MiB,'disk_reserve_bytes':512*MiB,'max_instances':24}
 
 
 def policy():
