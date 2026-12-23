@@ -432,6 +432,7 @@ impl<'a> Host<'a> {
             let side = self
                 .side(&current)
                 .ok_or_else(|| anyhow!("another release was installed during the return"))?;
+            return_record::archive_creations(self.store, self.id())?;
             self.complete_removals(&mut current)?;
             self.find_containers(&mut current)?;
             self.bring_back(record, current, side)
@@ -590,7 +591,7 @@ impl<'a> Host<'a> {
             } else {
                 Side::Previous
             };
-            // The intents of the new release are in the journal archive now.
+            return_record::archive_creations(host.store, host.id())?;
             host.complete_removals(&mut installed)?;
             host.stop(&mut installed, side)?;
             return_record::archive_intents(host.store, host.id())
