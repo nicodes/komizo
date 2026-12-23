@@ -416,15 +416,84 @@ def listener_ready(pid):
     return probe.get('kind') == 'komizo.instance'
 
 
+def dns_query(name, server, timeout=2.0):
+    """One A query over UDP; True when the server answers with at least one record."""
+    import socket, struct
+    ident = os.getpid() & 0xffff
+    question = b''.join(bytes([len(part)]) + part.encode() for part in name.split('.')) + b'\0' + struct.pack('>HH', 1, 1)
+    packet = struct.pack('>HHHHHH', ident, 0x0100, 1, 0, 0, 0) + question
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        sock.sendto(packet, (server, 53))
+        reply, _ = sock.recvfrom(4096)
+    flags, answers = struct.unpack('>H', reply[2:4])[0], struct.unpack('>H', reply[6:8])[0]
+    return reply[:2] == packet[:2] and flags & 0xf == 0 and answers > 0
+
+
+class DnsProbe:
+    """Resolve one service's name from inside another's network namespace once a second."""
+    def __init__(self, app, source, target, output):
+        self.output, self.child = Path(output), None
+        pid = containers(app).get(source, {}).get('pid')
+        resolv = Path('/proc/' + str(pid) + '/root/etc/resolv.conf').read_text() if pid else ''
+        servers = [line.split()[1] for line in resolv.splitlines() if line.startswith('nameserver ')]
+        searches = [word for line in resolv.splitlines() if line.startswith('search ') for word in line.split()[1:]]
+        self.pid, self.server = pid, servers[0] if servers else None
+        self.name = target + ('.' + searches[0] if searches else '')
+
+    def __enter__(self):
+        if self.pid is None or self.server is None:
+            return self
+        self.output.unlink(missing_ok=True)
+        self.child = os.fork()
+        if self.child == 0:
+            try:
+                import ctypes
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.prctl(1, 9)  # PR_SET_PDEATHSIG: never outlive the stage
+                with open('/proc/' + str(self.pid) + '/ns/net') as namespace:
+                    if libc.setns(namespace.fileno(), 0x40000000) != 0:
+                        raise OSError(ctypes.get_errno(), 'setns')
+                with self.output.open('a') as rows:
+                    due = time.monotonic()
+                    while True:
+                        began = time.time()
+                        try:
+                            ok, error = dns_query(self.name, self.server), None
+                        except OSError as failure:
+                            ok, error = False, str(failure)[:120]
+                        rows.write(json.dumps({'at': round(began, 3), 'ok': ok, 'error': error}) + '\n')
+                        rows.flush()
+                        due += 1
+                        time.sleep(max(0, due - time.monotonic()))
+            finally:
+                os._exit(0)
+        return self
+
+    def __exit__(self, *_):
+        if self.child:
+            os.kill(self.child, 9)
+            os.waitpid(self.child, 0)
+
+    def summary(self):
+        rows = [json.loads(line) for line in self.output.read_text().splitlines()] if self.output.exists() else []
+        failed = [row for row in rows if not row['ok']]
+        return {'name': self.name, 'server': self.server, 'queries': len(rows), 'failed': len(failed),
+            'failed_span_seconds': round(failed[-1]['at'] - failed[0]['at'] + 1, 3) if failed else 0,
+            'failures': failed[:60], 'first': rows[0]['at'] if rows else None, 'last': rows[-1]['at'] if rows else None}
+
+
 def restart_service(name, timeout=90):
     """Restart one OpenRC service; a supervisor that gave up is stopped and zapped first."""
-    began = time.monotonic()
+    began, started = time.monotonic(), round(time.time(), 3)
     try:
         result = run(['rc-service', name, 'restart'], ok=False, timeout=timeout)
         code, output = result.returncode, (result.stdout + result.stderr).decode(errors='replace')[-1024:]
     except subprocess.TimeoutExpired:
         code, output = 'timeout', ''
     if code != 0:
+        if name == 'komizo-dns':
+            output += '\nfacts: ' + json.dumps(dns_facts())[:3000]
         run(['rc-service', name, 'stop'], ok=False, timeout=60)
         run(['rc-service', name, 'zap'], ok=False, timeout=30)
         try:
@@ -433,7 +502,8 @@ def restart_service(name, timeout=90):
             code = 'recovered' if result.returncode == 0 else result.returncode
         except subprocess.TimeoutExpired:
             code = 'timeout after zap'
-    return {'service': name, 'code': code, 'output': output, 'seconds': time.monotonic() - began}
+    return {'service': name, 'code': code, 'output': output, 'started': started,
+        'ended': round(time.time(), 3), 'seconds': time.monotonic() - began}
 
 
 def wait_controller(old, began, seconds):
@@ -447,6 +517,30 @@ def wait_controller(old, began, seconds):
             pass
         time.sleep(.2)
     return None
+
+
+def dns_facts():
+    """Every process in the DNS control group and every aardvark-dns, with its parent and executable."""
+    def describe(pid):
+        base = Path('/proc') / str(pid)
+        try:
+            status = dict(line.split(':\t', 1) for line in (base / 'status').read_text().splitlines() if ':\t' in line)
+            exe = os.readlink(base / 'exe')
+        except OSError as error:
+            return {'pid': pid, 'error': str(error)}
+        try:
+            cgroup = (base / 'cgroup').read_text().strip()
+        except OSError:
+            cgroup = None
+        return {'pid': pid, 'ppid': int(status.get('PPid', '0')), 'name': status.get('Name', '').strip(), 'exe': exe,
+            'args': (base / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace').strip()[:200], 'cgroup': cgroup}
+    group = Path('/sys/fs/cgroup/komizo/control/dns/cgroup.procs')
+    members = [int(line) for line in group.read_text().split()] if group.exists() else []
+    named = [int(entry.name) for entry in Path('/proc').iterdir() if entry.name.isdigit()
+        and (entry / 'comm').exists() and (entry / 'comm').read_text(errors='replace').strip() == 'aardvark-dns']
+    pidfile = Path('/run/containers/networks/aardvark-dns/aardvark.pid')
+    return {'group': [describe(pid) for pid in members], 'aardvark': [describe(pid) for pid in named],
+        'pidfile': pidfile.read_text().strip() if pidfile.exists() else None}
 
 
 def dns_guard_output():
@@ -471,14 +565,16 @@ def swap(candidate, order='readme'):
     staged = Path('/usr/local/bin/.komizo-box.new')
     shutil.copyfile(source_path, staged)
     staged.chmod(0o755)
-    began = time.monotonic()
+    probe = DnsProbe(DATABASE, 'postgres', 'api', ROOT / 'dns-probe.jsonl').__enter__()
+    time.sleep(3)
+    began, replaced = time.monotonic(), round(time.time(), 3)
     os.replace(staged, BINARY)
     steps = []
     if order == 'dns-first':
         steps.append(restart_service('komizo-dns'))
     steps.append(restart_service('komizo-controller', timeout=60 if order != 'dns-first' else 90))
     ready_seconds = wait_controller(old, began, 30 if order != 'dns-first' else 120)
-    value = {'candidate': candidate, 'order': order, 'sha256': digest, 'before': before}
+    value = {'candidate': candidate, 'order': order, 'sha256': digest, 'before': before, 'dns_before': dns_facts()}
     if ready_seconds is None:
         value['readme_refusal'] = {'dns_guard': dns_guard_output(), 'log': controller_log()}
         value['readme_ready'] = False
@@ -490,9 +586,12 @@ def swap(candidate, order='readme'):
         value['readme_ready'] = True
         # Every service then runs the installed executable, the DNS runner included.
         steps.append(restart_service('komizo-dns'))
-    value.update({'after': {'version': version(), 'services': services()}, 'steps': steps,
+    time.sleep(10)
+    probe.__exit__()
+    value.update({'replaced': replaced, 'dns_probe': probe.summary(),
+        'after': {'version': version(), 'services': services()}, 'steps': steps,
         'controller_ready_seconds': ready_seconds, 'total_seconds': time.monotonic() - began,
-        'dns_guard_after': dns_guard_output(), 'log': controller_log()})
+        'dns_guard_after': dns_guard_output(), 'dns_after': dns_facts(), 'log': controller_log()})
     record('swap ' + candidate + ' ' + time.strftime('%H%M%S'), value)
     if order == 'refused':
         # Past the point of no return the older controller must refuse to start.
