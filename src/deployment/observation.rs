@@ -99,6 +99,12 @@ pub fn owned(
     Ok((installed, document, value))
 }
 
+/// The time to read one installed resource. A backup program asks in the
+/// middle of its work, and on a host with one busy core a few engine calls can
+/// take much longer than usual. The query changes nothing, so only its caller
+/// waits.
+const RESOURCE_TIME: Duration = Duration::from_secs(120);
+
 pub fn resource(application: &str, instance: &str, service: &str) -> Result<Value> {
     ensure!(
         unsafe { libc::geteuid() } == 0,
@@ -106,7 +112,7 @@ pub fn resource(application: &str, instance: &str, service: &str) -> Result<Valu
     );
     let store = Store::new(Path::new(STATE).to_owned())?;
     let engine = Engine {
-        deadline: Instant::now() + Duration::from_secs(20),
+        deadline: Instant::now() + RESOURCE_TIME,
     };
     let (installed, document, value) = owned(&store, application, instance, service, &engine)?;
     let container = &document.release.workload.services[service];

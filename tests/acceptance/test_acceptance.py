@@ -466,6 +466,36 @@ class NativeCaptureGuards(unittest.TestCase):
                 self.assertFalse((root / 'images.json').exists())
 
 
+class InstalledResourceQuery(unittest.TestCase):
+    """The question of a backup bundle to the host about its own service."""
+    def query(self, script, **environment):
+        path = ENGINE.parent.parent / 'scripts/backup/helpers/installed_resource.py'
+        spec = importlib.util.spec_from_file_location('installed_resource_query', path)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        original = subprocess.run
+        def run(arguments, **options):
+            self.assertEqual(arguments[:2], ['/usr/local/bin/komizo-box', 'resource'])
+            self.seconds = options['timeout']
+            return original(['/bin/sh', '-c', script], **options)
+        with patch.object(module.subprocess, 'run', run), patch.dict(module.os.environ, environment):
+            with self.assertRaises(ValueError) as raised:module.query('demo', 'postgres')
+        return str(raised.exception)
+
+    def test_a_refusal_keeps_its_exit_code_and_its_reason(self):
+        self.assertEqual(self.query('printf "komizo-box: native engine process failed\\n\\033[1m or exceeded its deadline\\n" >&2; exit 1'),
+            'protected installed resource query refused with exit code 1: '
+            'komizo-box: native engine process failed [1m or exceeded its deadline')
+        self.assertEqual(self.query('exit 3'), 'protected installed resource query refused with exit code 3')
+        self.assertLess(len(self.query('head -c 100000 /dev/zero | tr "\\0" x >&2; exit 1')), 700)
+        self.assertEqual(self.query('echo no-document'), 'protected installed resource query failed')
+
+    def test_a_query_waits_longer_than_the_host_and_never_after_the_operation(self):
+        self.query('exit 1')
+        self.assertEqual(self.seconds, 130)
+        self.assertEqual(self.query('exec sleep 30', KOMIZO_DEADLINE_UNIX=str(int(time.time()) - 5)),
+            'protected installed resource query had no answer after 1 seconds')
+
+
 class NativeRecoverySourceGuards(unittest.TestCase):
     def test_source_is_data_until_its_exact_clean_repository_and_bytes_are_admitted(self):
         spec = importlib.util.spec_from_file_location('native_host_recovery', ENGINE.parent / 'support/native_host_recovery.py')
