@@ -263,6 +263,29 @@ pub fn upstreams(
     })
 }
 
+/// The same as `upstreams`. A healthy service that the kernel proves
+/// unchanged needs no new inspection.
+fn upstreams_background(
+    engine: &Engine,
+    installed: &Installed,
+    document: &ReleaseDocument,
+) -> Result<BTreeMap<String, String>> {
+    upstreams_from(installed, document, |record, name| {
+        let scope = (
+            installed.application.as_str(),
+            installed.instance.as_str(),
+            name,
+        );
+        let limits = &document.release.workload.services[name].limits;
+        match super::inspections::recall(record, scope, limits) {
+            Some(value) => Ok(Some((*value).clone())),
+            None => {
+                engine.owned_container(record, &installed.application, &installed.instance, name)
+            }
+        }
+    })
+}
+
 fn upstreams_from(
     installed: &Installed,
     document: &ReleaseDocument,
@@ -312,14 +335,14 @@ fn upstreams_from(
 
 pub fn refresh(store: &Store, deadline: Instant) -> Result<()> {
     let _lock = super::controller::resource_lease(store, "platform", "proxy", deadline)?;
-    refresh_locked(store, deadline)
+    refresh_locked(store, deadline, false)
 }
 
 pub fn refresh_background(store: &Store, deadline: Instant) -> Result<()> {
     let Some(_lock) = super::controller::maintenance_lease(store, "platform", "proxy")? else {
         return Ok(());
     };
-    refresh_locked(store, deadline)
+    refresh_locked(store, deadline, true)
 }
 
 /// The preparation of a new preview release failed before anything of the
@@ -381,25 +404,32 @@ fn preserved_by(
     Ok(previous == serde_json::to_value(installed)?)
 }
 
-fn refresh_locked(store: &Store, deadline: Instant) -> Result<()> {
-    system::reconcile_framework_units(store, "platform", "proxy", deadline)?;
+/// The maintenance loop runs this each second. In the `background` it uses
+/// what it remembers of finished records and healthy services.
+fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<()> {
+    if background {
+        system::reconcile_framework_units_background(store, "platform", "proxy", deadline)?;
+    } else {
+        system::reconcile_framework_units(store, "platform", "proxy", deadline)?;
+    }
     let engine = Engine { deadline };
     let policy = policy()?;
     let mut body = globals(&policy);
     body.push_str(&platform_site(&policy));
     let mut hosts = BTreeMap::new();
     for installed in instances(store)?.into_iter().filter(|r| r.desired_running) {
-        if store
-            .unresolved(&installed.application, &installed.instance)?
-            .iter()
-            .any(|op| {
-                // Backup uncertainty still blocks mutations. Existing routes
-                // may serve after the unchanged installation is reobserved.
-                op.reconciliation_required
-                    && !backup_preserved_installation(store, op, &installed).unwrap_or(false)
-                    && !preparation_preserved_installation(store, op, &installed).unwrap_or(false)
-            })
-        {
+        let unresolved = if background {
+            super::ledger::unresolved(store, &installed.application, &installed.instance)?
+        } else {
+            store.unresolved(&installed.application, &installed.instance)?
+        };
+        if unresolved.iter().any(|op| {
+            // Backup uncertainty still blocks mutations. Existing routes
+            // may serve after the unchanged installation is reobserved.
+            op.reconciliation_required
+                && !backup_preserved_installation(store, op, &installed).unwrap_or(false)
+                && !preparation_preserved_installation(store, op, &installed).unwrap_or(false)
+        }) {
             continue;
         }
         let document = store.release(&installed.release_digest)?;
@@ -422,7 +452,12 @@ fn refresh_locked(store: &Store, deadline: Instant) -> Result<()> {
         }
         // Boot/restart may be between container creation and observation. Fail
         // closed for this instance while preserving all other installed sites.
-        let Ok(upstreams) = upstreams(&engine, &installed, &document) else {
+        let addresses = if background {
+            upstreams_background(&engine, &installed, &document)
+        } else {
+            upstreams(&engine, &installed, &document)
+        };
+        let Ok(upstreams) = addresses else {
             continue;
         };
         // The cache is root-owned and the proxy has read-only access. Full

@@ -45,7 +45,7 @@ def native_run(binary,proxy,receipt,cli,profile,output,source,deadline,*,source_
     # Device ACLs can be refreshed between independent guest lifetimes.
     # Re-establish this trial's actual KVM precondition within the same deadline.
     virtualization(deadline)
-    guest_budget=remaining(deadline,1000)
+    guest_budget=remaining(deadline,1300)
     environment={key:value for key,value in os.environ.items() if key not in {'GH_TOKEN','GITHUB_TOKEN','MISE_GITHUB_TOKEN','SSH_AUTH_SOCK'}}
     environment['NATIVE_HOST_SOURCE']=source
     subprocess.run([sys.executable,'-I','-B',str(ROOT/'tests/support/native_host_vm.py'),'--binary',str(binary),

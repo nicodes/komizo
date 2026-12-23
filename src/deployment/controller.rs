@@ -386,6 +386,10 @@ impl Coordinator {
                                 hash == job.policy_digest,
                                 "host policy changed after admission"
                             );
+                            super::inspections::forget(
+                                &job.request.application,
+                                &job.request.instance,
+                            );
                             backend.execute(&worker_store, &policy, &job, &mut operation)?;
                             ensure!(
                                 operation.terminal() && operation.ok,
@@ -434,6 +438,7 @@ impl Coordinator {
                     }
                     Ok((operation, diagnostic))
                 })();
+                super::inspections::forget(&job.request.application, &job.request.instance);
                 let response = job.response.clone();
                 // Completion means effects and their durable state are settled.
                 // Release the lease and credentials before acknowledging it;
