@@ -279,10 +279,13 @@ pub fn resumable(store: &Store, operation: &Operation) -> Result<bool> {
         || path(store, &operation.operation_id)?
             .with_file_name(CLOSED)
             .try_exists()?
-        // Another unfinished operation changed the instance after this one.
+        // Another interrupted operation changed the instance after this one.
+        // The live operation that finishes this one does not count.
         || store
             .unresolved(&operation.application, &operation.instance)?
-            .len()
+            .iter()
+            .filter(|other| other.reconciliation_required)
+            .count()
             != 1
     {
         return Ok(false);
@@ -604,6 +607,9 @@ mod tests {
         assert!(!returning(&store, &target, &old).unwrap());
         admit(&store, &internal, internal_admission(&target, &internal));
         assert!(!returning(&store, &internal, &old).unwrap());
+        // The internal operation asks this again when it runs.
+        assert!(resumable(&store, &target).unwrap());
+        assert!(!resumable(&store, &internal).unwrap());
         record.resumed_by = Some(internal.operation_id.clone());
         for (state, installed, other) in [
             (State::Returning, &old, &new),
