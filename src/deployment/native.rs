@@ -1458,7 +1458,7 @@ fn reconcile_services(
                     engine,
                 )?;
                 if engine.exists("container", &candidate.name)? {
-                    engine.run(&["rm", "--", &candidate.id])?;
+                    engine.remove_container(&candidate.id)?;
                 }
                 if path.try_exists()? {
                     system::remove_for_operation(
@@ -2307,7 +2307,7 @@ fn remove_service(
         engine,
     )?;
     if engine.exists("container", &record.name)? {
-        engine.run(&["rm", "--", &record.id])?;
+        engine.remove_container(&record.id)?;
     }
     system::remove_for_operation(
         store,

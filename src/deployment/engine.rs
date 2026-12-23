@@ -123,6 +123,24 @@ fn checked_output(output: Captured) -> Result<Captured> {
     )))
 }
 
+/// The result of a removal, decided by the container and not only by the exit
+/// code. A kernel kill can end the clean-up that the monitor of a container
+/// starts, after it released the network address and before it saved this.
+/// Podman then removes the container completely, but reports an error for the
+/// address. Only a certain "does not exist" replaces that error.
+pub(super) fn removed(
+    removal: Result<Vec<u8>>,
+    exists: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    let Err(error) = removal else {
+        return Ok(());
+    };
+    match exists() {
+        Ok(false) => Ok(()),
+        Ok(true) | Err(_) => Err(error),
+    }
+}
+
 fn existence(code: Option<i32>) -> Result<bool> {
     match code {
         Some(0) => Ok(true),
@@ -682,6 +700,14 @@ impl Engine {
     pub fn json(&self, arguments: &[&str]) -> Result<Value> {
         crate::strict::value(&self.run(arguments)?, 4 << 20)
     }
+    /// Remove a stopped container by its recorded ID, never by force.
+    pub(super) fn remove_container(&self, id: &str) -> Result<()> {
+        ensure!(
+            hex(id, 64),
+            "native removal requires an exact owned container ID"
+        );
+        removed(self.run(&["rm", "--", id]), || self.exists("container", id))
+    }
     pub fn exists(&self, kind: &str, name_value: &str) -> Result<bool> {
         ensure!(
             ["container", "network", "volume", "secret", "image"].contains(&kind),
@@ -1072,6 +1098,16 @@ fn container_metadata_from(
 mod host_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_failed_removal_counts_only_if_the_container_is_proven_gone() {
+        let refused = || Err(anyhow!("IPAM error: failed to get ips"));
+        assert!(removed(Ok(vec![]), || panic!("a success needs no question")).is_ok());
+        assert!(removed(refused(), || Ok(false)).is_ok());
+        for exists in [Ok(true), Err(anyhow!("existence is uncertain"))] {
+            let error = removed(refused(), || exists).unwrap_err();
+            assert!(error.to_string().contains("IPAM error"));
+        }
+    }
     #[test]
     fn a_failed_inspection_followed_by_an_uncertain_existence_is_no_reading() {
         let (record, _) = metadata_fixture();
