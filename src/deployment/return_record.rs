@@ -394,6 +394,21 @@ pub fn never_ran(store: &Store, installed: &Installed) -> Result<bool> {
 /// has not changed the release of the installed record yet. So a stop between
 /// two moves leaves intents that a recovery still accepts.
 pub fn archive_intents(store: &Store, operation_id: &str) -> Result<()> {
+    archive(
+        store,
+        operation_id,
+        &["service-creation-", "service-removal-", "object-"],
+    )
+}
+
+/// Only the creations, when a decided return continues. The decision needed a
+/// record or a proven absence for each of them, but a removal can be half done
+/// and is completed from its intent.
+pub fn archive_creations(store: &Store, operation_id: &str) -> Result<()> {
+    archive(store, operation_id, &["service-creation-", "object-"])
+}
+
+fn archive(store: &Store, operation_id: &str, prefixes: &[&str]) -> Result<()> {
     let journal = path(store, operation_id)?
         .parent()
         .ok_or_else(|| anyhow!("return journal missing"))?
@@ -403,11 +418,7 @@ pub fn archive_intents(store: &Store, operation_id: &str) -> Result<()> {
         ensure!(count < 16384, "return journal exceeds its bound");
         let name = entry?.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.ends_with(".json")
-            && ["service-creation-", "service-removal-", "object-"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-        {
+        if name.ends_with(".json") && prefixes.iter().any(|prefix| name.starts_with(prefix)) {
             intents.push(name.to_owned());
         }
     }
@@ -702,6 +713,24 @@ mod tests {
             interrupted_phase(&store, &id).unwrap().as_deref(),
             Some("readiness")
         );
+    }
+
+    #[test]
+    fn a_half_done_removal_stays_when_the_creations_move() {
+        let (_directory, store) = fixture();
+        let id = "2".repeat(32);
+        let journal = store.root.join("journal").join(&id);
+        for name in [
+            "object-network-backend.json",
+            "service-creation-api.json",
+            "service-removal-api.json",
+        ] {
+            store::atomic(&journal.join(name), b"{}", 0o600).unwrap();
+        }
+        archive_creations(&store, &id).unwrap();
+        assert!(journal.join("service-removal-api.json").exists());
+        assert!(!journal.join("service-creation-api.json").exists());
+        assert!(!journal.join("object-network-backend.json").exists());
     }
 
     #[test]
