@@ -93,7 +93,7 @@ def policies():
     write(owner, ('PGUSER=fixture\nPGPASSWORD=' + secrets.token_hex(24) + '\n').encode())
     write(member, member_login().encode())
     alias = {'environment_file': True, 'mount': False, 'generation': 'a' * 32}
-    policy(DATABASE, cpu=450, memory=256, pids=200, max_image_bytes=768 * MiB,
+    policy(DATABASE, cpu=600, memory=256, pids=200, max_image_bytes=768 * MiB,
         backup={'program': str(program), 'sha256': registry.digest(program.read_bytes()), 'timeout_seconds': 60,
             'max_export_bytes': 1 << 20, 'services': ['postgres']},
         secrets={'postgres-owner': {'path': str(owner), 'services': ['postgres'], 'jobs': ['initialize'], **alias},
@@ -518,6 +518,7 @@ CASES = {
 
 def rerouted(document):
     document['workload']['routes'][0]['host'] = 'other.localhost'
+    document['workload']['readiness'][0]['url'] = 'https://other.localhost/'
     return document
 
 
