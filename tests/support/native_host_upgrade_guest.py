@@ -600,13 +600,15 @@ def swap(candidate, order='readme'):
     began, replaced = time.monotonic(), round(time.time(), 3)
     os.replace(staged, BINARY)
     steps = []
-    if order == 'dns-first':
+    if order in ('dns-first', 'refused'):
         steps.append(restart_service('komizo-dns'))
     steps.append(restart_service('komizo-controller', timeout=60 if order != 'dns-first' else 90))
     ready_seconds = wait_controller(old, began, 30 if order != 'dns-first' else 120)
     value = {'candidate': candidate, 'order': order, 'sha256': digest, 'before': before, 'dns_before': dns_facts()}
     if ready_seconds is None:
-        value['readme_refusal'] = {'dns_guard': dns_guard_output(), 'log': controller_log()}
+        status = run([str(BINARY), 'status'], ok=False, timeout=60)
+        value['readme_refusal'] = {'dns_guard': dns_guard_output(), 'log': controller_log(),
+            'status': {'code': status.returncode, 'output': (status.stdout + status.stderr).decode(errors='replace')[-1500:]}}
         value['readme_ready'] = False
         if order == 'readme':
             steps.append(restart_service('komizo-dns'))
@@ -627,7 +629,11 @@ def swap(candidate, order='readme'):
         # Past the point of no return the older controller must refuse to start.
         if value.get('readme_ready', ready_seconds is not None) and 'readme_refusal' not in value:
             raise ValueError('the older controller started on state it cannot read')
-        note('the older controller refused to start, as expected: ' + value['readme_refusal']['log'][-600:])
+        refusal = value['readme_refusal']
+        # DNS ran the installed file first, so the refusal must be about the UDP state, not the runner.
+        if refusal['dns_guard']['code'] != 0 or 'udp' not in refusal['status']['output']:
+            raise ValueError('the older controller refused for another reason: ' + json.dumps(refusal)[:3000])
+        note('the older controller refused the UDP state, as expected: ' + refusal['status']['output'][-600:])
         return
     if ready_seconds is None:
         raise ValueError('controller did not come back after the swap: ' + json.dumps(value)[:6144])
@@ -917,8 +923,11 @@ def udp():
     # A failed reload leaves UFW half loaded and marked off; restore the file and enable it again.
     BEFORE_RULES.write_text(place_rule(original, rule))
     enabled = run(['ufw', '--force', 'enable'], ok=False, timeout=60)
-    step('recover after broken reload', enable={'code': enabled.returncode,
+    step('enabled after broken reload', enable={'code': enabled.returncode,
         'output': (enabled.stdout + enabled.stderr).decode(errors='replace')[-512:]}, ssh=ssh_alive(), echo=echo(UDP_PORT),
+        forward=run(['iptables', '-S', 'ufw-before-forward'], ok=False).stdout.decode(errors='replace'))
+    # The same restored file, reloaded once more.
+    step('recover after broken reload', reload=ufw_reload(), ssh=ssh_alive(), echo=echo(UDP_PORT),
         status=run(['ufw', 'status'], ok=False).stdout.decode(errors='replace')[:200],
         forward=run(['iptables', '-S', 'ufw-before-forward'], ok=False).stdout.decode(errors='replace'))
     # 5. A valid rule for the wrong port: SSH stays, the datagram is dropped.
