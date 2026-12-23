@@ -492,14 +492,19 @@ def restart_service(name, timeout=90):
     except subprocess.TimeoutExpired:
         code, output = 'timeout', ''
     if code != 0:
-        if name == 'komizo-dns':
-            output += '\nfacts: ' + json.dumps(dns_facts())[:3000]
+        output += '\nfacts: ' + json.dumps(dns_facts())[:4000]
         run(['rc-service', name, 'stop'], ok=False, timeout=60)
         run(['rc-service', name, 'zap'], ok=False, timeout=30)
         try:
             result = run(['rc-service', name, 'start'], ok=False, timeout=timeout)
             output += '\nafter zap: ' + (result.stdout + result.stderr).decode(errors='replace')[-1024:]
             code = 'recovered' if result.returncode == 0 else result.returncode
+            if result.returncode and 'unsupervised process' in output:
+                left = clear_controller_group() if name == 'komizo-controller' else []
+                output += '\ncleared: ' + json.dumps(left)[:3000]
+                result = run(['rc-service', name, 'start'], ok=False, timeout=timeout)
+                output += '\nafter clearing: ' + (result.stdout + result.stderr).decode(errors='replace')[-1024:]
+                code = 'recovered after clearing' if result.returncode == 0 else result.returncode
         except subprocess.TimeoutExpired:
             code = 'timeout after zap'
     return {'service': name, 'code': code, 'output': output, 'started': started,
@@ -534,13 +539,36 @@ def dns_facts():
             cgroup = None
         return {'pid': pid, 'ppid': int(status.get('PPid', '0')), 'name': status.get('Name', '').strip(), 'exe': exe,
             'args': (base / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace').strip()[:200], 'cgroup': cgroup}
-    group = Path('/sys/fs/cgroup/komizo/control/dns/cgroup.procs')
-    members = [int(line) for line in group.read_text().split()] if group.exists() else []
-    named = [int(entry.name) for entry in Path('/proc').iterdir() if entry.name.isdigit()
-        and (entry / 'comm').exists() and (entry / 'comm').read_text(errors='replace').strip() == 'aardvark-dns']
+    def members(leaf):
+        group = Path('/sys/fs/cgroup/komizo') / leaf / 'cgroup.procs'
+        return [describe(int(line)) for line in group.read_text().split()] if group.exists() else []
+    named = []
+    for entry in Path('/proc').iterdir():
+        try:
+            if entry.name.isdigit() and (entry / 'comm').read_text(errors='replace').strip() == 'aardvark-dns':
+                named.append(int(entry.name))
+        except OSError:
+            pass
     pidfile = Path('/run/containers/networks/aardvark-dns/aardvark.pid')
-    return {'group': [describe(pid) for pid in members], 'aardvark': [describe(pid) for pid in named],
-        'pidfile': pidfile.read_text().strip() if pidfile.exists() else None}
+    return {'group': members('control/dns'), 'controller': members('control/controller'),
+        'aardvark': [describe(pid) for pid in named], 'pidfile': pidfile.read_text().strip() if pidfile.exists() else None}
+
+
+def clear_controller_group():
+    """Recovery on the disposable guest: stop what a gone controller monitor left in its control group."""
+    left = dns_facts()['controller']
+    for process in left:
+        try:
+            os.kill(process['pid'], 15)
+        except (OSError, KeyError):
+            pass
+    time.sleep(5)
+    for process in dns_facts()['controller']:
+        try:
+            os.kill(process['pid'], 9)
+        except (OSError, KeyError):
+            pass
+    return left
 
 
 def dns_guard_output():

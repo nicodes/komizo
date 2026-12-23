@@ -204,6 +204,7 @@ def main():
     parser.add_argument('--from', dest='old', default='v0.6.13', help='release installed first and rolled back to')
     parser.add_argument('--to', dest='new', default='v0.9.0', help='release upgraded to')
     parser.add_argument('--old-client', default='v0.8.3', help='an older owner client that applications pin')
+    parser.add_argument('--old-actions', default='v0.8.2,v0.8.3', help='older delivery-action releases that applications pin')
     parser.add_argument('--output', type=Path, default=ROOT / '.artifacts/native-upgrade')
     args = parser.parse_args()
     if not Path('/dev/kvm').exists() or not os.access('/dev/kvm', os.R_OK | os.W_OK):
@@ -381,7 +382,8 @@ def main():
                     check('deploy_' + label + '_client_' + client.tag, passed, fatal=False, result=value.get('result'))
                     if passed:
                         stage('settle', client.tag, check_name='settle_' + label + '_client_' + client.tag)
-                actions = {tag: Actions(guest, directory, tag, ssh_port) for tag in [args.old_client, args.new]}
+                tags = list(dict.fromkeys([*args.old_actions.split(','), args.new]))
+                actions = {tag: Actions(guest, directory, tag, ssh_port) for tag in tags}
                 previews = iter(range(21, 99))
                 def actions_pair(tag, phase):
                     """Deploy, inspect, back up, be refused and preview through one release's delivery actions."""
@@ -414,7 +416,7 @@ def main():
                                for kind in expected}
                     evidence.setdefault('actions', {}).setdefault(phase, {})[tag] = results
                     check('actions_' + tag + '_against_' + phase, outcome == expected, fatal=False, outcome=outcome)
-                def swap(tag, name, order='readme'):
+                def swap(tag, name, order='dns-first'):
                     with Poller(https_port, ca) as poller:
                         time.sleep(3)
                         stage('swap', 'komizo-box-' + tag, order)
@@ -448,13 +450,12 @@ def main():
                 step('client projection differences after upgrade', count=len(differences), keys=sorted(differences))
                 verify('after-upgrade', args.new, 'second')
                 # 3. Roll back to the older release after deploys on the newer one.
-                swap(args.old, 'rollback')
+                swap(args.old, 'rollback', 'readme')
                 stage('snapshot', 'rolled-back')
                 stage('compare', 'after-upgrade', 'rolled-back')
                 verify('after-rollback', args.old, 'third')
                 # 4. Upgrade again, then public UDP behind UFW.
-                # The order the procedure uses: the DNS runner first, then the controller.
-                swap(args.new, 'second-upgrade', 'dns-first')
+                swap(args.new, 'second-upgrade')
                 stage('snapshot', 'upgraded-again')
                 stage('compare', 'after-rollback', 'upgraded-again')
                 check('answers_from_outside_upgraded_again', True, rows=outside(https_port, ca))
@@ -465,7 +466,13 @@ def main():
                 stage('restart-after-kill', 'pgbox', 'api', check_name='automatic_restart_final')
                 stage('snapshot', 'final')
                 check('answers_from_outside_final', True, rows=outside(https_port, ca))
-                failed = sorted(name for name, value in evidence['checks'].items() if value != 'passed')
+                # 6. The README's order alone: replace the file and restart only the controller.
+                try:
+                    swap(args.new, 'readme-only', 'readme')
+                    check('readme_only_recovers', True)
+                except Exception as error:
+                    check('readme_only_recovers', False, fatal=False, error=str(error)[-2000:])
+                failed = sorted(name for name, value in evidence['checks'].items() if value != 'passed' and not name.startswith('readme_only'))
                 step('finished', failed=failed)
                 evidence['ok'] = not failed
             finally:
