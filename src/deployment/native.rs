@@ -5,7 +5,7 @@ use super::{
     controller::{self, Backend, Job, advance},
     data,
     engine::{Engine, volume_identity},
-    jobs, maintenance_state,
+    inspections, jobs, maintenance_state,
     model::*,
     observation, proxy,
     registry::Registry,
@@ -3214,8 +3214,7 @@ fn snapshot_or_reason(
     if !maintenance_eligible(
         &installed,
         &operation,
-        !store
-            .unresolved(&scope.application, &scope.instance)
+        !super::ledger::unresolved(store, &scope.application, &scope.instance)
             .context("snapshot: read unresolved operations")?
             .is_empty(),
         controller::now()?,
@@ -3708,13 +3707,28 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     };
     let group = service_group(&frozen.installed, &scope.service, &frozen.record.ownership)?;
     trace.stage = "inspect-container";
-    let Some(before) = engine.container_metadata(
-        &frozen.record,
-        &scope.application,
-        &scope.instance,
-        &scope.service,
-    )?
-    else {
+    // The kernel can prove that a healthy container still runs as inspected.
+    // Without this proof, and for each other state, Podman answers.
+    let service = (
+        scope.application.as_str(),
+        scope.instance.as_str(),
+        scope.service.as_str(),
+    );
+    let limits = &frozen.document.release.workload.services[&scope.service].limits;
+    let recall = || inspections::recall(&frozen.record, service, limits);
+    let mut inspected = Instant::now();
+    let kept = recall();
+    let mut unchanged = kept.is_some();
+    let before = match kept {
+        Some(value) => Some((*value).clone()),
+        None => engine.container_metadata(
+            &frozen.record,
+            &scope.application,
+            &scope.instance,
+            &scope.service,
+        )?,
+    };
+    let Some(before) = before else {
         // The service is not running, and nothing here can start it.
         trace.running = Some(false);
         return Err(anyhow!(
@@ -3740,6 +3754,8 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     let mut probe_attempted = false;
     let mut unhealthy_running = false;
     let mut steady = false;
+    // The newest full inspection of this pass, if it says healthy.
+    let mut healthy = None;
     let observed = (|| -> Result<Option<bool>> {
         super::engine::workload_limits(
             &before,
@@ -3797,15 +3813,30 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
                     ),
                 };
                 match command.health_probe_in_group(&frozen.record.id, &probe)? {
-                    super::engine::HealthProbe::Completed => checked_at = Some(now),
+                    super::engine::HealthProbe::Passed => {
+                        checked_at = Some(now);
+                        // Podman reports a passed probe as healthy. The kernel
+                        // proves that it was this same container.
+                        unchanged = unchanged && recall().is_some();
+                        if unchanged {
+                            return Ok(Some(true));
+                        }
+                    }
+                    super::engine::HealthProbe::Failed => checked_at = Some(now),
                     super::engine::HealthProbe::Unavailable125 => unavailable = true,
                 }
+                unchanged = false;
+                inspections::drop_service(service);
+                inspected = Instant::now();
             }
             if !probe_attempted {
                 // workload_limits above already verified the live payload,
                 // monitor, AppArmor, exact cgroups and kernel hard limits.
                 let status = before["State"]["Health"]["Status"].as_str().unwrap_or("");
                 steady = status == "healthy";
+                if steady && !unchanged {
+                    healthy = Some(before.clone());
+                }
                 let reading = health_observation(status, false)?;
                 unhealthy_running = reading == Some(false);
                 return Ok(reading);
@@ -3851,9 +3882,15 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
             let status = after["State"]["Health"]["Status"].as_str().unwrap_or("");
             let reading = health_observation(status, unavailable)?;
             unhealthy_running = reading == Some(false);
+            if status == "healthy" && !unavailable {
+                healthy = Some(after);
+            }
             Ok(reading)
         } else {
             steady = true;
+            if !unchanged {
+                healthy = Some(before.clone());
+            }
             Ok(Some(true))
         }
     })();
@@ -3882,6 +3919,9 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     trace.healthy = decision.healthy;
     trace.force_stuck = decision.force_stuck;
     let observed = decision.observed;
+    if let (Ok(Some(true)), Some(value)) = (&observed, healthy) {
+        inspections::remember(&frozen.record, service, limits, value, inspected);
+    }
     if matches!(observed, Ok(None)) && !probe_attempted && checked_at.is_none() {
         return Ok(());
     }
@@ -3903,16 +3943,21 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
             return trace.skip("binding-changed-before-commit");
         }
         trace.stage = "commit-inspect";
-        let live = Engine {
-            deadline: deadline.min(Instant::now() + Duration::from_secs(5)),
-        }
-        .container_metadata(
-            &frozen.record,
-            &scope.application,
-            &scope.instance,
-            &scope.service,
-        )?
-        .ok_or_else(|| anyhow!("service disappeared before observation commit"))?;
+        // Only a healthy result can rest on the proof of the kernel. A stop or
+        // a restart needs a new inspection.
+        let live = match recall().filter(|_| matches!(observed, Ok(Some(true)))) {
+            Some(value) => (*value).clone(),
+            None => Engine {
+                deadline: deadline.min(Instant::now() + Duration::from_secs(5)),
+            }
+            .container_metadata(
+                &frozen.record,
+                &scope.application,
+                &scope.instance,
+                &scope.service,
+            )?
+            .ok_or_else(|| anyhow!("service disappeared before observation commit"))?,
+        };
         if !same_service_generation(&before, &live) {
             return trace.skip("generation-changed-before-commit");
         }
@@ -4196,12 +4241,25 @@ fn maintain_services(store: &Store) -> Result<()> {
                     .health
                     .is_some(),
             );
-            // A healthy, unchanged service is inspected every few seconds;
-            // anything else keeps the one-second reaction.
+            // A healthy, unchanged service gets a pass every few seconds. In
+            // between, the kernel proves each second that it still runs.
+            // Anything else keeps the one-second reaction.
             if service_maintenance::steady_skip(
                 &scope,
                 &service_fingerprint(&installed, &scope.service),
-            ) {
+            ) && installed
+                .resources
+                .containers
+                .get(&scope.service)
+                .is_some_and(|record| {
+                    inspections::recall(
+                        record,
+                        (&scope.application, &scope.instance, &scope.service),
+                        &document.release.workload.services[&scope.service].limits,
+                    )
+                    .is_some()
+                })
+            {
                 continue;
             }
             if !service_maintenance::enqueue(scope.clone())?
