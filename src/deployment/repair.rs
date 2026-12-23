@@ -171,11 +171,13 @@ fn observe(
     } else {
         Step::Recover
     };
-    let logs = jobs
-        .iter()
-        .filter(|job| matches!(container(&job.container_id), Ok(Some(_))))
-        .map(|job| job.job.clone())
-        .collect();
+    // An uncertain answer is an error: the text says that a container is gone.
+    let mut logs = Vec::new();
+    for job in &jobs {
+        if container(&job.container_id)?.is_some() {
+            logs.push(job.job.clone());
+        }
+    }
     let running = current.is_some_and(|installed| installed.desired_running);
     Ok(Some(Repair {
         operation_id: id.clone(),
