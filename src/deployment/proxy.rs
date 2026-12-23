@@ -274,7 +274,9 @@ pub fn upstreams(
 }
 
 /// The same as `upstreams`. A healthy service that the kernel proves
-/// unchanged needs no new inspection.
+/// unchanged needs no new inspection. An instance that waits for its owner,
+/// for example after a backup, gets no maintenance pass, so its inspections
+/// are kept here.
 fn upstreams_background(
     engine: &Engine,
     installed: &Installed,
@@ -290,10 +292,29 @@ fn upstreams_background(
         match super::inspections::glance_in_round(record, scope, limits) {
             Some(value) => Ok(Some((*value).clone())),
             None => {
-                engine.owned_container(record, &installed.application, &installed.instance, name)
+                let began = Instant::now();
+                let found = engine.owned_container(
+                    record,
+                    &installed.application,
+                    &installed.instance,
+                    name,
+                )?;
+                let checked = document.release.workload.services[name].health.is_some();
+                if let Some(value) = &found
+                    && healthy(value, checked)
+                {
+                    super::inspections::remember(record, scope, limits, value.clone(), began);
+                }
+                Ok(found)
             }
         }
     })
+}
+
+/// The service runs, and its last health probe passed if it has one.
+fn healthy(value: &serde_json::Value, checked: bool) -> bool {
+    value["State"]["Running"] == true
+        && (!checked || value["State"]["Health"]["Status"] == "healthy")
 }
 
 fn upstreams_from(
@@ -673,6 +694,18 @@ mod observation_tests {
         let metadata = json!({"State":{"Running":true},"NetworkSettings":{"Networks":{"owned-network":{"IPAddress":"10.42.0.5"}}}});
         (installed, document, metadata)
     }
+    #[test]
+    fn only_the_inspection_of_a_healthy_service_is_kept() {
+        let state = |running: bool, health: &str| json!({"State":{"Running":running,"Health":{"Status":health}}});
+        assert!(healthy(&state(true, "healthy"), true));
+        assert!(!healthy(&state(false, "healthy"), true));
+        assert!(!healthy(&state(true, "starting"), true));
+        assert!(!healthy(&state(true, "unhealthy"), true));
+        assert!(healthy(&state(true, ""), false));
+        assert!(!healthy(&state(false, ""), false));
+        assert!(!healthy(&json!({}), false));
+    }
+
     #[test]
     fn only_a_bound_backup_with_an_unchanged_installation_preserves_routes() {
         let directory = tempfile::tempdir().unwrap();

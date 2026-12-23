@@ -90,9 +90,17 @@ def explain(seconds=10):
     # The programs that the controller starts, with their arguments.
     started=run(['timeout',str(seconds*2),'strace','-f','-qq','-s','120','-v','-e','trace=execve','-p',str(pid)],ok=False,timeout=seconds*2+20)
     programs=collections.Counter()
+    names={}
+    for path in (STATE/'instances').glob('*.json'):
+        value=json.loads(path.read_text())
+        for service,container in value['resources']['containers'].items():
+            names[container['name']]=names[container['id']]=value['application']+'/'+service
     for line in started.stderr.decode(errors='replace').splitlines():
         found=re.search(r'execve\("([^"]+)", \[(.*?)\]',line)
-        if found:programs[re.sub(r'[a-f0-9]{20,}','ID',re.sub(r'[0-9.]+s"','N"',found[1]+' '+found[2]))[:260]]+=1
+        if not found:continue
+        line=found[1]+' '+found[2]
+        for name,app in names.items():line=line.replace(name,app)
+        programs[re.sub(r'[a-f0-9]{20,}','ID',re.sub(r'[0-9.]+s"','N"',line))[:260]]+=1
     print('Idle programs in '+str(seconds*2)+' seconds: '+str(sum(programs.values())))
     for line,count in programs.most_common(30):print('  '+str(count)+' '+line)
     members=[]
