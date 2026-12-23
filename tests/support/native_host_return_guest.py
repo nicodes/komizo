@@ -937,6 +937,12 @@ def interrupted(name):
     update(change)
     if restarted['phase'] != 'needs_reconciliation':
         raise ValueError('the operation is ' + restarted['phase'] + ' after a full disk and a restart')
+    # The controller finishes the deployment in an operation of its own. It refuses the owner until then.
+    known = {path.name for path in operations}
+    def finished():
+        phases = [json.loads(path.read_bytes())['phase'] for path in (STATE / 'operations').glob('*.json') if path.name not in known]
+        return phases and all(phase in {'ready', 'failed', 'needs_reconciliation'} for phase in phases)
+    runtime.until(finished, seconds=300)
     note(name + ': ' + operation['phase'] + ' then ' + restarted['phase'])
 
 
