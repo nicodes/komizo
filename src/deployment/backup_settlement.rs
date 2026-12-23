@@ -15,6 +15,9 @@ pub(super) enum Stopped {
     ProgramFailed,
     /// The host stopped the program at its time limit and killed its group.
     TimeLimit,
+    /// Core stopped during the backup. After its next start it stopped the
+    /// program, and the export was not complete.
+    Interrupted,
     /// The task completed and its export was refused before any record of
     /// it was saved.
     ExportRefused,
@@ -237,6 +240,7 @@ mod tests {
         for stopped in [
             Stopped::ProgramFailed,
             Stopped::TimeLimit,
+            Stopped::Interrupted,
             Stopped::ExportRefused,
         ] {
             let mut fake = Fake::default();

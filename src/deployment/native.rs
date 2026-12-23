@@ -32,6 +32,8 @@ pub struct Native;
 mod service_maintenance;
 pub(super) use service_maintenance::beside_operation;
 
+#[path = "backup_resume.rs"]
+pub(super) mod backup_resume;
 #[path = "backup_settlement.rs"]
 mod backup_settlement;
 #[path = "return_decision.rs"]
@@ -4781,13 +4783,13 @@ fn backup_pointer(store: &Store, installed: &Installed) -> Result<PathBuf> {
     )))
 }
 
-/// The bytes of the backup pointer, or `None` when there is none.
-fn read_backup_pointer(store: &Store, installed: &Installed) -> Result<Option<Vec<u8>>> {
+/// The checksum of the backup pointer, or `None` when there is none.
+fn backup_pointer_digest(store: &Store, installed: &Installed) -> Result<Option<String>> {
     let path = backup_pointer(store, installed)?;
     if !path.try_exists()? {
         return Ok(None);
     }
-    Ok(Some(store::read_protected(&path, 4096)?))
+    Ok(Some(document_digest(&store::read_protected(&path, 4096)?)))
 }
 
 /// A requested backup on its own. A failure that provably left nothing
@@ -4801,7 +4803,7 @@ fn standalone_backup(
     job: &Job,
 ) -> Result<()> {
     // Read before anything else; an unreadable pointer is simply unproven.
-    let pointer = read_backup_pointer(store, installed);
+    let pointer = backup_pointer_digest(store, installed);
     let mut progress = BackupProgress::standalone();
     let Err(error) = backup(
         store,
@@ -4824,6 +4826,7 @@ fn standalone_backup(
         installed,
         pointer,
         watchdog_exited: progress.task.watchdog_exited,
+        runner: &operation.operation_id,
         deadline: job.deadline + CLEANUP_GRACE,
     };
     let saved = operation.backup.is_some();
@@ -4855,8 +4858,12 @@ struct BackupFacts<'a> {
     store: &'a Store,
     operation: &'a Operation,
     installed: &'a Installed,
-    pointer: Result<Option<Vec<u8>>>,
+    /// The checksum of the backup pointer before the backup.
+    pointer: Result<Option<String>>,
     watchdog_exited: bool,
+    /// The operation that runs the cleanup: the failed backup itself, or the
+    /// internal operation that repairs it after a start of Core.
+    runner: &'a str,
     deadline: Instant,
 }
 
@@ -4869,7 +4876,7 @@ impl backup_settlement::Facts for BackupFacts<'_> {
             .pointer
             .as_ref()
             .map_err(|_| anyhow!("backup pointer was unreadable before the backup"))?;
-        Ok(read_backup_pointer(self.store, self.installed)? == *before)
+        Ok(backup_pointer_digest(self.store, self.installed)? == *before)
     }
     fn installed_unchanged(&mut self) -> Result<bool> {
         let operation = &self.operation;
@@ -4905,12 +4912,7 @@ impl backup_settlement::Facts for BackupFacts<'_> {
     }
     fn clean_captures(&mut self) -> Result<()> {
         let cleanup = capture_cleanup(self.store, self.operation, self.deadline)?;
-        run_capture_cleanup(
-            self.store,
-            self.operation,
-            &self.operation.operation_id,
-            &cleanup,
-        )?;
+        run_capture_cleanup(self.store, self.operation, self.runner, &cleanup)?;
         ensure!(
             !self
                 .store
@@ -6421,12 +6423,14 @@ mod recovery_tests {
             }
         }
         fn facts(&self, pointer: Result<Option<Vec<u8>>>) -> BackupFacts<'_> {
+            let pointer = pointer.map(|body| body.map(|body| document_digest(&body)));
             BackupFacts {
                 store: &self.store,
                 operation: &self.operation,
                 installed: &self.installed,
                 pointer,
                 watchdog_exited: true,
+                runner: &self.operation.operation_id,
                 deadline: Instant::now() + Duration::from_secs(60),
             }
         }
@@ -6538,7 +6542,7 @@ mod recovery_tests {
         );
         // The value read before the backup is what the proof compares with.
         assert_eq!(
-            read_backup_pointer(&fixture.store, &fixture.installed).unwrap(),
+            backup_pointer_digest(&fixture.store, &fixture.installed).unwrap(),
             None
         );
     }
