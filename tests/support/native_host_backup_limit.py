@@ -8,8 +8,10 @@ blocks the instance, and a finished export is never removed.
 """
 import hashlib
 import json
+import os
 from pathlib import Path
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -261,8 +263,9 @@ def check(report):
 
 
 def stopped_dump(report):
-    """Core kills the real capture while its dump waits for a table lock. No
-    session of it may stay in the database of the application."""
+    """A real capture whose dump waits for a table lock reaches its limit: once
+    it ends itself, and once it hangs, so that Core kills it. No session of it
+    may stay in the database of the application."""
     import fixture_postgres
     postgres=runtime.installed('pgbox')['resources']['containers']['postgres']['name']
     client=['podman','--remote=false','exec',postgres]
@@ -271,40 +274,56 @@ def stopped_dump(report):
     rows=fixture_postgres.query('SELECT count(*) FROM evidence')
     known=sessions()
     holder=subprocess.Popen([*client,*psql,LOCK],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    result={}
+    results=[]
     try:
         runtime.until(lambda:fixture_postgres.query(LOCKED)==b'1',seconds=15)
         held=sessions()
-        path=Path('/etc/komizo/apps/pgbox.json');saved=path.read_bytes();policy=json.loads(saved)
-        policy['backup']['timeout_seconds']=20
-        answer=[]
-        try:
-            write(path,policy)
-            body=runtime.request('pgbox','backup',runtime.installed('pgbox')['release_digest'])
-            worker=threading.Thread(target=lambda:answer.append(runtime.submit(body)));worker.start()
-            runtime.until(lambda:sessions()-held,seconds=18)
-            seen=set()
-            while worker.is_alive():
-                seen|=sessions()-held;time.sleep(.5)
-            worker.join()
-        finally:write(path,saved)
-        began=time.monotonic();result['capture_sessions']=len(seen);result['left_at_the_answer']=len(sessions()-held)
-        settled_dump(answer[0])
-        runtime.until(lambda:not sessions()-held,seconds=10)
-        result['seconds_until_gone']=round(time.monotonic()-began,1)
-        if holder.poll() is not None or fixture_postgres.query(LOCKED)!=b'1':raise ValueError('the table lock ended before the proof')
-        if len(seen)<2:raise ValueError('the capture did not reach its dump: '+json.dumps(result))
+        for hangs in [False,True]:
+            path=Path('/etc/komizo/apps/pgbox.json');saved=path.read_bytes();policy=json.loads(saved)
+            policy['backup']['timeout_seconds']=20
+            answer=[];result={'hangs':hangs,'frozen':0};results.append(result)
+            try:
+                write(path,policy)
+                body=runtime.request('pgbox','backup',runtime.installed('pgbox')['release_digest'])
+                worker=threading.Thread(target=lambda:answer.append(runtime.submit(body)));worker.start()
+                # One session holds the snapshot, the other one is the dump.
+                runtime.until(lambda:len(sessions()-held)>=2,seconds=18)
+                result['capture_sessions']=len(sessions()-held)
+                if hangs:result['frozen']=freeze(policy['backup']['program'])
+                worker.join()
+            finally:write(path,saved)
+            began=time.monotonic();result['left_at_the_answer']=len(sessions()-held)
+            settled_dump(answer[0],'deadline_exceeded' if hangs else 'task_failed')
+            runtime.until(lambda:not sessions()-held,seconds=10)
+            result['seconds_until_gone']=round(time.monotonic()-began,1)
+            if hangs and not result['frozen']:raise ValueError('the capture program was not found')
+            if holder.poll() is not None or fixture_postgres.query(LOCKED)!=b'1':raise ValueError('the table lock ended before the proof')
     finally:
         holder.kill();holder.wait()
         for pid in sessions()-known:fixture_postgres.query('SELECT pg_terminate_backend('+str(int(pid))+')')
-        write(ROOT/'stopped-dump.json',result);print('Stopped dump '+json.dumps(result,sort_keys=True),flush=True)
+        write(ROOT/'stopped-dump.json',results);print('Stopped dump '+json.dumps(results,sort_keys=True),flush=True)
     backup.capture('pgbox',report,'postgresql-package-v2')
     if fixture_postgres.query('SELECT count(*) FROM evidence')!=rows:raise ValueError('a stopped dump changed the rows')
     report['checks'].update({'stopped_dump_leaves_no_session':'passed','backup_after_a_stopped_dump':'passed'})
 
 
-def settled_dump(receipt):
-    operation=ended(receipt,'failed','left nothing behind')
+def freeze(selected):
+    """A stopped program cannot end itself any more. Only Core can."""
+    count=0
+    for entry in Path('/proc').iterdir():
+        try:
+            if entry.name.isdigit() and selected.encode() in (entry/'cmdline').read_bytes().split(b'\0'):
+                os.kill(int(entry.name),signal.SIGSTOP);count+=1
+        except (FileNotFoundError,ProcessLookupError):continue
+    return count
+
+
+def settled_dump(receipt,reason):
+    operation=receipt.get('operation_id','')
+    recorded=json.loads((STATE/'journal'/operation/'failure.json').read_text())
+    if (receipt.get('phase')!='failed' or receipt.get('reconciliation_required') is not False or recorded.get('reason')!=reason
+            or 'left nothing behind' not in recorded.get('context','')):
+        raise ValueError('stopped dump did not end by '+reason+': '+json.dumps([receipt,recorded]))
     if (STATE/'exports'/operation).exists():raise ValueError('stopped dump kept its export')
     if operation in run(['podman','--remote=false','container','ls','--all','--format={{.Names}} {{.Labels}}']).stdout.decode():
         raise ValueError('stopped dump kept its helper container')
