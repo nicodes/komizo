@@ -233,13 +233,9 @@ def firewall_probe():
         for rule in added:
             run(rule)
         attempts.append({'rules': [' '.join(rule) for rule in added], **probe('2')})
-    installed = runtime.installed(PROBE)
-    stopped = runtime.submit(runtime.request(PROBE, 'stop', installed['release_digest']))
-    selection = {logical: volume['id'] for logical, volume in runtime.installed(PROBE)['resources']['volumes'].items()}
-    removed = runtime.submit(runtime.request(PROBE, 'remove', installed['release_digest'], remove_volumes=selection))
-    if removed.get('ok'):
-        Path('/etc/komizo/apps/' + PROBE + '.json').unlink()
-    value = {'attempts': attempts, 'stopped': stopped, 'removed': removed, 'status': run(['ufw', 'status', 'verbose']).stdout.decode(errors='replace')}
+    # The probe keeps running for the whole trial, as a second application with containers.
+    # A host with several running applications keeps container DNS entries while one redeploys.
+    value = {'attempts': attempts, 'status': run(['ufw', 'status', 'verbose']).stdout.decode(errors='replace')}
     record('firewall probe', value)
     note('firewall probe: ' + json.dumps([{k: a[k] for k in ['rules', 'dns_code', 'tcp_code', 'phase']} for a in attempts]))
     final = attempts[-1]
