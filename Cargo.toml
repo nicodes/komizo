@@ -6,10 +6,6 @@ license = "MIT"
 rust-version = "1.94"
 publish = false
 
-[features]
-# Test builds only: named points where Core fails or stops. See fault.rs.
-fault-injection = []
-
 [dependencies]
 toml = "=0.9.12"
 anyhow = "1"

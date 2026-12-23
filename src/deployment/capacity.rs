@@ -412,46 +412,6 @@ pub fn release_startup(
     Ok(())
 }
 
-/// The reservation of one instance, to put back if its deployment fails.
-pub fn allocation(store: &Store, application: &str, instance: &str) -> Result<Option<Allocation>> {
-    Ok(allocations(store)?.remove(&Store::instance_key(application, instance)?))
-}
-
-/// Give an instance the reservation back that it had before a deployment.
-/// The host admitted it before, and an application that ran is not refused
-/// now. `startup` adds the memory that its services need to start.
-pub fn put_back(
-    store: &Store,
-    application: &str,
-    instance: &str,
-    allocation: Option<&Allocation>,
-    startup: Option<(u64, &str)>,
-) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let _guard = resource_lease(store, "platform", "capacity", deadline)?;
-    let mut records = allocations(store)?;
-    let key = Store::instance_key(application, instance)?;
-    match allocation {
-        None => {
-            records.remove(&key);
-        }
-        Some(allocation) => {
-            ensure!(
-                allocation.application == application && allocation.instance == instance,
-                "capacity reservation belongs to another instance"
-            );
-            let mut allocation = allocation.clone();
-            allocation.clear_startup();
-            if let Some((bytes, operation)) = startup.filter(|_| !allocation.is_static) {
-                allocation.startup_memory_bytes = bytes;
-                allocation.startup_operation_id = (bytes > 0).then(|| operation.to_owned());
-            }
-            records.insert(key, allocation);
-        }
-    }
-    save_allocations(store, &records)
-}
-
 pub fn release(store: &Store, application: &str, instance: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let _guard = resource_lease(store, "platform", "capacity", deadline)?;
@@ -669,62 +629,6 @@ pub fn verify_cgroup(root: &Path, limits: &Limits, controls: &ResourceControls) 
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod return_tests {
-    use super::*;
-
-    #[test]
-    fn a_return_puts_back_one_reservation_and_touches_no_other() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path().canonicalize().unwrap().join("state")).unwrap();
-        let reservation = |application: &str, memory: u64, startup: u64| Allocation {
-            application: application.into(),
-            instance: "production".into(),
-            release_digest: format!("sha256:{}", "a".repeat(64)),
-            limits: Limits {
-                memory_bytes: memory,
-                memory_swap_bytes: memory,
-                milli_cpus: 100,
-                pids: 32,
-            },
-            memory_reservation_bytes: memory,
-            startup_memory_bytes: startup,
-            startup_operation_id: (startup > 0).then(|| "1".repeat(32)),
-            is_static: false,
-        };
-        let key = |application: &str| Store::instance_key(application, "production").unwrap();
-        let old = reservation("first", 100, 0);
-        save_allocations(
-            &store,
-            &BTreeMap::from([
-                (key("first"), reservation("first", 300, 50)),
-                (key("second"), reservation("second", 200, 0)),
-            ]),
-        )
-        .unwrap();
-        let memory = |application: &str| {
-            allocation(&store, application, "production")
-                .unwrap()
-                .map(|a| {
-                    (
-                        a.memory_reservation_bytes,
-                        a.startup_memory_bytes,
-                        a.startup_operation_id,
-                    )
-                })
-        };
-        let id = "2".repeat(32);
-        put_back(&store, "first", "production", Some(&old), Some((40, &id))).unwrap();
-        assert_eq!(memory("first"), Some((100, 40, Some(id))));
-        put_back(&store, "first", "production", Some(&old), None).unwrap();
-        assert_eq!(memory("first"), Some((100, 0, None)));
-        assert!(put_back(&store, "second", "production", Some(&old), None).is_err());
-        put_back(&store, "first", "production", None, None).unwrap();
-        assert_eq!(memory("first"), None);
-        assert_eq!(memory("second"), Some((200, 0, None)));
-    }
 }
 
 #[cfg(test)]

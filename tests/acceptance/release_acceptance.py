@@ -45,7 +45,7 @@ REQUIRED_STEPS={
 
 
 JOB_PREPARATION_STEPS={'job_preparation_slow_1cpu','job_preparation_overrun_refused',
-    'job_never_started_return','job_never_started_fresh_activation'}
+    'job_never_started_owner_recovery','job_never_started_fresh_activation'}
 
 def bounded_bytes(path):return payload_read(path,1<<20)
 def read(path):return json.loads(bounded_bytes(path))

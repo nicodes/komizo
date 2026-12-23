@@ -376,23 +376,6 @@ pub fn refresh_background(store: &Store, deadline: Instant) -> Result<()> {
     refresh_locked(store, deadline, true)
 }
 
-/// The preparation of a new preview release failed before anything of the
-/// running preview changed.
-fn preparation_preserved_installation(
-    store: &Store,
-    operation: &Operation,
-    installed: &Installed,
-) -> Result<bool> {
-    if installed.instance == "production"
-        || operation.application != installed.application
-        || operation.instance != installed.instance
-        || operation.previous_release_digest.as_ref() != Some(&installed.release_digest)
-    {
-        return Ok(false);
-    }
-    preserved_by(store, operation, installed, "deploy")
-}
-
 fn backup_preserved_installation(
     store: &Store,
     operation: &Operation,
@@ -405,17 +388,6 @@ fn backup_preserved_installation(
     {
         return Ok(false);
     }
-    preserved_by(store, operation, installed, "backup")
-}
-
-/// The operation was admitted with `action`, and the installed record is still
-/// the one from before it. The first effect on a release changes that record.
-fn preserved_by(
-    store: &Store,
-    operation: &Operation,
-    installed: &Installed,
-    action: &str,
-) -> Result<bool> {
     let journal = store.root.join("journal").join(&operation.operation_id);
     let admission = crate::strict::value(
         &store::read_protected(&journal.join("admission.json"), MAX_DOCUMENT_BYTES)?,
@@ -424,7 +396,7 @@ fn preserved_by(
     if admission["kind"] != "komizo.admission"
         || admission["version"] != 1
         || admission["operation_id"] != operation.operation_id.as_str()
-        || admission["action"] != action
+        || admission["action"] != "backup"
     {
         return Ok(false);
     }
@@ -464,7 +436,6 @@ fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<
             // may serve after the unchanged installation is reobserved.
             op.reconciliation_required
                 && !backup_preserved_installation(store, op, &installed).unwrap_or(false)
-                && !preparation_preserved_installation(store, op, &installed).unwrap_or(false)
         }) {
             continue;
         }
@@ -749,61 +720,6 @@ mod observation_tests {
         write("admission.json", &admission);
         installed.resources.containers.get_mut("api").unwrap().id = "5".repeat(64);
         assert!(!backup_preserved_installation(&store, &operation, &installed).unwrap());
-    }
-
-    #[test]
-    fn a_failed_preview_preparation_preserves_the_routes_of_the_running_preview() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = Store::new(directory.path().canonicalize().unwrap().join("state")).unwrap();
-        let (mut installed, _, _) = fixture();
-        installed.instance = "pr-1".into();
-        let operation = Operation {
-            kind: "komizo.operation".into(),
-            version: 1,
-            operation_id: "4".repeat(32),
-            application: installed.application.clone(),
-            instance: installed.instance.clone(),
-            release_digest: format!("sha256:{}", "9".repeat(64)),
-            phase: "needs_reconciliation".into(),
-            ok: false,
-            previous_release_digest: Some(installed.release_digest.clone()),
-            reconciliation_required: true,
-            backup: None,
-        };
-        let journal = store.root.join("journal").join(&operation.operation_id);
-        let write = |name: &str, value: serde_json::Value| {
-            store::atomic(
-                &journal.join(name),
-                &serde_json::to_vec(&value).unwrap(),
-                0o600,
-            )
-            .unwrap();
-        };
-        let preserved = |installed: &Installed| {
-            preparation_preserved_installation(&store, &operation, installed).unwrap_or(false)
-        };
-        write("previous.json", serde_json::to_value(&installed).unwrap());
-        assert!(!preserved(&installed), "no admission");
-        for (action, expected) in [("deploy", true), ("start", false), ("backup", false)] {
-            write(
-                "admission.json",
-                json!({"kind":"komizo.admission","version":1,
-                    "operation_id":operation.operation_id,"action":action}),
-            );
-            assert_eq!(preserved(&installed), expected, "{action}");
-        }
-        write(
-            "admission.json",
-            json!({"kind":"komizo.admission","version":1,
-                "operation_id":operation.operation_id,"action":"deploy"}),
-        );
-        // The first effect on the running preview changes its record.
-        let mut stopping = installed.clone();
-        stopping.desired_running = false;
-        assert!(!preserved(&stopping));
-        let mut production = installed.clone();
-        production.instance = "production".into();
-        assert!(!preserved(&production));
     }
 
     #[test]

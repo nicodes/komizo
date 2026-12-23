@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 838bf942817cc0452b935552cc03a940a648724bd1a79ca6eb176190690ea130 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: e30bfb232957648950a731115b66e73db62cebca911656410d6d33fc3819781e -->
 
 # komizo
 
@@ -524,43 +524,6 @@ Secret values live in private immutable versions. Owner `secret-set` requests co
 Owner `recover` requests select an exact uncertain operation. Recovery verifies protected creation/removal intents, actual native IDs, complete retained mount bindings, unit hashes and task quiescence. It repairs only proven metadata and finishes only accepted cleanup; it never starts an application or replays a migration. Capture helper cleanup uses the exact original protected bundle and removes only its recorded helper containers and owned plaintext staging.
 
 Previews use the same full workload graph, private database, volumes, resource admission and lifecycle as production. They receive isolated secret grants and a bounded lifetime. Expiry or explicit removal deletes only their owned resources, including retained one-shot job containers. The removal receipt preserves job outcomes and uncertainty. Start cannot restore a removed preview; a newly admitted deployment creates a fresh graph. Deliberately stopped instances retain their data and remain stopped when a release is staged. The initial preview policy supports disposable data; a host may refuse a complete preview allocation when capacity is insufficient. Public preview routes also require a root-owned `/etc/komizo/preview-tls.json` allocation for their registered domain. Its `komizo.preview-tls` version-1 document contains `domains` entries with `registered_domain` and `max_new_names_per_seven_days` (1–40). All applications share this host allowance. Actual route names are reserved before preparation; failed attempts remain charged and expiry does not refund them. This bounds hostname growth and preserves distinct browser origins. The owner must allocate this host share from global issuer headroom, including other hosts and production; admission does not guarantee certificate issuance. Preserve Caddy certificate storage across upgrades and recovery.
-
-### When a deployment fails
-
-A deployment stops the old release before it starts the new one. If the deployment then fails, the operation has one of three ends:
-
-- **Nothing changed.** The failure came before the stop. The operation ends as `failed`, and the old release still runs.
-- **The old release runs again.** Komizo stopped the new release, proved that the old release can use the data, and started the old release. The operation ends as `failed`. You can deploy again at once, without `recover`.
-- **The instance is held.** One fact was not proven. All containers of the instance are stopped, and all data is kept. The operation ends as `needs_reconciliation`, and it needs an owner.
-
-Komizo starts the old release only if it can prove all of these facts:
-
-1. Each container of the new release has stopped. Komizo selects a container only by its recorded identity.
-2. No job failed, and no job has an unknown end. A job that never started does not count.
-3. No service that holds the data started with a new image, new settings or new secrets. These are the services in `services` of the `backup` policy. Without a backup policy, they are all services that can write to a volume.
-4. The old release accepts the data. This is true if no job ran and no changed service started that can reach the data. If one did, both releases must have a `stateful_contract`, and these fields must be equal: `migrations`, `schema`, `data_revision` and `credential_revision`.
-5. For production with volumes, the backup from before the stop is still the current one, and its export is complete.
-6. The policy still admits the old release, and its images, public files and secret copies are present.
-
-If a fact cannot be observed, it is not proven. A return never deletes a volume, never starts a job, and never restores a database.
-
-**Your contract is a promise.** Komizo compares the contracts, but it cannot check what they say about your data. These points are only a promise of the application:
-
-- `migrations` names every change to the data, also a change that a service makes when it starts.
-- `schema` and `data_revision` change when an older release can no longer use the data.
-- `credential_revision` changes when a deployment changes a login that the data services keep, for example a database password.
-
-If you replace a database password in a job and do not change `credential_revision`, the old release starts with its old password and cannot sign in. Then its health check fails, and the instance is held. If the service has no health check that signs in, Komizo does not see the problem.
-
-Komizo keeps a part of the deployment time for the return: a third of the time that is left at the stop, and at most 3 minutes. A return can continue for at most 5 minutes after the deadline of the request, so a client can wait that much longer for its answer. The deploy action waits only until the deadline. If the answer comes later, its job fails with an unknown outcome and names the operation. Inspect this operation before you deploy again. A new release that passed its readiness checks is never returned.
-
-Some instances start from a different state:
-
-- **A first release without a predecessor** that fails is stopped. The operation ends as `failed` if nothing ran that could write data. Its volumes stay.
-- **An instance that the owner stopped** stays stopped. If the `start` of a prepared release fails and the data is proven usable, the instance is again stopped with the same prepared release.
-- **A preview** follows the same rules and keeps its old end time. It needs no backup.
-
-If the controller or the host stops during a deployment or a return, the operation still ends as `needs_reconciliation`. `journal/<operation>/return.json` on the host records the decision, and which fact was not proven. The reason `return_failed` means that all facts were proven, but the old release did not start. Repair the cause, and then use `stop` and `recover`. If `komizo inspect` then names the old release as installed, `start` starts it again. If not, deploy it again.
 
 ## Contributor verification
 

@@ -478,13 +478,13 @@ def failed_start(trial):
         target = runtime.until(lambda: mappings().get((trial.address, port, 'udp')), seconds=60)
         flow = trial.follow('start of an unhealthy service')
         failed = deployment.result()
-    require(failed.get('ok') is False and failed.get('phase') == 'failed' and not trial.record('pr-44')['resources']['containers'],
-            'unhealthy first preview did not end without its containers: ' + json.dumps(failed))
+    require(failed.get('ok') is False and failed.get('phase') == 'needs_reconciliation',
+            'unhealthy preview did not fail after its start: ' + json.dumps(failed))
     trial.settled('failed preview start', [PRODUCTION, POOL[1]])
-    # The failed instance keeps its record, so nobody else may take its port yet.
+    # The failed instance is still installed, so nobody else may take its port yet.
     trial.holds({PRODUCTION: 'production', port: 'pr-44', POOL[1]: 'pr-42'})
     trial.unreached(port, flow.sender, (trial.record('pr-44')['resources']['networks']['app']['name'],
-                                        trial.container()['Image'], target[0]))
+                                        trial.container('api', 'pr-44')['Image'], target[0]))
     trial.ask(stream='stop')
     trial.silent(port)
     trial.accepted('remove', 'pr-44')
