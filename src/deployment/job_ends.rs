@@ -36,6 +36,74 @@ fn ends_with(
     installed: &Installed,
     runtime: &impl Runtime,
 ) -> Result<Vec<End>> {
+    receipts(store, document, installed)?
+        .into_iter()
+        .map(|receipt| end(store, document, installed, receipt, runtime))
+        .collect()
+}
+
+/// End the jobs that still run after Core stopped. Nobody waits for their
+/// result or limits their time any more. Their receipts stay as they are, so
+/// each of them is an uncertain job.
+pub(in crate::deployment) fn stop(
+    store: &Store,
+    document: &ReleaseDocument,
+    installed: &Installed,
+    deadline: std::time::Instant,
+) -> Result<()> {
+    stop_with(
+        store,
+        document,
+        installed,
+        &super::super::engine::Engine { deadline },
+    )
+}
+
+fn stop_with(
+    store: &Store,
+    document: &ReleaseDocument,
+    installed: &Installed,
+    runtime: &impl Runtime,
+) -> Result<()> {
+    for receipt in receipts(store, document, installed)? {
+        if !["starting", "running", "uncertain"].contains(&receipt.phase.as_str())
+            || receipt.container_id.is_empty()
+            || !runtime.exists("container", &receipt.container_name)?
+        {
+            continue;
+        }
+        let (value, config_digest) = declared(document, &receipt)?;
+        let actual = owned(runtime, &receipt, value, installed, config_digest)?;
+        if actual["State"]["Running"] == true {
+            runtime.kill_owned(&actual, cleanup_deadline())?;
+        }
+        runtime.retire_group(&job_group(&receipt)?, cleanup_deadline())?;
+    }
+    Ok(())
+}
+
+fn declared<'a>(
+    document: &'a ReleaseDocument,
+    receipt: &Receipt,
+) -> Result<(&'a Container, &'a str)> {
+    let value = document
+        .release
+        .workload
+        .jobs
+        .get(&receipt.job)
+        .ok_or_else(|| anyhow!("job receipt selects an undeclared job"))?;
+    let Artifact::Image { config_digest, .. } = &document.release.artifacts[&value.artifact] else {
+        return Err(anyhow!("job artifact is not an image"));
+    };
+    Ok((value, config_digest))
+}
+
+/// Every receipt that names the operation of the installed release.
+fn receipts(
+    store: &Store,
+    document: &ReleaseDocument,
+    installed: &Installed,
+) -> Result<Vec<Receipt>> {
     ensure!(
         installed.release_digest == document.digest
             && installed.application == document.release.application,
@@ -48,7 +116,7 @@ fn ends_with(
     if !directory.try_exists()? {
         return Ok(Vec::new());
     }
-    let mut ends = Vec::new();
+    let mut receipts = Vec::new();
     for (count, entry) in std::fs::read_dir(directory)?.enumerate() {
         ensure!(count < 16384, "job receipts exceed their bounded inventory");
         let path = entry?.path();
@@ -70,10 +138,10 @@ fn ends_with(
         .ok_or_else(|| anyhow!("job receipt disappeared while it was read"))?;
         // A receipt of an earlier operation is a job that did not run again.
         if receipt.operation_id == installed.operation_id {
-            ends.push(end(store, document, installed, receipt, runtime)?);
+            receipts.push(receipt);
         }
     }
-    Ok(ends)
+    Ok(receipts)
 }
 
 fn end(
@@ -96,15 +164,7 @@ fn end(
         }
         _ => {}
     }
-    let value = document
-        .release
-        .workload
-        .jobs
-        .get(&receipt.job)
-        .ok_or_else(|| anyhow!("job receipt selects an undeclared job"))?;
-    let Artifact::Image { config_digest, .. } = &document.release.artifacts[&value.artifact] else {
-        return Err(anyhow!("job artifact is not an image"));
-    };
+    let (value, config_digest) = declared(document, &receipt)?;
     if receipt.container_id.is_empty() {
         // The ID is durable before the start, so no job started without one.
         if !runtime.exists("container", &receipt.container_name)? {
@@ -235,6 +295,54 @@ mod tests {
             serde_json::to_value(before).unwrap(),
             serde_json::to_value(fixture.receipt().unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn a_job_that_still_runs_is_ended_and_stays_uncertain() {
+        let fixture = Fixture::new();
+        let mut runtime = Fake::new(&fixture);
+        runtime.fail = Some("wait");
+        fixture.run(&runtime).unwrap_err();
+        let set = |state: serde_json::Value| {
+            runtime.container.borrow_mut().as_mut().unwrap()["State"] = state;
+        };
+        let stop = || {
+            stop_with(
+                &fixture.store,
+                &fixture.document,
+                &fixture.installed,
+                &runtime,
+            )
+        };
+        let state = || runtime.container.borrow().as_ref().unwrap()["State"].clone();
+        let receipt = serde_json::to_value(fixture.receipt().unwrap()).unwrap();
+        set(
+            json!({"Running":true,"Paused":false,"Pid":7,"Status":"running",
+            "StartedAt":"2026-01-01T00:00:00Z"}),
+        );
+        stop().unwrap();
+        assert_eq!(state()["Running"], false);
+        assert_eq!(run(&fixture, &runtime).unwrap(), [End::Uncertain]);
+        assert_eq!(
+            receipt,
+            serde_json::to_value(fixture.receipt().unwrap()).unwrap()
+        );
+        // Also a job that has ended by itself meanwhile is not a success.
+        set(
+            json!({"Running":false,"Paused":false,"Pid":0,"Status":"exited","ExitCode":0,
+            "StartedAt":"2026-01-01T00:00:00Z","FinishedAt":"2026-01-01T00:00:09Z"}),
+        );
+        stop().unwrap();
+        assert_eq!(run(&fixture, &runtime).unwrap(), [End::Uncertain]);
+        // A container with another owner is never ended.
+        set(
+            json!({"Running":true,"Paused":false,"Pid":7,"Status":"running",
+            "StartedAt":"2026-01-01T00:00:00Z"}),
+        );
+        runtime.container.borrow_mut().as_mut().unwrap()["Config"]["Labels"]["io.komizo.ownership"] =
+            json!("f".repeat(32));
+        stop().unwrap_err();
+        assert_eq!(state()["Running"], true);
     }
 
     #[test]

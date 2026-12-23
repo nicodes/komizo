@@ -484,6 +484,15 @@ impl<'a> Host<'a> {
             self.find_containers(installed)
         })();
         results.push(records);
+        if side == Side::New {
+            // Before the services that they use.
+            results.push(jobs::stop(
+                self.store,
+                &document,
+                installed,
+                self.system.deadline,
+            ));
+        }
         let mut names = order(&document)?;
         names.reverse();
         for name in names {
