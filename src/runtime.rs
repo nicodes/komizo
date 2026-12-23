@@ -1,4 +1,4 @@
-//! Cancellation for the local owner client and supervised loopback API.
+//! Cancellation for the owner client.
 use anyhow::{Result, ensure};
 use std::{
     sync::{

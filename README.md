@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 887b829a7fafdd73d8f9b77f1d74f1b798d3ef46aeb0ffe4c5e0d2107e59fbe3 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: c4cc6f4e018f0638fa1931c5021d7909d1da870b8659e57ac4682de8bc07fd7c -->
 
 # komizo
 
@@ -16,7 +16,7 @@ curl -fsSL https://komizo.dev/install | sh
 
 The installer requires an authenticated GitHub CLI session for release attestation verification. It verifies the selected archive checksum and signing workflow, then atomically installs `komizo` to `~/.local/bin`. It starts no services.
 
-The four owner archives contain the workstation-native client and its embedded local Rust API/UI. Linux host executors and audited Caddy executables with build receipts are separate release assets. Host installation uses verified executable artifacts; it requires no source compiler on the server.
+The four owner archives contain the workstation-native client. Linux host executors and audited Caddy executables with build receipts are separate release assets. Host installation uses verified executable artifacts; it requires no source compiler on the server.
 
 ## Operate a host
 
@@ -33,10 +33,9 @@ komizo backup --host server.example --application mailroom
 komizo logs --host server.example --application mailroom --service migrate
 komizo operations --host server.example --application mailroom --failed
 komizo operation show OPERATION_ID --host server.example
-komizo ui --host server.example
 ```
 
-`--instance` selects `production` or an admitted `pr-N` preview. Logical Backup is available for production instances. The UI listens on an OS-assigned loopback port and supervises its local API. Open the printed private `file://` launcher for each launch; it passes a fresh owner capability to the browser without exposing it in process arguments or a public page. All API observations and actions require that capability. It displays observed source, resources, operation history and bounded service or job logs. Actions bind the displayed release and a proposed operation identity. A failed or lost acknowledgment requires inspection before retrying.
+`--instance` selects `production` or an admitted `pr-N` preview. Logical Backup is available for production instances. If an action fails or its reply is lost, inspect the application before you try again.
 
 Commands return typed JSON. Failed mutation receipts remain on stdout with a nonzero exit status; diagnostics use stderr. `inspect` accepts `--operation` with an exact operation ID and `--release` with its release digest. The owner client exposes a finite command set and a typed request-file transport:
 
@@ -442,7 +441,7 @@ Host acceptance tests this nftables form. No equivalent for another firewall too
 
 Datagrams sent while the service is down are lost. Komizo clears the kernel's tracked connections for the port when a mapping goes away and again when it returns. A client that keeps sending is therefore answered by the new container without changing its source port. A start fails if Komizo cannot clear those connections.
 
-`komizo inspect` and `komizo status` show the port an instance holds, and the owner UI lists it under **Public UDP** as `203.0.113.10:24100 -> api:7000`. In `inspect` it is part of `installed`:
+`komizo inspect` and `komizo status` show the port an instance holds. In `inspect` it is part of `installed`:
 
 ```json
 {"udp": {"realtime": {"service": "api", "container_port": 7000, "public_port": 24100, "public_addresses": ["203.0.113.10"]}}}
@@ -526,6 +525,6 @@ mise run build
 mise run test
 ```
 
-Setup prepares declared SDKs, fixtures and the pinned Python tools for the delivery actions. Build produces the UI, local API, owner clients, separate host executors and audited Caddy companions. Test verifies current-source outputs; it does not install tools or build missing shipping artifacts. Verification evidence stays in `.artifacts/verification`.
+Setup prepares declared SDKs, fixtures and the pinned Python tools for the delivery actions. Build produces owner clients, separate host executors and audited Caddy companions. Test verifies current-source outputs; it does not install tools or build missing shipping artifacts. Verification evidence stays in `.artifacts/verification`.
 
 The matrix covers Linux and macOS owner clients on both architectures. Disposable Alpine hosts verify actual boot, Podman lifecycle, data capture/restore, deliberately stopped state, network isolation and kernel limits. Release acceptance separately measures the reviewed one-CPU/one-GiB host profile and cold owner operations. Source, package, installed and application acceptance remain separate evidence.

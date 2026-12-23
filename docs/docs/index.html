@@ -54,7 +54,7 @@
 </section>
 <section>
   <h3 id="artifacts">Verify release artifacts</h3>
-<p>The workstation package includes the local API and UI. Host executors and Caddy come as separate release assets. Keep the Caddy build receipt with its executable when provisioning a server.</p><p>Check the <a href="https://github.com/nicodes/komizo/releases">release assets</a> for the host or workstation architecture you need.</p>
+<p>The workstation package contains the <code>komizo</code> client. Host executors and Caddy come as separate release assets. Keep the Caddy build receipt with its executable when provisioning a server.</p><p>Check the <a href="https://github.com/nicodes/komizo/releases">release assets</a> for the host or workstation architecture you need.</p>
 </section>
 </div>
 </section>
@@ -90,7 +90,7 @@ container_port = 7000</code></pre></div><p>The owner grants the public address a
       "max_ports_per_preview": 1
     }
   }
-}</code></pre></div><p>Each address must be an IPv4 address assigned on the host itself. Choose ports outside the host’s ephemeral range, 32768 to 60999 by default on Linux, or list them in <code>net.ipv4.ip_local_reserved_ports</code>.</p><p>The service reads its endpoint from <code>KOMIZO_UDP_REALTIME_CONTAINER_PORT</code>, <code>KOMIZO_UDP_REALTIME_PUBLIC_PORT</code> and <code>KOMIZO_UDP_REALTIME_PUBLIC_ADDRESSES</code>. It sees each sender’s real address and port, and its replies leave from the public address and port.</p><p>Stop removes the mapping and keeps the port reserved. Start, Restart and a redeploy bring it back on the same port. A reboot restores it only for instances that were running. Inspect, Status and the owner UI show the port an instance holds.</p>
+}</code></pre></div><p>Each address must be an IPv4 address assigned on the host itself. Choose ports outside the host’s ephemeral range, 32768 to 60999 by default on Linux, or list them in <code>net.ipv4.ip_local_reserved_ports</code>.</p><p>The service reads its endpoint from <code>KOMIZO_UDP_REALTIME_CONTAINER_PORT</code>, <code>KOMIZO_UDP_REALTIME_PUBLIC_PORT</code> and <code>KOMIZO_UDP_REALTIME_PUBLIC_ADDRESSES</code>. It sees each sender’s real address and port, and its replies leave from the public address and port.</p><p>Stop removes the mapping and keeps the port reserved. Start, Restart and a redeploy bring it back on the same port. A reboot restores it only for instances that were running. Inspect and Status show the port an instance holds.</p>
 </section>
 <section>
   <h3 id="udp-firewall">Allow UDP through the host firewall</h3>

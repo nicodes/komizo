@@ -2,5 +2,5 @@
 useDefault = true
 
 [[allowlists]]
-description = "Generated Rust, UI, and test files"
-paths = ['''^(\.artifacts|target|app/node_modules)/''']
+description = "Generated Rust and test files"
+paths = ['''^(\.artifacts|target)/''']

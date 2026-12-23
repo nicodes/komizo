@@ -6,7 +6,6 @@
 "caddy" = "2.11.9"
 "shellcheck" = "0.11.0"
 "node" = "26.7.0"
-"bun" = "1.4.1"
 "actionlint" = "1.7.12"
 
 "github:nicodes/akros" = "0.8.0"
@@ -29,39 +28,34 @@ description = "List native build and validation tasks"
 run = "printf '%s\\n' 'mise run setup' 'mise run build' 'mise run test' 'mise run test:e2e' 'mise run fmt' 'mise run clean'"
 
 [tasks.setup]
-description = "Fetch the locked Rust, UI, and validation inputs"
+description = "Fetch the locked Rust and validation inputs"
 run = [
   "mise exec -- mise install --locked",
   "mise exec -- akros --fetch",
   'mise exec -- rustup component add clippy rustfmt',
   'if [ -n "${AKROS_RUST_TARGET:-}" ]; then mise exec -- rustup target add "$AKROS_RUST_TARGET"; fi',
   'mise exec -- cargo fetch --locked --manifest-path Cargo.toml',
-  'mise exec -- cargo fetch --locked --manifest-path crates/api/Cargo.toml',
-  "mise exec -- npm --prefix app ci --no-fund --no-audit",
   "mise exec -- python3 -m venv .artifacts/venv",
   ".artifacts/venv/bin/python -m pip install --disable-pip-version-check --require-hashes -r .github/workflow-contract-requirements.txt",
 ]
 
 [tasks.build]
-description = "Build the UI, API payload, executable, and native archive"
+description = "Build the client, the Linux host executor, and the native archive"
 run = "bash tests/support/build-native-cli.sh"
 
 [tasks.fmt]
-description = "Format both Rust projects"
-run = ["cargo fmt --all", "cargo fmt --manifest-path crates/api/Cargo.toml --all"]
+description = "Format the Rust sources"
+run = "cargo fmt --all"
 
 [tasks.test]
 description = "Run native tests and source checks"
 depends = ["test:lint", "test:unit", "test:integration", "test:security"]
 
 [tasks."test:lint"]
-description = "Check Rust, TypeScript, shell, and workflow policy"
+description = "Check Rust, action scripts, shell, and workflow policy"
 run = [
   "cargo fmt --all --check",
-  "cargo fmt --manifest-path crates/api/Cargo.toml --all --check",
   "cargo clippy --locked --offline --all-targets -- -D warnings",
-  "cargo clippy --locked --offline --manifest-path crates/api/Cargo.toml --all-targets -- -D warnings",
-  { task = "recipe:app:test:lint" },
   "shellcheck install.sh tests/acceptance/cold-client.sh tests/support/build-native-cli.sh tests/support/trivy-db.sh actions/tests/action-descriptions.test.sh",
   "node --check actions/connect/connect.cjs",
   "node --check actions/connect/cleanup.cjs",
@@ -72,11 +66,9 @@ run = [
 ]
 
 [tasks."test:unit"]
-description = "Validate both Rust projects, UI, native acceptance helpers, and the delivery actions"
+description = "Validate the Rust project, native acceptance helpers, and the delivery actions"
 run = [
   { task = "recipe:rust-cli:test" },
-  { task = "recipe:crates.api:test" },
-  { task = "recipe:app:test:unit" },
   "python3 -I -B -m unittest discover -s tests/acceptance -p 'test_*.py'",
   'if [ "$(uname -s)" = Linux ]; then .artifacts/venv/bin/python -I -B -m unittest discover -s actions/tests; fi',
   'if [ "$(uname -s)" = Linux ]; then node --test actions/tests/connect.test.cjs; fi',
@@ -84,8 +76,8 @@ run = [
 ]
 
 [tasks."test:integration"]
-description = "Exercise the actual prebuilt client and API"
-run = "python3 -I -B tests/acceptance/api-smoke.py .artifacts/build/komizo"
+description = "Exercise the packaged client without a server"
+run = "python3 -I -B tests/acceptance/client-smoke.py dist"
 
 [tasks."test:e2e"]
 description = "Run the native host acceptance against the prebuilt client"
@@ -96,45 +88,17 @@ run = [
 ]
 
 [tasks."test:security"]
-description = "Scan source, both Rust inventories, and the locked UI"
+description = "Scan source and the Rust inventory"
 run = [
   "akros recipe security",
   "bash tests/support/trivy-db.sh",
-  "trivy fs --skip-db-update --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --skip-dirs .artifacts --skip-dirs app/node_modules .",
+  "trivy fs --skip-db-update --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --skip-dirs .artifacts .",
   "cargo audit --file Cargo.lock",
-  "cargo audit --file crates/api/Cargo.lock",
-  "npm --prefix app audit --audit-level high",
 ]
 
 [tasks.clean]
 description = "Remove generated native outputs"
-run = "akros clean dist target .artifacts/build .artifacts/rust-target .artifacts/native-package .artifacts/native-api .artifacts/native-host .artifacts/native-cli .artifacts/native-archives .artifacts/native-proxy .artifacts/advisory-db .artifacts/security .artifacts/ui .artifacts/independent-deployment app/node_modules"
-
-[tasks."recipe:app:test:lint"]
-description = "Check the application source"
-run = "npm --prefix app run typecheck"
-
-[tasks."recipe:app:test:unit"]
-description = "Run the application unit tests"
-run = "npm --prefix app test"
-
-[tasks."recipe:app:test"]
-description = "Check the application independently"
-run = [
-  { task = "recipe:app:test:lint" },
-  { task = "recipe:app:test:unit" },
-]
-
-[tasks."recipe:app:build"]
-description = "Build and verify the frontend bundle"
-run = [
-  "npm --prefix app run build",
-  "test -s .artifacts/ui/index.html",
-]
-
-[tasks."recipe:crates.api:test"]
-description = "Run the API unit and integration tests"
-run = "cargo test --locked --offline --manifest-path crates/api/Cargo.toml"
+run = "akros clean dist target .artifacts/build .artifacts/rust-target .artifacts/native-package .artifacts/native-host .artifacts/native-cli .artifacts/native-archives .artifacts/native-proxy .artifacts/advisory-db .artifacts/security .artifacts/independent-deployment"
 
 [tasks."recipe:rust-cli:test"]
 description = "Run the CLI Rust tests"
