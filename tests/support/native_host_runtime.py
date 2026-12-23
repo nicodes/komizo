@@ -1088,6 +1088,8 @@ def verify_reboot():
             if info.returncode==0 and json.loads(info.stdout)[0]['State']['Running']:
                 raise ValueError('API bypassed its failed or interrupted job dependency during reboot')
         report['checks']['uncertain_job_reboot_no_replay']='passed'
+    import fixture_backup_limit
+    fixture_backup_limit.verify_reboot(report)
     report['checks']['registry_offline_reboot']='passed';report['checks']['stopped_reboot_no_replay']='passed'
     import fixture_postgres
     fixture_postgres.verify_reboot(report)

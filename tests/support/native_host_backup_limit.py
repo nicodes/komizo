@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""A standalone backup that reaches its time limit, on a disposable host.
+"""A standalone backup that does not end by itself, on a disposable host.
 
-Core stops the program itself. If it then proves that nothing is left, the
-operation ends as failed and the next backup is admitted. A proof that does
-not hold still blocks the instance.
+Core stops the program at its time limit. If Core or the host stops during a
+backup, the next start repairs it. In both cases Core proves that nothing is
+left, and the next backup is admitted. A proof that does not hold still
+blocks the instance, and a finished export is never removed.
 """
+import hashlib
 import json
 from pathlib import Path
+import secrets
 import subprocess
+import sys
 import threading
 import time
 
-from acceptance import BINARY, ROOT, run, write
+from acceptance import BINARY, ROOT, restart_controller, run, write
 import fixture_backup as backup
 import fixture_registry as registry
 import fixture_runtime as runtime
@@ -26,11 +30,24 @@ ENDLESS=backup.CLEANUP_BACKUP.replace(b"""sys.stderr.write('capture failing on p
 sys.exit(3)
 """,b"""import os,signal,subprocess,time
 signal.signal(signal.SIGTERM,signal.SIG_IGN)
-subprocess.Popen([sys.executable,'-I','-c','import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(600)'],start_new_session=True)
 mode='MODE'
+if mode!='large':
+    subprocess.Popen([sys.executable,'-I','-c','import signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(600)'],start_new_session=True)
 (output/'snapshot.cms').write_bytes(b'partial');(output/'snapshot.cms').chmod(0o600)
 if mode=='foreign':(output/'foreign').write_text('not from a backup')
 pathlib.Path('/root/native-host/endless-entered').write_text(operation)
+if mode in ['finished','large']:
+    import hashlib
+    size=200<<20 if mode=='large' else 7
+    with (output/'snapshot.cms').open('wb') as stream:os.posix_fallocate(stream.fileno(),0,size)
+    with (output/'snapshot.cms').open('rb') as stream:sha256=hashlib.file_digest(stream,'sha256').hexdigest()
+    release=json.loads((root/'releases'/(request['release_digest'][7:]+'.json')).read_text())
+    receipt={'ciphertext_sha256':sha256,'deployment':{'application':request['application'],
+        'release_digest':request['release_digest'],'source':release['source'],'provider':release.get('providers')}}
+    (output/'receipt.json').write_text(json.dumps(receipt));(output/'receipt.json').chmod(0o600)
+    shutil.rmtree(stage);marker.unlink();shutil.rmtree(helpers)
+    pathlib.Path('/root/native-host/endless-exported').write_text(operation)
+    if mode=='large':sys.exit(0)
 if mode=='full-disk':
     time.sleep(8)
     with (output/'snapshot.cms').open('ab') as stream:
@@ -45,25 +62,30 @@ if ENDLESS==backup.CLEANUP_BACKUP:raise ValueError('endless capture fixture lost
 SLOW=(b"if request['kind']=='komizo.capture-reconcile':\n",b"if request['kind']=='komizo.capture-reconcile':\n    import time;time.sleep(20)\n")
 
 
-def attempt(app,mode,*,program_seconds,request_seconds,slow=False,during=None):
-    """One backup that never ends. Returns its receipt and its duration."""
+def program(app,mode,slow=False,**limits):
+    """Install the endless program. Returns the policy to restore."""
     body=ENDLESS.replace(b"mode='MODE'",b"mode='"+mode.encode()+b"'")
     if slow:
         if body.count(SLOW[0])!=1:raise ValueError('slow cleanup fixture lost its source')
         body=body.replace(*SLOW)
-    program=ROOT/('endless-'+mode+'.py');write(program,body,0o700)
-    entered=ROOT/'endless-entered';entered.unlink(missing_ok=True)
+    selected=ROOT/('endless-'+mode+('-slow' if slow else '')+'.py');write(selected,body,0o700)
+    for name in ['entered','exported']:(ROOT/('endless-'+name)).unlink(missing_ok=True)
     path=Path('/etc/komizo/apps/'+app+'.json');saved=path.read_bytes();policy=json.loads(saved)
-    policy['backup']={'program':str(program),'sha256':registry.digest(body),'timeout_seconds':program_seconds,
-        'max_export_bytes':1<<20,'services':['api']}
-    worker=None;restore=[]
+    policy['backup']={'program':str(selected),'sha256':registry.digest(body),'max_export_bytes':1<<30,'services':['api'],**limits}
+    write(path,policy)
+    return path,saved
+
+
+def attempt(app,mode,*,program_seconds,request_seconds,slow=False,during=None):
+    """One backup that never ends. Returns its receipt and its duration."""
+    path,saved=program(app,mode,slow,timeout_seconds=program_seconds)
+    entered=ROOT/'endless-entered';worker=None;restore=[]
     if during:
         def change():
             runtime.until(entered.exists,seconds=20);restore.append(during())
         worker=threading.Thread(target=change)
     began=time.monotonic()
     try:
-        write(path,policy)
         if worker:worker.start()
         receipt=runtime.submit(runtime.request(app,'backup',runtime.installed(app)['release_digest'],timeout_seconds=request_seconds))
     finally:
@@ -105,6 +127,104 @@ def recover(app,operation):
     if not result.get('ok') or backup.unresolved_operations(app):raise ValueError('owner recovery did not resolve a stopped backup')
 
 
+def begin(app,mode,ready,*,slow=False,program_seconds=300,request_seconds=600):
+    """Start a backup and return its operation when `ready` holds."""
+    path,saved=program(app,mode,slow,timeout_seconds=program_seconds);nonce=secrets.token_hex(16)
+    operation=hashlib.sha256(('komizo-operation-v1\0'+app+'\0production\0'+nonce).encode()).hexdigest()[:32]
+    body=runtime.request(app,'backup',runtime.installed(app)['release_digest'],timeout_seconds=request_seconds,nonce=nonce)
+    child=subprocess.Popen([BINARY,'submit'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
+    child.stdin.write(registry.canonical(body));child.stdin.close()
+    deadline=time.monotonic()+60
+    try:
+        while not ready(operation):
+            if time.monotonic()>deadline:raise ValueError('the backup to interrupt did not reach its point: '+mode)
+            time.sleep(.01)
+    finally:write(path,saved)
+    return operation,child
+
+
+def repairs(operation):
+    """The internal operations that tried to repair this one."""
+    found=[]
+    for path in (STATE/'journal').glob('*/admission.json'):
+        admission=json.loads(path.read_text())
+        if admission.get('internal') is True and admission.get('target_operation')==operation:
+            found.append(json.loads((STATE/'operations'/(path.parent.name+'.json')).read_text()))
+    return found
+
+
+def interrupt(app,mode,ready,**options):
+    """Kill Core at one point of a backup. Returns after its repair ended."""
+    operation,child=begin(app,mode,ready,**options);restart_controller();child.wait(timeout=30)
+    runtime.until(lambda:any(row['phase'] in ['ready','failed'] for row in repairs(operation)),seconds=90)
+    return operation
+
+
+def repaired(app,operation):
+    """The instance is free, and the interrupted operation kept its record."""
+    if operation in backup.unresolved_operations(app):
+        records=[(row['phase'],json.loads((STATE/'journal'/row['operation_id']/'failure.json').read_text()).get('context'))
+            for row in repairs(operation) if row['phase']!='ready']
+        raise ValueError('a start of Core did not repair an interrupted backup: '+json.dumps(records))
+    record=json.loads((STATE/'operations'/(operation+'.json')).read_text())
+    resolved=json.loads((STATE/'reconciliations'/(operation+'.json')).read_text())
+    if (record['phase']!='needs_reconciliation' or record['ok'] is not False
+            or resolved['resolved_by'] not in [row['operation_id'] for row in repairs(operation) if row['phase']=='ready']):
+        raise ValueError('the repair of an interrupted backup changed or lost its record')
+    unit=Path('/sys/fs/cgroup/komizo/control')/('komizo-backup-'+operation+'.service')
+    if (unit.exists() or (STATE/'exports'/operation).exists() or (STATE/'journal'/operation/'capture-helpers').exists()
+            or (STATE/'journal'/operation/'cleanup-space').exists()):
+        raise ValueError('the repair of an interrupted backup left something behind')
+
+
+def blocked(app,operation,files):
+    """Nothing of the export changed, and its owner must decide."""
+    rows=repairs(operation);directory=STATE/'exports'/operation
+    if operation not in backup.unresolved_operations(app) or [row['phase'] for row in rows]!=['failed']:
+        raise ValueError('an interrupted backup without its proofs did not wait for its owner: '+json.dumps(rows))
+    if sorted(path.name for path in directory.iterdir())!=files:raise ValueError('a refused repair changed the export')
+    return json.loads((STATE/'journal'/rows[0]['operation_id']/'failure.json').read_text()).get('context','')
+
+
+def restarts(report):
+    app='livebox';journal=STATE/'journal';entered=lambda operation:(ROOT/'endless-entered').exists()
+    exported=lambda operation:(ROOT/'endless-exported').exists()
+    before=(STATE/'instances'/(app+'--production.json')).read_bytes()
+    # In the program, and in the cleanup of a program that Core stopped. Each
+    # next backup is admitted without an owner.
+    repaired(app,interrupt(app,'plain',entered))
+    repaired(app,interrupt(app,'plain',lambda operation:(journal/operation/'reconcile-task.json').exists(),slow=True,program_seconds=10))
+    # A foreign file blocks after a restart too.
+    operation=interrupt(app,'foreign',entered)
+    if 'export not proven' not in blocked(app,operation,['foreign','snapshot.cms']):raise ValueError('a foreign file has another reason')
+    (STATE/'exports'/operation/'foreign').unlink();recover(app,operation)
+    # A complete export, while its program still runs and while Core checks it.
+    for mode,ready in [('finished',exported),('large',lambda operation:(journal/operation/'backup-completed.json').exists())]:
+        operation=interrupt(app,mode,ready)
+        if 'finished its export' not in blocked(app,operation,['receipt.json','snapshot.cms']):raise ValueError('a finished export has another reason')
+        with (STATE/'exports'/operation/'snapshot.cms').open('rb') as stream:snapshot=hashlib.file_digest(stream,'sha256').hexdigest()
+        receipt=json.loads((STATE/'exports'/operation/'receipt.json').read_text())
+        if snapshot!=receipt['ciphertext_sha256']:raise ValueError('a finished export changed')
+        recover(app,operation)
+    if json.loads((STATE/'instances'/(app+'--production.json')).read_bytes())!=json.loads(before):
+        raise ValueError('interrupted backups changed the installed record')
+    runtime.until(lambda:b'a'*40 in runtime.fetch(app,runtime.installed(app)['release_digest']),seconds=30)
+    report['checks'].update({'interrupted_backup_repaired_after_restart':'passed',
+        'interrupted_backup_foreign_file_blocks':'passed','interrupted_backup_keeps_a_finished_export':'passed'})
+
+
+def before_reboot():
+    """Leave a backup running for the real reboot that follows."""
+    operation,_=begin('livebox','plain',lambda operation:(ROOT/'endless-entered').exists())
+    write(ROOT/'backup-before-reboot.json',{'operation_id':operation})
+
+
+def verify_reboot(report):
+    operation=json.loads((ROOT/'backup-before-reboot.json').read_text())['operation_id']
+    runtime.until(lambda:any(row['phase'] in ['ready','failed'] for row in repairs(operation)),seconds=90)
+    repaired('livebox',operation);report['checks']['interrupted_backup_repaired_after_reboot']='passed'
+
+
 def check(report):
     app='livebox';times={}
     before=(STATE/'instances'/(app+'--production.json')).read_bytes()
@@ -136,6 +256,7 @@ def check(report):
     report['checks'].update({'stopped_backup_settles':'passed','stopped_backup_settles_with_a_full_disk':'passed',
         'stopped_backup_cleanup_after_the_deadline':'passed','stopped_backup_foreign_file_blocks':'passed',
         'stopped_backup_changed_record_blocks':'passed'})
+    restarts(report)
 
 
 def stopped_dump(report):
@@ -191,3 +312,7 @@ def settled_dump(receipt):
     if (STATE/'exports'/operation).exists():raise ValueError('stopped dump kept its export')
     if operation in run(['podman','--remote=false','container','ls','--all','--format={{.Names}} {{.Labels}}']).stdout.decode():
         raise ValueError('stopped dump kept its helper container')
+
+
+if __name__=='__main__':
+    {'before-reboot':before_reboot}[sys.argv[1]]()

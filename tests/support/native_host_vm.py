@@ -994,6 +994,7 @@ def main():
                     try: guest.converse('python3 /root/native-host/fixture_udp.py ' + stage, external, timeout=600)
                     finally: external.close()
                 if args.profile=='functional':public_udp('scenario')
+                if args.profile=='functional':guest.command('python3 /root/native-host/fixture_backup_limit.py before-reboot', timeout=90)
                 before = guest.command('cat /proc/sys/kernel/random/boot_id', capture_output=True).stdout.strip()
                 print('Rebooting the real guest with the artifact registry offline',flush=True)
                 guest.command('reboot', timeout=15, check=False)

@@ -357,6 +357,9 @@ fn record_admission(
             &serde_json::to_vec(record)?,
             0o600,
         )?;
+        if admission["action"] == "backup" {
+            super::native::backup_resume::note(store, &operation.operation_id, record)?;
+        }
     }
     store.create_operation(operation)
 }

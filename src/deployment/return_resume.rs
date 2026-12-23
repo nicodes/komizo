@@ -1,4 +1,5 @@
-//! Finish a deployment that a stop of Core or of the host interrupted.
+//! Finish a deployment that a stop of Core or of the host interrupted. A
+//! backup has its own proofs, in `backup_resume.rs`.
 //!
 //! This runs as an internal operation in the normal queue, after a start of
 //! Core. It reads how far the deployment came from the records on disk, and
@@ -29,6 +30,9 @@ pub(super) fn resume(
             && return_record::resumable(store, &target)?,
         "the interrupted operation needs its owner"
     );
+    if return_record::admission(store, id)?["action"] == "backup" {
+        return backup_resume::resume(store, &target, operation);
+    }
     advance(store, operation, "staging")?;
     let quick = || Instant::now() + Duration::from_secs(60);
     reconcile_tasks(store, &target, &System { deadline: quick() })?;
