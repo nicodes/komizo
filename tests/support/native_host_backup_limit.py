@@ -193,10 +193,11 @@ def restarts(report):
     app='livebox';journal=STATE/'journal';entered=lambda operation:(ROOT/'endless-entered').exists()
     exported=lambda operation:(ROOT/'endless-exported').exists()
     before=(STATE/'instances'/(app+'--production.json')).read_bytes()
-    # In the program, and in the cleanup of a program that Core stopped. Each
-    # next backup is admitted without an owner.
+    # In the program, and in the cleanup of a program that Core stopped. The
+    # limit of the program also bounds the cleanup, which needs 20 seconds.
+    # Each next backup is admitted without an owner.
     repaired(app,interrupt(app,'plain',entered))
-    repaired(app,interrupt(app,'plain',lambda operation:(journal/operation/'reconcile-task.json').exists(),slow=True,program_seconds=10))
+    repaired(app,interrupt(app,'plain',lambda operation:(journal/operation/'reconcile-task.json').exists(),slow=True,program_seconds=30))
     # A foreign file blocks after a restart too.
     operation=interrupt(app,'foreign',entered)
     if 'export not proven' not in blocked(app,operation,['foreign','snapshot.cms']):raise ValueError('a foreign file has another reason')

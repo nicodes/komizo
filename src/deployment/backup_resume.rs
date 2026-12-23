@@ -132,6 +132,7 @@ pub(super) fn resume(store: &Store, target: &Operation, operation: &mut Operatio
         watchdog_exited: true,
         runner: &operation.operation_id,
         deadline,
+        refused: None,
     };
     let verdict =
         backup_settlement::decide(&mut facts, Stopped::Interrupted, target.backup.is_some());
@@ -139,6 +140,7 @@ pub(super) fn resume(store: &Store, target: &Operation, operation: &mut Operatio
         return Err(settlement_error(
             anyhow!("Core stopped during the backup"),
             verdict,
+            facts.refused.as_deref(),
         ));
     }
     super::super::fault::point("backup-resume-settled")?;
