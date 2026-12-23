@@ -22,6 +22,7 @@ import fixture_runtime as runtime
 
 STATE=Path('/var/lib/komizo')
 SESSIONS="SELECT coalesce(string_agg(pid::text,','),'') FROM pg_stat_activity WHERE backend_type='client backend' AND pid<>pg_backend_pid()"
+LOCKED="SELECT count(*) FROM pg_locks WHERE relation='evidence'::regclass AND mode='AccessExclusiveLock' AND granted"
 LOCK='BEGIN; LOCK TABLE evidence IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(120); COMMIT'
 
 # Starts as a capture that leaves a helper lease and plaintext staging, and
@@ -272,21 +273,16 @@ def stopped_dump(report):
     holder=subprocess.Popen([*client,*psql,LOCK],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     result={}
     try:
-        runtime.until(lambda:sessions()-known,seconds=15)
+        runtime.until(lambda:fixture_postgres.query(LOCKED)==b'1',seconds=15)
         held=sessions()
-        # Without the check of the client, a killed client leaves its session.
-        run(['podman','--remote=false','exec',postgres,'timeout','--signal=KILL','3',*psql,'SELECT * FROM evidence'],ok=False)
-        time.sleep(5);left=sessions()-held;result['sessions_of_a_killed_client_without_check']=len(left)
-        for pid in left:fixture_postgres.query('SELECT pg_terminate_backend('+str(int(pid))+')')
-        runtime.until(lambda:not sessions()-held,seconds=10)
         path=Path('/etc/komizo/apps/pgbox.json');saved=path.read_bytes();policy=json.loads(saved)
-        policy['backup']['timeout_seconds']=40
+        policy['backup']['timeout_seconds']=20
         answer=[]
         try:
             write(path,policy)
             body=runtime.request('pgbox','backup',runtime.installed('pgbox')['release_digest'])
             worker=threading.Thread(target=lambda:answer.append(runtime.submit(body)));worker.start()
-            runtime.until(lambda:sessions()-held,seconds=38)
+            runtime.until(lambda:sessions()-held,seconds=18)
             seen=set()
             while worker.is_alive():
                 seen|=sessions()-held;time.sleep(.5)
@@ -296,7 +292,7 @@ def stopped_dump(report):
         settled_dump(answer[0])
         runtime.until(lambda:not sessions()-held,seconds=10)
         result['seconds_until_gone']=round(time.monotonic()-began,1)
-        if holder.poll() is not None:raise ValueError('the table lock ended before the proof')
+        if holder.poll() is not None or fixture_postgres.query(LOCKED)!=b'1':raise ValueError('the table lock ended before the proof')
         if len(seen)<2:raise ValueError('the capture did not reach its dump: '+json.dumps(result))
     finally:
         holder.kill();holder.wait()
