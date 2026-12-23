@@ -151,6 +151,13 @@ pub fn keep_set(store: &Store) -> Result<Keep> {
     }
     for operation in store.unresolved_all()? {
         keep.add(&operation.release_digest, "unresolved");
+        // Core can still return to this one after its next start. The release
+        // of a removed preview may be gone already.
+        if let Some(previous) = &operation.previous_release_digest
+            && store.release(previous).is_ok()
+        {
+            keep.add(previous, "unresolved");
+        }
     }
     Ok(keep)
 }
@@ -891,6 +898,34 @@ mod tests {
         );
         assert!(!keep.contains(&r4.digest));
         assert_eq!(keep.reasons(&r2.digest), ["unresolved"]);
+    }
+
+    #[test]
+    fn an_unresolved_deployment_keeps_the_release_that_can_return() {
+        let f = Fixture::new();
+        let (old, new) = (f.release('1'), f.release('2'));
+        f.install("production", &new, false);
+        let id = f.operation("production", &new, "deploy", "needs_reconciliation");
+        for (previous, kept) in [
+            (Some(old.digest.clone()), vec![&old.digest, &new.digest]),
+            (
+                Some(format!("sha256:{}", "f".repeat(64))),
+                vec![&new.digest],
+            ),
+            (None, vec![&new.digest]),
+        ] {
+            let mut operation = f.store.operation(&id).unwrap();
+            operation.previous_release_digest = previous;
+            store::atomic(
+                &f.store.root.join("operations").join(format!("{id}.json")),
+                &serde_json::to_vec(&operation).unwrap(),
+                0o600,
+            )
+            .unwrap();
+            let mut kept = kept.into_iter().cloned().collect::<Vec<_>>();
+            kept.sort();
+            assert_eq!(f.keep(), kept);
+        }
     }
 
     #[test]
