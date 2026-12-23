@@ -4824,28 +4824,32 @@ fn standalone_backup(
         watchdog_exited: progress.task.watchdog_exited,
         runner: &operation.operation_id,
         deadline: job.deadline + CLEANUP_GRACE,
+        refused: None,
     };
     let saved = operation.backup.is_some();
-    Err(settlement_error(
-        error,
-        backup_settlement::decide(&mut facts, stopped, saved),
-    ))
+    let verdict = backup_settlement::decide(&mut facts, stopped, saved);
+    Err(settlement_error(error, verdict, facts.refused.as_deref()))
 }
 
 /// A settled failure carries the marker the worker honours; a blocked one
 /// names the proof that did not hold. Either way the error's typed reason
 /// and its own text stay, after this context.
-fn settlement_error(error: anyhow::Error, verdict: backup_settlement::Verdict) -> anyhow::Error {
+fn settlement_error(
+    error: anyhow::Error,
+    verdict: backup_settlement::Verdict,
+    cause: Option<&str>,
+) -> anyhow::Error {
     match verdict {
         backup_settlement::Verdict::Settled => error.context(super::failure::Settled),
         backup_settlement::Verdict::Blocked { proof, expired } => error.context(format!(
-            "failed backup awaits owner reconciliation: {} {}",
+            "failed backup awaits owner reconciliation: {} {}{}",
             proof.code(),
             if expired {
                 "not proven before the deadline"
             } else {
                 "not proven"
-            }
+            },
+            cause.map_or_else(String::new, |cause| format!(" ({cause})"))
         )),
     }
 }
@@ -4861,6 +4865,8 @@ struct BackupFacts<'a> {
     /// internal operation that repairs it after a start of Core.
     runner: &'a str,
     deadline: Instant,
+    /// Why a proof could not be made.
+    refused: Option<String>,
 }
 
 impl backup_settlement::Facts for BackupFacts<'_> {
@@ -4902,6 +4908,9 @@ impl backup_settlement::Facts for BackupFacts<'_> {
     }
     fn watchdog_exited(&self) -> bool {
         self.watchdog_exited
+    }
+    fn refused(&mut self, cause: &anyhow::Error) {
+        self.refused = Some(cause.to_string());
     }
     fn capture_residue(&mut self) -> Result<bool> {
         capture_residue(self.store, &self.operation.operation_id)
@@ -6346,10 +6355,11 @@ mod recovery_tests {
                 proof: backup_settlement::Proof::Captures,
                 expired: false,
             },
+            Some("the cleanup failed"),
         );
         assert_eq!(
             format!("{blocked:#}"),
-            "failed backup awaits owner reconciliation: captures not proven: protected task did not complete successfully"
+            "failed backup awaits owner reconciliation: captures not proven (the cleanup failed): protected task did not complete successfully"
         );
         assert!(!failure::settled(&blocked));
         assert_eq!(failure::reason(&blocked), reason);
@@ -6359,11 +6369,12 @@ mod recovery_tests {
                 proof: backup_settlement::Proof::Jobs,
                 expired: true,
             },
+            None,
         );
         assert!(format!("{expired:#}").starts_with(
             "failed backup awaits owner reconciliation: jobs not proven before the deadline: "
         ));
-        let settled = settlement_error(task_failure(), backup_settlement::Verdict::Settled);
+        let settled = settlement_error(task_failure(), backup_settlement::Verdict::Settled, None);
         assert_eq!(
             format!("{settled:#}"),
             "failed backup left nothing behind: protected task did not complete successfully"
@@ -6428,6 +6439,7 @@ mod recovery_tests {
                 watchdog_exited: true,
                 runner: &self.operation.operation_id,
                 deadline: Instant::now() + Duration::from_secs(60),
+                refused: None,
             }
         }
         fn export(&self) -> PathBuf {
