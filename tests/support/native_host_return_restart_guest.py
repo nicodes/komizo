@@ -16,7 +16,7 @@ from acceptance import run, write
 import fixture_runtime as runtime
 import returns
 from returns import (DATABASE, FAULTS, FRESH, HELD, PLAIN, PREVIEW, READY, RETURNED, STATE, STATIC, UNCHANGED,
-    accepted, action, answers, database, deploy, installed, journal, label, networked, not_ready, note, observe,
+    accepted, action, answers, containers, database, deploy, installed, journal, label, networked, not_ready, note, observe,
     plain, preview, registry_up, report, running, static, unhealthy, update, verify)
 
 
@@ -196,7 +196,14 @@ def compare(name, selected, value, target, operations, wanted):
     app, instance, end = selected['app'], selected['instance'], selected['end']
     if end in {RETURNED, UNCHANGED, READY}:
         # Maintenance starts the services of an unchanged release after a reset.
-        answers(app, value['digest'] if end == READY else value['before']['installed']['release_digest'], instance, seconds=90)
+        try:
+            answers(app, value['digest'] if end == READY else value['before']['installed']['release_digest'], instance, seconds=90)
+        except ValueError as error:
+            facts = {'internal': [item['phase'] for item in operations], 'return': journal(target, 'return.json'),
+                'return_failure': journal(target, 'return-failure.json'),
+                'failures': [journal(item['operation_id'], 'failure.json') for item in operations],
+                'containers': {item['name']: item['state'] for item in containers(app, instance).values()}}
+            raise ValueError(str(error) + ' ' + json.dumps(facts)) from None
         runtime.until(lambda: app == STATIC or len(running(app, instance)) == len(installed(app, instance)['resources']['containers']), 60)
     operation = json.loads((STATE / 'operations' / (target + '.json')).read_bytes())
     phase = {HELD: 'needs_reconciliation', READY: 'ready'}.get(end, 'failed')
