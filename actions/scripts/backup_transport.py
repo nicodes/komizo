@@ -90,13 +90,13 @@ def refuse_storage_credentials(environment=None):
         if environment.get(name):raise ValueError('refusing host export with '+name+' in environment')
 
 
-def capture(root, directory, project, produce, *, timeout=900):
+def capture(root, directory, project, produce, *, timeout=1500):
     """Publish a typed encrypted export under an FD-anchored exclusive directory lock."""
     refuse_storage_credentials()
     if sys.platform != 'linux':
         raise RuntimeError('backup export requires a Linux runner')
     if (not isinstance(project, str) or not re.fullmatch('[a-z][a-z0-9-]{0,62}', project)
-            or type(timeout) is not int or not 1 <= timeout <= 900):
+            or type(timeout) is not int or not 1 <= timeout <= 1500):
         raise ValueError('backup capture requires an app identity and bounded deadline')
     root = Path(root).absolute()
     directory = Path(directory)
