@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 838bf942817cc0452b935552cc03a940a648724bd1a79ca6eb176190690ea130 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: ac2d83f41e76a1ade913b6426aee448fc8fd64a7663fc12745890b57b9f4b5af -->
 
 # komizo
 
@@ -552,7 +552,11 @@ If a fact cannot be observed, it is not proven. A return never deletes a volume,
 
 If you replace a database password in a job and do not change `credential_revision`, the old release starts with its old password and cannot sign in. Then its health check fails, and the instance is held. If the service has no health check that signs in, Komizo does not see the problem.
 
+<<<<<<< HEAD
 Komizo keeps a part of the deployment time for the return: a third of the time that is left at the stop, and at most 3 minutes. A return can continue for at most 5 minutes after the deadline of the request, so a client can wait that much longer for its answer. The deploy action waits only until the deadline. If the answer comes later, its job fails with an unknown outcome and names the operation. Inspect this operation before you deploy again. A new release that passed its readiness checks is never returned.
+=======
+Komizo keeps a part of the deployment time for the return: a third of the time that is left at the stop, and at most 3 minutes. A return can continue for at most 5 minutes after the deadline of the request, so a client can wait that much longer for its answer. A new release that passed its readiness checks is never returned.
+>>>>>>> c034806a (Komizo: say when the old release returns after a failed deployment)
 
 Some instances start from a different state:
 
@@ -560,7 +564,11 @@ Some instances start from a different state:
 - **An instance that the owner stopped** stays stopped. If the `start` of a prepared release fails and the data is proven usable, the instance is again stopped with the same prepared release.
 - **A preview** follows the same rules and keeps its old end time. It needs no backup.
 
+<<<<<<< HEAD
 If the controller or the host stops during a deployment or a return, the operation still ends as `needs_reconciliation`. `journal/<operation>/return.json` on the host records the decision, and which fact was not proven. The reason `return_failed` means that all facts were proven, but the old release did not start. Repair the cause, and then use `stop` and `recover`. If `komizo inspect` then names the old release as installed, `start` starts it again. If not, deploy it again.
+=======
+If the controller or the host stops during a deployment or a return, the operation still ends as `needs_reconciliation`. `journal/<operation>/return.json` on the host records the decision, and which fact was not proven.
+>>>>>>> c034806a (Komizo: say when the old release returns after a failed deployment)
 
 ## Contributor verification
 
