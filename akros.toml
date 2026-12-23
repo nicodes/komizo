@@ -4,14 +4,6 @@ version = 2
 name = "rust-cli"
 path = "."
 
-[[recipes]]
-name = "typescript-frontend"
-path = "app"
-
-[[recipes]]
-name = "rust-backend"
-path = "crates/api"
-
 [merge]
 mode = "auto"
 max_group_size = 10

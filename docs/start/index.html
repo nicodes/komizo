@@ -29,7 +29,7 @@
     <nav aria-label="On this page">
       <a href="#install">Install the owner client</a>
       <a href="#connect">Connect to a prepared host</a>
-      <a href="#open">Open the owner UI</a>
+      <a href="#look">Look at your applications</a>
     </nav>
   </aside>
   <article class="article">
@@ -45,8 +45,9 @@ komizo capabilities</code></pre></div><p>Add <code>~/.local/bin</code> to your <
 komizo inspect --host server.example --application mailroom</code></pre></div><p>The client uses strict SSH host-key checks. To choose a key, pass <code>--identity</code> with the absolute path to your private key.</p>
 </section>
 <section>
-  <h2 id="open">Open the owner UI</h2>
-<div class="listing"><div class="command-bar"><span class="terminal-prompt" aria-hidden="true">$</span><code>komizo ui --host server.example</code><button type="button" class="copy" data-copy aria-label="Copy open the UI command" title="Copy" hidden></button></div></div><p>Open the private launcher printed by the command. It connects your browser to the local Komizo API. In the UI, choose an application to view its release, resources, operations, and service or job logs.</p><p>To prepare a server from scratch, follow the <a href="../docs/#setup">host setup and artifact checks</a>.</p>
+  <h2 id="look">Look at your applications</h2>
+<p><code>komizo status</code> lists every instance on the host with its source, routes, resources and recent operations. <code>komizo inspect</code> shows the release that one application has installed. To read a service or job log, or the operations of an application, run:</p><div class="listing"><div class="listing-bar"><strong><span class="terminal-icon" aria-hidden="true"></span>Terminal</strong><button type="button" class="copy" data-copy aria-label="Copy commands" title="Copy" hidden></button></div><pre tabindex="0"><code>komizo logs --host server.example --application mailroom --service api
+komizo operations --host server.example --application mailroom</code></pre></div><p>To prepare a server from scratch, follow the <a href="../docs/#setup">host setup and artifact checks</a>.</p>
 </section>
 
   </article>

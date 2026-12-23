@@ -23,18 +23,10 @@ updates:
   schedule:
     interval: daily
 - package-ecosystem: cargo
-  directories: [/, /crates/api]
+  directory: /
   schedule:
     interval: weekly
   groups:
     rust-security:
-      applies-to: security-updates
-      patterns: ['*']
-- package-ecosystem: npm
-  directory: /app
-  schedule:
-    interval: weekly
-  groups:
-    ui-security:
       applies-to: security-updates
       patterns: ['*']

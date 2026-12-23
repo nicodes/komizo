@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "komizo -- native owner client\n\n  komizo packet plan MANIFEST OUTPUT [--preview-instance pr-N]\n  komizo packet build MANIFEST OUTPUT [--preview-instance pr-N] [--format json]\n  komizo packet verify DIRECTORY SOURCE [--format json]\n  komizo application validate FILE\n  komizo release validate FILE\n  komizo release render FILE --assets-root DIR [--upstreams FILE] [--http]\n  komizo status --host HOST [--identity PATH]\n  komizo inspect|start|stop|restart|backup --host HOST --application APP [--instance production]\n  komizo logs --host HOST --application APP --service SERVICE_OR_JOB\n  komizo operations --host HOST [--application APP] [--unresolved|--failed]\n  komizo operation show OPERATION_ID --host HOST [--stderr]\n  komizo ui --host HOST [--port PORT]\n  komizo request --host HOST --file REQUEST.json\n  komizo capabilities\n  komizo version\n\nSSH uses the owner's root identity and strict known-host verification.\n";
+pub const USAGE: &str = "komizo -- native owner client\n\n  komizo packet plan MANIFEST OUTPUT [--preview-instance pr-N]\n  komizo packet build MANIFEST OUTPUT [--preview-instance pr-N] [--format json]\n  komizo packet verify DIRECTORY SOURCE [--format json]\n  komizo application validate FILE\n  komizo release validate FILE\n  komizo release render FILE --assets-root DIR [--upstreams FILE] [--http]\n  komizo status --host HOST [--identity PATH]\n  komizo inspect|start|stop|restart|backup --host HOST --application APP [--instance production]\n  komizo logs --host HOST --application APP --service SERVICE_OR_JOB\n  komizo operations --host HOST [--application APP] [--unresolved|--failed]\n  komizo operation show OPERATION_ID --host HOST [--stderr]\n  komizo request --host HOST --file REQUEST.json\n  komizo capabilities\n  komizo version\n\nSSH uses the owner's root identity and strict known-host verification.\n";
 
 fn options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
     ensure!(
@@ -26,7 +26,6 @@ fn options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
                 "--instance",
                 "--file",
                 "--service",
-                "--port",
                 "--operation",
                 "--release"
             ]
@@ -196,7 +195,7 @@ pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
         ensure!(flags.is_empty(), "capabilities takes no options");
         serde_json::to_writer(
             &mut *output,
-            &json!({"kind":"komizo.capabilities","version":1,"host":{"os":"alpine","version":"3.24","engine":"podman","rootful":true},"commands":{"status":"read","inspect":"read","logs":"read","ui":"local","request":"typed","start":"effect","stop":"effect","restart":"effect","backup":"effect"},
+            &json!({"kind":"komizo.capabilities","version":1,"host":{"os":"alpine","version":"3.24","engine":"podman","rootful":true},"commands":{"status":"read","inspect":"read","logs":"read","request":"typed","start":"effect","stop":"effect","restart":"effect","backup":"effect"},
                 "packet":{"result_version":1,"plan":{"default_format":"json","local_only":true,"reports_prerequisites":true},"build":{"default_format":"text","formats":["text","json"]},"verify":{"default_format":"text","formats":["text","json"]}},
                 "application":{"validate":{"local_only":true}},
                 "release":{"validate":{"local_only":true},"render":{"local_only":true}}}),
@@ -211,51 +210,16 @@ pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
     }
     ensure!(
         [
-            "status", "request", "inspect", "start", "stop", "restart", "backup", "ui", "logs"
+            "status", "request", "inspect", "start", "stop", "restart", "backup", "logs"
         ]
         .contains(&action.as_str()),
-        "unsupported native owner command"
+        "unsupported native owner command {action:?}; run komizo --help for the commands"
     );
     let options = options(flags)?;
     let host = *options
         .get("--host")
         .ok_or_else(|| anyhow!("owner host is required"))?;
     let identity = options.get("--identity").copied();
-    if action == "ui" {
-        ensure!(
-            options
-                .keys()
-                .all(|key| ["--host", "--identity", "--port"].contains(key))
-                && (hostname(host) || host.parse::<std::net::IpAddr>().is_ok()),
-            "invalid local UI options"
-        );
-        let port = options
-            .get("--port")
-            .copied()
-            .unwrap_or("8480")
-            .parse::<u16>()?;
-        ensure!(port > 0, "UI port must be nonzero");
-        let mut args = vec![
-            "ui".into(),
-            "--host".into(),
-            host.into(),
-            "--owner-client".into(),
-            std::env::current_exe()?
-                .to_str()
-                .ok_or_else(|| anyhow!("owner client path is not UTF8"))?
-                .into(),
-            "--port".into(),
-            port.to_string(),
-        ];
-        if let Some(identity) = identity {
-            args.extend(["--identity".into(), identity.into()]);
-        }
-        return crate::nativeapi::run(&crate::runtime::signal_context(), &args);
-    }
-    ensure!(
-        !options.contains_key("--port"),
-        "port only applies to the local UI"
-    );
     let mut mutation = !["status", "inspect", "logs"].contains(&action.as_str());
     let result = if action == "status" {
         ensure!(
@@ -657,6 +621,7 @@ mod tests {
             ],
             vec!["capabilities", "--host", "example.invalid"],
             vec!["exec", "--host", "example.invalid"],
+            vec!["ui", "--host", "example.invalid"],
         ] {
             assert!(run(&args(&values), &mut Vec::new()).is_err());
         }
@@ -824,7 +789,7 @@ mod tests {
         run(&args(&["capabilities"]), &mut output).unwrap();
         let value = bounded_value(&output, 16384).unwrap();
         assert_eq!(value["kind"], "komizo.capabilities");
-        assert_eq!(value["commands"]["ui"], "local");
+        assert!(value["commands"].get("ui").is_none());
         assert_eq!(value["packet"]["plan"]["reports_prerequisites"], true);
         assert_eq!(value["application"]["validate"]["local_only"], true);
         assert_eq!(value["release"]["validate"]["local_only"], true);
