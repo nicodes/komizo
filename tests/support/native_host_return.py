@@ -77,6 +77,9 @@ class Poller:
 
     def away(self):
         """The seconds from the first failed answer to the next correct one, for each gap."""
+        self.stopping.set()
+        self.worker.join(timeout=15)
+        self.rows.append(self.fetch())
         gaps, began = [], None
         for row in self.rows:
             if not row['ok'] and began is None:
@@ -167,7 +170,6 @@ def main():
                     stage('execute', name)
                 finally:
                     time.sleep(2)
-                    poller.stopping.set()
                     away[name] = poller.away()
             if selected['end'] == 'interrupted':
                 stage('interrupted', name)

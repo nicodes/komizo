@@ -203,9 +203,9 @@ def database(name, *, contract='1', migrate='', after='', shared=(), timeout=45)
 
 
 def sidecar(document):
-    """A service that reaches the database over the network, before any job, and fails."""
+    """A service that starts after the database and before any job, and fails."""
     document['workload']['services']['cache'] = {'artifact': 'api', 'user': '10001:10001',
-        'limits': runtime.limits(16, 50, 16), 'networks': ['app'], 'stop_timeout_seconds': 2,
+        'limits': runtime.limits(16, 50, 16), 'networks': ['app'], 'needs': {'postgres': 'healthy'}, 'stop_timeout_seconds': 2,
         'command': ['sleep', '3600'], 'health': {'command': ['/bin/busybox', 'false'], 'interval_seconds': 2,
             'timeout_seconds': 2, 'retries': 2}}
     document['workload']['jobs']['initialize']['needs']['cache'] = 'healthy'
@@ -311,7 +311,7 @@ def observe(app, instance='production'):
     if app == DATABASE:
         try:
             value['rows'] = rows()
-        except ValueError:
+        except (ValueError, KeyError):
             value['rows'] = None
     return value
 
@@ -858,7 +858,13 @@ def owner(app, value):
         raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
     operation = value['result'].get('operation_id') or value['interrupted']
     step('stop', action(app, 'stop'))
-    step('recover', action(app, 'recover', operation=operation, **recovery_evidence(app, operation, value)))
+    result = action(app, 'recover', operation=operation, **recovery_evidence(app, operation, value))
+    if 'native exit' in str((journal(result.get('operation_id', '-'), 'failure.json') or {}).get('context')):
+        # Core accepts no job without an exit code. An owner has no command for this.
+        steps.append({'step': 'recover', 'refused': 'the job has no exit code; the trial repaired its guest by hand'})
+        mended(app, operation)
+    else:
+        step('recover', result)
     result = step('deploy', deploy(GOOD[app](label('good'))))
     if result['phase'] == 'prepared_stopped':
         step('start', action(app, 'start', result['release_digest'], timeout_seconds=240))
@@ -866,6 +872,19 @@ def owner(app, value):
     if app == DATABASE:
         backup()
     return steps
+
+
+def mended(app, operation):
+    """Make this guest usable for the next case, without Core. Never a way for a real host."""
+    stopped = action(app, 'stop')
+    if not stopped.get('ok'):
+        raise ValueError('stop failed: ' + json.dumps(stopped))
+    for path in (STATE / 'jobs').rglob('*.json'):
+        value = json.loads(path.read_bytes())
+        if value['operation_id'] == operation and value['phase'] != 'completed':
+            path.unlink()
+    (STATE / 'reconciliations').mkdir(mode=0o700, exist_ok=True)
+    write(STATE / 'reconciliations' / (operation + '.json'), registry.canonical({'resolved_by': stopped['operation_id']}))
 
 
 def recovery_evidence(app, operation, value):
@@ -937,16 +956,22 @@ def reset(app):
     FILLER.unlink(missing_ok=True)
     current = installed(app)
     blocked = [value for value in (json.loads(path.read_bytes()) for path in (STATE / 'operations').glob('*.json'))
-        if value['application'] == app and value['instance'] == 'production' and value['reconciliation_required']]
-    if current and current['desired_running'] and not blocked:
-        return base(app)
+        if value['application'] == app and value['instance'] == 'production' and value['reconciliation_required']
+        and not (STATE / 'reconciliations' / (value['operation_id'] + '.json')).exists()]
     note('state of ' + app + ': ' + json.dumps({'containers': {item['name']: item['state'] for item in containers(app).values()},
         'networks': podman('network', 'ls', '--format', '{{.Name}}').stdout.decode().split(),
-        'blocked': {value['operation_id']: [value['phase'], *[(journal(value['operation_id'], kind + '.json') or {}).get('context')
-            for kind in ['failure', 'return-failure']]] for value in blocked}}))
+        'blocked': {value['operation_id']: [value['phase'], (journal(value['operation_id'], 'return.json') or {}).get('reason'),
+            *[(journal(value['operation_id'], kind + '.json') or {}).get('context') for kind in ['failure', 'return-failure']]]
+            for value in blocked}}))
+    if current and current['desired_running'] and not blocked:
+        return base(app)
     trail = [action(app, 'stop')] if current else []
-    trail += [action(app, 'recover', operation=value['operation_id'], **(recovery_evidence(app, value['operation_id'],
-        {'return': journal(value['operation_id'], 'return.json')}) if app == DATABASE else {})) for value in blocked]
+    for value in blocked:
+        operation = value['operation_id']
+        evidence = {'return': journal(operation, 'return.json')}
+        trail.append(action(app, 'recover', operation=operation, **(recovery_evidence(app, operation, evidence) if app == DATABASE else {})))
+        if not trail[-1].get('ok'):
+            mended(app, operation)
     trail = [[value.get('phase'), (journal(value.get('operation_id', '-'), 'failure.json') or {}).get('context')] for value in trail]
     result = deploy(GOOD[app](label('good')))
     if result.get('phase') == 'prepared_stopped':

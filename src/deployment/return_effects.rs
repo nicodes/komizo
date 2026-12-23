@@ -34,14 +34,8 @@ fn work_deadline(now: Instant, deadline: Instant, returns: bool) -> Instant {
 }
 
 fn pointer(store: &Store, installed: &Installed) -> Result<(String, String)> {
-    let body = store::read_protected(
-        &store.root.join("backups").join(format!(
-            "{}.json",
-            Store::instance_key(&installed.application, &installed.instance)?
-        )),
-        4096,
-    )?;
-    let operation = bounded_value(&body, 4096)?["operation_id"]
+    let (body, value) = pointer_value(store, installed)?;
+    let operation = value["operation_id"]
         .as_str()
         .filter(|id| hex(id, 32))
         .ok_or_else(|| anyhow!("backup operation missing"))?
@@ -49,13 +43,51 @@ fn pointer(store: &Store, installed: &Installed) -> Result<(String, String)> {
     Ok((document_digest(&body), operation))
 }
 
-/// The recorded export files still exist, with their recorded sizes.
-fn export_complete(store: &Store, operation_id: &str) -> Result<bool> {
+fn pointer_value(store: &Store, installed: &Installed) -> Result<(Vec<u8>, serde_json::Value)> {
+    let body = store::read_protected(
+        &store.root.join("backups").join(format!(
+            "{}.json",
+            Store::instance_key(&installed.application, &installed.instance)?
+        )),
+        4096,
+    )?;
+    let value = bounded_value(&body, 4096)?;
+    Ok((body, value))
+}
+
+/// The backup of the previous release from before its stop. A start makes one
+/// itself, and that operation is not finished yet.
+fn proven_backup(
+    store: &Store,
+    operation: &Operation,
+    previous: &Installed,
+) -> Result<(String, String)> {
+    let (body, value) = pointer_value(store, previous)?;
+    if value["operation_id"] == operation.operation_id.as_str() {
+        ensure!(
+            value["release_digest"] == previous.release_digest
+                && value["installed_operation_id"] == previous.operation_id
+                && export_complete(store, &operation.operation_id, &operation.operation_id)?,
+            "the backup of this start is not complete"
+        );
+    } else {
+        require_backup(store, previous)?;
+        ensure!(
+            pointer_value(store, previous)?.0 == body,
+            "the backup changed while it was proven"
+        );
+    }
+    pointer(store, previous)
+}
+
+/// The recorded export files still exist, with their recorded sizes. Only the
+/// operation `own`, which made its backup itself, may be unfinished.
+fn export_complete(store: &Store, operation_id: &str, own: &str) -> Result<bool> {
     let operation = store.operation(operation_id)?;
     let Some(backup) = operation
         .backup
         .as_ref()
-        .filter(|backup| operation.ok && backup.status == "ready")
+        .filter(|backup| (operation.ok || operation_id == own) && backup.status == "ready")
     else {
         return Ok(false);
     };
@@ -90,6 +122,13 @@ fn saved_prepared(store: &Store, operation_id: &str) -> PathBuf {
         .join("prepared.json")
 }
 
+/// What the deployment replaces, and the capacity that it had before.
+pub(super) struct Before<'a> {
+    pub(super) goal: Goal,
+    pub(super) previous: Option<&'a Installed>,
+    pub(super) allocation: Option<capacity::Allocation>,
+}
+
 /// Prove and record what a return needs, before the first effect on the
 /// previous release. An error here means that nothing has changed.
 pub(super) fn plan(
@@ -97,19 +136,19 @@ pub(super) fn plan(
     policy: &Policy,
     operation: &Operation,
     document: &ReleaseDocument,
-    goal: Goal,
-    previous: Option<&Installed>,
+    before: Before<'_>,
     deadline: Instant,
 ) -> Result<Plan> {
+    let Before { goal, previous, .. } = before;
     let mut record = Return::planned(operation, goal, previous);
     let mut impossible = None;
     if let Some(previous) = previous
         && needs_backup(policy, &previous.instance, document)
     {
-        let proven = require_backup(store, previous).and_then(|()| pointer(store, previous));
-        match proven {
+        match proven_backup(store, operation, previous) {
             Ok((pointer_sha256, operation_id)) => {
-                if !export_complete(store, &operation_id).unwrap_or(false) {
+                if !export_complete(store, &operation_id, &operation.operation_id).unwrap_or(false)
+                {
                     impossible = Some("backup_missing");
                 }
                 record.backup = Some(return_record::Backup {
@@ -117,8 +156,8 @@ pub(super) fn plan(
                     operation_id,
                 });
             }
-            // A start makes its own backup, or its accepted volumes are empty.
-            // The decision proves the second case again.
+            // A start without a backup has accepted volumes that are still
+            // empty. The decision proves this again.
             Err(error) if goal == Goal::PreviousRelease => return Err(error),
             Err(_) => {}
         }
@@ -137,7 +176,7 @@ pub(super) fn plan(
             0o600,
         )?;
     }
-    record.allocation = capacity::allocation(store, &operation.application, &operation.instance)?;
+    record.allocation = before.allocation;
     record.impossible = impossible.map(str::to_owned);
     record.enter(store, State::Planned)?;
     let returns = goal == Goal::PreviousRelease && impossible.is_none();
@@ -843,7 +882,7 @@ impl return_decision::Facts for HostFacts<'_> {
         Ok(
             if pointer_sha256 == proven.pointer_sha256
                 && operation_id == proven.operation_id
-                && export_complete(self.host.store, &operation_id)?
+                && export_complete(self.host.store, &operation_id, self.host.id())?
             {
                 Backup::Valid
             } else {
@@ -931,6 +970,63 @@ mod tests {
         assert!(!contracts_equal(None, Some(&contract)).unwrap());
         assert!(!contracts_equal(Some(&contract), None).unwrap());
         assert!(!contracts_equal(None, None).unwrap());
+    }
+
+    #[test]
+    fn a_start_accepts_only_its_own_unfinished_backup() {
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let store = Store::new(directory.path().join("state")).unwrap();
+        let (start, other) = ("1".repeat(32), "2".repeat(32));
+        let release = format!("sha256:{}", "a".repeat(64));
+        let previous: Installed = serde_json::from_value(json!({"kind":"komizo.installed",
+            "version":1,"application":"mailroom","instance":"production","release_digest":release,
+            "operation_id":"3".repeat(32),"desired_running":true,"removed":false,"expires_at":null,
+            "resources":{"networks":{},"volumes":{},"containers":{}},
+            "secret_snapshots":{}}))
+        .unwrap();
+        let files = ["snapshot.cms", "receipt.json"].map(|name| {
+            json!({"name":name,"size_bytes":4,"sha256":format!("sha256:{}", "c".repeat(64))})
+        });
+        let operation = |id: &str, status: &str| -> Operation {
+            serde_json::from_value(json!({"kind":"komizo.operation","version":1,
+                "operation_id":id,"application":"mailroom","instance":"production",
+                "release_digest":format!("sha256:{}", "b".repeat(64)),"phase":"jobs","ok":false,
+                "previous_release_digest":release,"reconciliation_required":false,
+                "backup":{"status":status,"release_digest":release,
+                    "files":files}}))
+            .unwrap()
+        };
+        let running = operation(&start, "ready");
+        for id in [&start, &other] {
+            store.create_operation(&operation(id, "ready")).unwrap();
+        }
+        let write = |by: &str, installed: &str| {
+            let path = store.root.join("backups").join(format!(
+                "{}.json",
+                Store::instance_key("mailroom", "production").unwrap()
+            ));
+            let body = canonical(&json!({"operation_id":by,"release_digest":release,
+                "installed_operation_id":installed,"created_at":controller::now().unwrap()}))
+            .unwrap();
+            store::atomic(&path, &body, 0o600).unwrap();
+        };
+        write(&start, &previous.operation_id);
+        // The export is not there yet.
+        proven_backup(&store, &running, &previous).unwrap_err();
+        for id in [&start, &other] {
+            for name in ["snapshot.cms", "receipt.json"] {
+                let path = store.root.join("exports").join(id).join(name);
+                store::atomic(&path, b"data", 0o600).unwrap();
+            }
+        }
+        assert_eq!(proven_backup(&store, &running, &previous).unwrap().1, start);
+        // Of another installed release.
+        write(&start, &"4".repeat(32));
+        proven_backup(&store, &running, &previous).unwrap_err();
+        // Another operation that did not finish.
+        write(&other, &previous.operation_id);
+        proven_backup(&store, &running, &previous).unwrap_err();
+        assert!(!export_complete(&store, &other, &start).unwrap());
     }
 
     #[test]

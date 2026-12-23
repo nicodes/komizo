@@ -5141,20 +5141,26 @@ impl Native {
                 };
                 // The backup is proven before the capacity changes, and both
                 // before the first effect on the previous release.
-                let planned = return_effects::plan(
-                    store,
-                    policy,
-                    operation,
-                    &document,
-                    goal,
-                    previous.as_ref(),
-                    job.deadline,
-                )
-                .and_then(|plan| {
-                    let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-                    capacity::reserve(store, &capacity, policy, &document, job, true)?;
-                    Ok(plan)
-                });
+                let planned = capacity::allocation(store, application, instance)
+                    .and_then(|allocation| {
+                        return_effects::plan(
+                            store,
+                            policy,
+                            operation,
+                            &document,
+                            return_effects::Before {
+                                goal,
+                                previous: previous.as_ref(),
+                                allocation,
+                            },
+                            job.deadline,
+                        )
+                    })
+                    .and_then(|plan| {
+                        let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
+                        capacity::reserve(store, &capacity, policy, &document, job, true)?;
+                        Ok(plan)
+                    });
                 let plan = planned.map_err(|error| {
                     settle_preparation(store, operation, previous.as_ref(), &preparation, error)
                 })?;
@@ -5298,6 +5304,7 @@ impl Native {
                     udp::preflight(&document.release, job.deadline)?;
                     let ports = udp::reserve(store, policy, &document.release, instance)?;
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
+                    let allocation = capacity::allocation(store, application, instance)?;
                     capacity::reserve(store, &capacity, policy, &document, job, true)?;
                     if backup_first {
                         // Bring up only the previous release's data services;
@@ -5343,8 +5350,11 @@ impl Native {
                         policy,
                         operation,
                         &document,
-                        Goal::PreparedRelease,
-                        Some(&installed),
+                        return_effects::Before {
+                            goal: Goal::PreparedRelease,
+                            previous: Some(&installed),
+                            allocation,
+                        },
                         job.deadline,
                     )?;
                     let effects = |operation: &mut Operation, deadline: Instant| {
