@@ -839,7 +839,17 @@ impl Store {
         for id in self.operation_ids()? {
             let mut operation = self.operation(&id)?;
             if !operation.terminal() {
-                operation.transition("needs_reconciliation")?;
+                // Best effort: without the phase the decision is stricter.
+                let _ = super::return_record::interrupted(self, &operation);
+                // An internal operation only finishes another one, and that one
+                // still says what the instance needs.
+                let internal =
+                    super::return_record::resumes(self, &id).is_ok_and(|target| target.is_some());
+                operation.transition(if internal {
+                    "failed"
+                } else {
+                    "needs_reconciliation"
+                })?;
                 self.save_operation(&operation)?;
                 count += 1;
             }

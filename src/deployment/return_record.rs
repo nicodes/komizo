@@ -1,6 +1,7 @@
 //! `journal/<operation>/return.json`: what a deployment does with the previous
 //! release when it fails. An older Core ignores this file.
 use super::{
+    MAX_DOCUMENT_BYTES,
     capacity::Allocation,
     controller,
     store::{self, Installed, Operation, Store},
@@ -30,6 +31,9 @@ pub enum Goal {
 pub enum State {
     /// Written before the first effect on the previous release.
     Planned,
+    /// Core stopped after every job had passed. The new release is started
+    /// again and checked, before anything returns.
+    Checking,
     /// The deployment failed and its containers are being stopped.
     Stopping,
     /// Every proof held. The previous release is being started.
@@ -70,6 +74,9 @@ pub struct Return {
     /// The fact behind `reason` could not be observed.
     pub unproven: bool,
     pub attempts: u32,
+    /// The operation that finishes this after a stop of Core or of the host.
+    pub resumed_by: Option<String>,
+    pub resumptions: u32,
     pub changed_at: i64,
 }
 
@@ -101,6 +108,8 @@ impl Return {
             reason: None,
             unproven: false,
             attempts: 0,
+            resumed_by: None,
+            resumptions: 0,
             changed_at: 0,
         }
     }
@@ -129,6 +138,7 @@ impl Return {
                     .backup
                     .as_ref()
                     .is_none_or(|b| digest(&b.pointer_sha256) && hex(&b.operation_id, 32))
+                && self.resumed_by.as_ref().is_none_or(|id| hex(id, 32))
                 && code(&self.impossible)
                 && code(&self.reason)
                 && (self.state == State::Held) == self.reason.is_some(),
@@ -151,6 +161,24 @@ impl Return {
             &serde_json::to_vec(self)?,
             0o600,
         )
+    }
+
+    /// This installed release is being started for the return, or to check it.
+    fn starts(&self, installed: &Installed) -> bool {
+        self.application == installed.application
+            && self.instance == installed.instance
+            && match self.state {
+                State::Returning => {
+                    self.goal == Goal::PreviousRelease
+                        && self.previous_operation_id.as_ref() == Some(&installed.operation_id)
+                        && self.previous_release_digest.as_ref() == Some(&installed.release_digest)
+                }
+                State::Checking => {
+                    self.operation_id == installed.operation_id
+                        && self.release_digest == installed.release_digest
+                }
+                _ => false,
+            }
     }
 
     pub fn held(&mut self, store: &Store, reason: &str, unproven: bool) -> Result<()> {
@@ -177,21 +205,165 @@ pub fn read(store: &Store, operation_id: &str) -> Result<Option<Return>> {
     Ok(Some(record))
 }
 
-/// `operation` failed and is now starting exactly this installed release again.
-/// Only then may a service start although an operation is not finished.
+/// `operation` failed, and exactly this installed release is being started: by
+/// the operation itself, or by the one that finishes it after a restart. Only
+/// then may a service start although an operation is not finished.
 pub fn returning(store: &Store, operation: &Operation, installed: &Installed) -> Result<bool> {
-    if operation.terminal() || operation.operation_id == installed.operation_id {
+    if operation.terminal() {
+        let Some(record) = read(store, &operation.operation_id)? else {
+            return Ok(false);
+        };
+        let Some(worker) = &record.resumed_by else {
+            return Ok(false);
+        };
+        return Ok(operation.reconciliation_required
+            && record.release_digest == operation.release_digest
+            && record.starts(installed)
+            && !store.operation(worker)?.terminal());
+    }
+    if let Some(target) = resumes(store, &operation.operation_id)? {
+        return Ok(read(store, &target)?.is_some_and(|record| {
+            record.resumed_by.as_ref() == Some(&operation.operation_id) && record.starts(installed)
+        }));
+    }
+    Ok(operation.operation_id != installed.operation_id
+        && read(store, &operation.operation_id)?.is_some_and(|record| {
+            record.release_digest == operation.release_digest && record.starts(installed)
+        }))
+}
+
+fn admission(store: &Store, operation_id: &str) -> Result<serde_json::Value> {
+    let path = path(store, operation_id)?.with_file_name("admission.json");
+    let value = crate::strict::value(
+        &store::read_protected(&path, MAX_DOCUMENT_BYTES)?,
+        MAX_DOCUMENT_BYTES,
+    )?;
+    ensure!(
+        value["kind"] == "komizo.admission"
+            && value["version"] == 1
+            && value["operation_id"] == operation_id,
+        "admission belongs to another operation"
+    );
+    Ok(value)
+}
+
+/// The interrupted operation that this internal operation finishes.
+pub fn resumes(store: &Store, operation_id: &str) -> Result<Option<String>> {
+    if !path(store, operation_id)?
+        .with_file_name("admission.json")
+        .try_exists()?
+    {
+        return Ok(None);
+    }
+    let value = admission(store, operation_id)?;
+    if value["internal"] != true {
+        return Ok(None);
+    }
+    let target = value["target_operation"]
+        .as_str()
+        .filter(|id| value["action"] == "recover" && hex(id, 32))
+        .ok_or_else(|| anyhow!("internal operation has no target"))?;
+    Ok(Some(target.to_owned()))
+}
+
+/// How often a stop of Core may interrupt the same return.
+const RESUMPTIONS: u32 = 5;
+/// A return that failed is tried one more time, after the next start of Core.
+const ATTEMPTS: u32 = 2;
+
+/// After a start of Core: a deployment or start that it can still finish
+/// without an owner.
+pub fn resumable(store: &Store, operation: &Operation) -> Result<bool> {
+    if !operation.reconciliation_required
+        || store.reconciled(&operation.operation_id, operation)?
+        || path(store, &operation.operation_id)?
+            .with_file_name(CLOSED)
+            .try_exists()?
+        // Another unfinished operation changed the instance after this one.
+        || store
+            .unresolved(&operation.application, &operation.instance)?
+            .len()
+            != 1
+    {
         return Ok(false);
     }
-    Ok(read(store, &operation.operation_id)?.is_some_and(|record| {
-        record.state == State::Returning
-            && record.goal == Goal::PreviousRelease
-            && record.application == installed.application
-            && record.instance == installed.instance
-            && record.release_digest == operation.release_digest
-            && record.previous_operation_id.as_ref() == Some(&installed.operation_id)
-            && record.previous_release_digest.as_ref() == Some(&installed.release_digest)
-    }))
+    let action = admission(store, &operation.operation_id)?["action"].clone();
+    Ok(match read(store, &operation.operation_id)? {
+        // It stopped before its first effect on the running release.
+        None => action == "deploy",
+        Some(record) => {
+            (action == "deploy" || action == "start")
+                && record.resumptions < RESUMPTIONS
+                && match record.state {
+                    State::Held => {
+                        record.reason.as_deref() == Some("return_failed")
+                            && record.attempts < ATTEMPTS
+                    }
+                    _ => true,
+                }
+        }
+    })
+}
+
+/// Every operation that `resumable` accepts. An operation that cannot be read
+/// waits for its owner and does not hold up the others.
+pub fn unfinished(store: &Store) -> Vec<Operation> {
+    let mut result = Vec::new();
+    for id in store.operation_ids().unwrap_or_default() {
+        if let Ok(operation) = store.operation(&id)
+            && resumable(store, &operation).unwrap_or(false)
+        {
+            result.push(operation);
+        }
+    }
+    result
+}
+
+const CLOSED: &str = "return-closed.json";
+
+/// An owner stopped, recovered or removed the instance. From here on Komizo
+/// starts nothing there without a command.
+pub fn close(store: &Store, application: &str, instance: &str) -> Result<()> {
+    for operation in store.unresolved(application, instance)? {
+        if operation.reconciliation_required {
+            store::atomic(
+                &path(store, &operation.operation_id)?.with_file_name(CLOSED),
+                &serde_json::to_vec(&serde_json::json!({"kind":"komizo.return-closed",
+                    "version":1,"operation_id":operation.operation_id}))?,
+                0o600,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+const INTERRUPTED: &str = "interrupted.json";
+
+/// Keep the phase in which Core stopped. The operation itself then says only
+/// that it was interrupted.
+pub fn interrupted(store: &Store, operation: &Operation) -> Result<()> {
+    store::atomic(
+        &path(store, &operation.operation_id)?.with_file_name(INTERRUPTED),
+        &serde_json::to_vec(&serde_json::json!({"kind":"komizo.interrupted","version":1,
+            "operation_id":operation.operation_id,"phase":operation.phase}))?,
+        0o600,
+    )
+}
+
+/// The phase in which Core stopped, if it is known.
+pub fn interrupted_phase(store: &Store, operation_id: &str) -> Result<Option<String>> {
+    let path = path(store, operation_id)?.with_file_name(INTERRUPTED);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let value = crate::strict::value(&store::read_protected(&path, 4096)?, 4096)?;
+    ensure!(
+        value["kind"] == "komizo.interrupted"
+            && value["version"] == 1
+            && value["operation_id"] == operation_id,
+        "interrupted phase belongs to another operation"
+    );
+    Ok(value["phase"].as_str().map(str::to_owned))
 }
 
 /// The first release of this instance failed, and Komizo stopped it. Its
@@ -205,7 +377,13 @@ pub fn never_ran(store: &Store, installed: &Installed) -> Result<bool> {
             && record.state == State::Returned
             && record.release_digest == installed.release_digest
     });
-    Ok(first && store.operation(&installed.operation_id)?.phase == "failed")
+    if !first {
+        return Ok(false);
+    }
+    let operation = store.operation(&installed.operation_id)?;
+    Ok(operation.phase == "failed"
+        || operation.reconciliation_required
+            && store.reconciled(&operation.operation_id, &operation)?)
 }
 
 /// Move the finished creation and removal intents of an operation out of the
@@ -367,6 +545,163 @@ mod tests {
         assert!(!never_ran(&store, &running).unwrap());
         record.held(&store, "job_failed", false).unwrap();
         assert!(!never_ran(&store, &stopped).unwrap());
+    }
+
+    fn admit(store: &Store, operation: &Operation, admission: serde_json::Value) {
+        store::atomic(
+            &path(store, &operation.operation_id)
+                .unwrap()
+                .with_file_name("admission.json"),
+            &serde_json::to_vec(&admission).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        store.create_operation(operation).unwrap();
+    }
+    /// A deployment that Core interrupted, and the internal operation for it.
+    fn resumed() -> (tempfile::TempDir, Store, Operation, Operation) {
+        let (directory, store) = fixture();
+        let mut target = operation();
+        target.phase = "needs_reconciliation".into();
+        target.reconciliation_required = true;
+        admit(
+            &store,
+            &target,
+            serde_json::json!({"kind":"komizo.admission","version":1,"action":"deploy",
+                "operation_id":target.operation_id}),
+        );
+        let mut internal = operation();
+        internal.operation_id = "4".repeat(32);
+        (directory, store, target, internal)
+    }
+    fn internal_admission(target: &Operation, internal: &Operation) -> serde_json::Value {
+        serde_json::json!({"kind":"komizo.admission","version":1,"action":"recover",
+            "internal":true,"operation_id":internal.operation_id,
+            "target_operation":target.operation_id})
+    }
+
+    #[test]
+    fn only_the_live_internal_operation_may_start_what_its_target_names() {
+        let (_directory, store, target, mut internal) = resumed();
+        let old = installed();
+        let mut new = installed();
+        new.operation_id = target.operation_id.clone();
+        new.release_digest = target.release_digest.clone();
+        let mut record = Return::planned(&target, Goal::PreviousRelease, Some(&old));
+        record.enter(&store, State::Returning).unwrap();
+        // Nobody finishes it now.
+        assert!(!returning(&store, &target, &old).unwrap());
+        admit(&store, &internal, internal_admission(&target, &internal));
+        assert!(!returning(&store, &internal, &old).unwrap());
+        record.resumed_by = Some(internal.operation_id.clone());
+        for (state, installed, other) in [
+            (State::Returning, &old, &new),
+            (State::Checking, &new, &old),
+        ] {
+            record.enter(&store, state).unwrap();
+            for operation in [&target, &internal] {
+                assert!(returning(&store, operation, installed).unwrap());
+                assert!(!returning(&store, operation, other).unwrap());
+            }
+        }
+        for state in [State::Planned, State::Stopping, State::Returned] {
+            record.enter(&store, state).unwrap();
+            for operation in [&target, &internal] {
+                assert!(!returning(&store, operation, &old).unwrap());
+                assert!(!returning(&store, operation, &new).unwrap());
+            }
+        }
+        record.enter(&store, State::Returning).unwrap();
+        internal.transition("failed").unwrap();
+        store.save_operation(&internal).unwrap();
+        for operation in [&target, &internal] {
+            assert!(!returning(&store, operation, &old).unwrap());
+        }
+    }
+
+    #[test]
+    fn a_failed_return_gets_one_more_try_and_an_owner_command_ends_it() {
+        let (_directory, store, target, _) = resumed();
+        let resumable = || resumable(&store, &target).unwrap();
+        // It stopped before the plan, so nothing has changed.
+        assert!(resumable());
+        let mut record = Return::planned(&target, Goal::PreviousRelease, Some(&installed()));
+        for state in [State::Planned, State::Stopping, State::Returning] {
+            record.enter(&store, state).unwrap();
+            assert!(resumable());
+        }
+        for reason in ["job_failed", "job_uncertain", "data_may_have_changed"] {
+            record.held(&store, reason, false).unwrap();
+            assert!(!resumable());
+        }
+        for (attempts, expected) in [(1, true), (2, false)] {
+            record.attempts = attempts;
+            record.held(&store, "return_failed", false).unwrap();
+            assert_eq!(resumable(), expected);
+        }
+        record.attempts = 0;
+        record.resumptions = RESUMPTIONS;
+        record.enter(&store, State::Returning).unwrap();
+        assert!(!resumable());
+        record.resumptions = 0;
+        record.enter(&store, State::Returning).unwrap();
+        assert_eq!(unfinished(&store).len(), 1);
+        close(&store, "other", "production").unwrap();
+        assert!(resumable());
+        close(&store, "example", "production").unwrap();
+        assert!(!resumable());
+        assert!(unfinished(&store).is_empty());
+    }
+
+    #[test]
+    fn a_second_unfinished_operation_waits_for_the_owner() {
+        let (_directory, store, target, mut other) = resumed();
+        other.phase = "needs_reconciliation".into();
+        other.reconciliation_required = true;
+        admit(
+            &store,
+            &other,
+            serde_json::json!({"kind":"komizo.admission","version":1,"action":"stop",
+                "operation_id":other.operation_id}),
+        );
+        assert!(!resumable(&store, &target).unwrap());
+        assert!(!resumable(&store, &other).unwrap());
+    }
+
+    #[test]
+    fn a_start_without_a_plan_waits_for_the_owner() {
+        let (_directory, store, target, _) = resumed();
+        store::atomic(
+            &path(&store, &target.operation_id)
+                .unwrap()
+                .with_file_name("admission.json"),
+            &serde_json::to_vec(&serde_json::json!({"kind":"komizo.admission","version":1,
+                "action":"start","operation_id":target.operation_id}))
+            .unwrap(),
+            0o600,
+        )
+        .unwrap();
+        assert!(!resumable(&store, &target).unwrap());
+        Return::planned(&target, Goal::PreparedRelease, Some(&installed()))
+            .enter(&store, State::Planned)
+            .unwrap();
+        assert!(resumable(&store, &target).unwrap());
+    }
+
+    #[test]
+    fn the_phase_of_an_interruption_is_kept() {
+        let (_directory, store) = fixture();
+        let mut operation = operation();
+        operation.phase = "readiness".into();
+        let id = operation.operation_id.clone();
+        assert_eq!(interrupted_phase(&store, &id).unwrap(), None);
+        store.create_operation(&operation).unwrap();
+        store.reconcile_interrupted().unwrap();
+        assert_eq!(store.operation(&id).unwrap().phase, "needs_reconciliation");
+        assert_eq!(
+            interrupted_phase(&store, &id).unwrap().as_deref(),
+            Some("readiness")
+        );
     }
 
     #[test]

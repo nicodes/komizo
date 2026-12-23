@@ -2,7 +2,7 @@ use super::{
     authority,
     failure::{self, Diagnostic, Failure, Reason},
     model::*,
-    store::{self, Guard, Operation, Store},
+    store::{self, Guard, Installed, Operation, Store},
     transport::Completion,
     validation::*,
 };
@@ -22,6 +22,8 @@ pub struct Job {
     pub operation_id: String,
     pub deadline: Instant,
     pub admitted_at: i64,
+    /// Not a request: Core finishes an operation that a stop interrupted.
+    pub internal: bool,
     policy_digest: String,
     _guard: Guard,
     response: mpsc::SyncSender<(Operation, Option<Diagnostic>)>,
@@ -30,6 +32,11 @@ pub struct Job {
 pub trait Backend: Send + Sync + 'static {
     fn maintenance(&self, _store: &Store) -> Result<()> {
         Ok(())
+    }
+    /// The interrupted operations that `execute` can finish without an owner.
+    /// Each one runs as an internal `recover` in the normal queue.
+    fn unfinished(&self, _store: &Store) -> Vec<Operation> {
+        Vec::new()
     }
     fn execute(
         &self,
@@ -285,6 +292,106 @@ pub(super) fn record_failure(
     Ok(Diagnostic::failure(&operation.operation_id, phase, &reason))
 }
 
+/// An operation becomes discoverable only after its complete admission and
+/// prior-state evidence is durable. Orphan pre-admission files have never been
+/// queued and cannot have executed effects.
+fn record_admission(
+    store: &Store,
+    operation: &Operation,
+    admission: &Value,
+    policy: &Policy,
+    installed: Option<&Installed>,
+) -> Result<()> {
+    let journal = store.root.join("journal").join(&operation.operation_id);
+    store::atomic(
+        &journal.join("admission.json"),
+        &serde_json::to_vec(admission)?,
+        0o600,
+    )?;
+    store::atomic(
+        &journal.join("policy.json"),
+        &serde_json::to_vec(policy)?,
+        0o600,
+    )?;
+    if let Some(record) = installed {
+        store::atomic(
+            &journal.join("previous.json"),
+            &serde_json::to_vec(record)?,
+            0o600,
+        )?;
+    }
+    store.create_operation(operation)
+}
+
+/// How long an internal operation may wait in the queue. Its own time starts
+/// when it runs.
+const RESUME_QUEUE: Duration = Duration::from_secs(24 * 3600);
+
+/// Queue the internal operation that finishes one interrupted operation. It
+/// uses the action `recover`, which every Core knows, and its own identity. The
+/// record of the interrupted operation does not change.
+fn resume(
+    backend: &dyn Backend,
+    store: &Store,
+    policies: &Path,
+    sender: &mpsc::SyncSender<Job>,
+    target: &Operation,
+) -> Result<()> {
+    let (application, instance) = (&target.application, &target.instance);
+    let wait = Instant::now() + Duration::from_secs(60);
+    let guard = resource_lease(store, application, instance, wait)?;
+    // An owner command can have come first.
+    ensure!(
+        backend
+            .unfinished(store)
+            .iter()
+            .any(|operation| operation.operation_id == target.operation_id),
+        "the interrupted operation is finished"
+    );
+    let (policy, policy_digest) = policy(policies, application)?;
+    let (at, id) = (now()?, store::identity()?);
+    let request: Request = serde_json::from_value(json!({"kind":"komizo.request","version":1,
+        "authority":"owner","application":application,"instance":instance,"action":"recover",
+        "release_digest":target.release_digest,"operation":target.operation_id,
+        "nonce":store::identity()?,"issued_at":at,"expires_at":at + 120}))?;
+    let installed = store.installed(application, instance)?;
+    let operation = Operation {
+        kind: "komizo.operation".into(),
+        version: 1,
+        operation_id: id.clone(),
+        application: application.clone(),
+        instance: instance.clone(),
+        release_digest: target.release_digest.clone(),
+        phase: "admitted".into(),
+        ok: false,
+        previous_release_digest: installed.as_ref().map(|r| r.release_digest.clone()),
+        reconciliation_required: false,
+        backup: None,
+    };
+    record_admission(
+        store,
+        &operation,
+        &json!({"kind":"komizo.admission","version":1,"operation_id":id,"action":"recover",
+            "internal":true,"policy_digest":policy_digest,"target_operation":target.operation_id,
+            "evidence":{"authority":"controller","admitted_at":at},"remove_volumes":null}),
+        &policy,
+        installed.as_ref(),
+    )?;
+    let (response, _nobody) = mpsc::sync_channel(1);
+    sender
+        .send(Job {
+            request,
+            operation_id: id,
+            deadline: Instant::now() + RESUME_QUEUE,
+            admitted_at: at,
+            internal: true,
+            policy_digest,
+            _guard: guard,
+            response,
+        })
+        .map_err(|_| anyhow!("host operation queue is unavailable"))
+}
+
 impl Coordinator {
     pub fn new(state: PathBuf, policies: PathBuf, backend: Arc<dyn Backend>) -> Result<Arc<Self>> {
         let store = Store::new(state)?;
@@ -322,6 +429,7 @@ impl Coordinator {
             })?;
         let worker_store = coordinator.store.clone();
         let worker_policies = coordinator.policies.clone();
+        let resuming_backend = backend.clone();
         let receiver = Mutex::new(receiver);
         let work = Arc::new(move || {
             loop {
@@ -348,6 +456,16 @@ impl Coordinator {
                                 hash == job.policy_digest,
                                 "host policy changed after admission"
                             );
+                            if !job.internal
+                                && ["stop", "recover", "remove"]
+                                    .contains(&job.request.action.as_str())
+                            {
+                                super::return_record::close(
+                                    &worker_store,
+                                    &job.request.application,
+                                    &job.request.instance,
+                                )?;
+                            }
                             backend.execute(&worker_store, &policy, &job, &mut operation)?;
                             ensure!(
                                 operation.terminal() && operation.ok,
@@ -379,6 +497,9 @@ impl Coordinator {
                                 operation.phase == "jobs" && error.is_some_and(failure::settled)
                             }
                             "deploy" | "start" => error.is_some_and(failure::returned),
+                            // The interrupted operation still says what the
+                            // instance needs, and it stays unresolved.
+                            "recover" => job.internal,
                             _ => false,
                         };
                         if !operation.terminal() {
@@ -414,6 +535,20 @@ impl Coordinator {
                 .name(format!("komizo-effects-{worker}"))
                 .spawn(move || work())?;
         }
+        let (store, policies, sender) = (
+            coordinator.store.clone(),
+            coordinator.policies.clone(),
+            coordinator.sender.clone(),
+        );
+        // In the queue and not before the socket opens: one instance that
+        // takes long, or fails, does not hold up the others.
+        std::thread::Builder::new()
+            .name("komizo-resume".into())
+            .spawn(move || {
+                for target in resuming_backend.unfinished(&store) {
+                    let _ = resume(&*resuming_backend, &store, &policies, &sender, &target);
+                }
+            })?;
         Ok(coordinator)
     }
 
@@ -613,30 +748,13 @@ impl Coordinator {
             reconciliation_required: false,
             backup: None,
         };
-        let journal = self.store.root.join("journal").join(&id);
-        store::atomic(
-            &journal.join("admission.json"),
-            &serde_json::to_vec(
-                &json!({"kind":"komizo.admission","version":1,"operation_id":id,"action":request.action,"policy_digest":policy_digest,"target_operation":request.operation,"evidence":evidence,"remove_volumes":request.remove_volumes}),
-            )?,
-            0o600,
+        record_admission(
+            &self.store,
+            &operation,
+            &json!({"kind":"komizo.admission","version":1,"operation_id":id,"action":request.action,"policy_digest":policy_digest,"target_operation":request.operation,"evidence":evidence,"remove_volumes":request.remove_volumes}),
+            &policy,
+            installed.as_ref(),
         )?;
-        store::atomic(
-            &journal.join("policy.json"),
-            &serde_json::to_vec(&policy)?,
-            0o600,
-        )?;
-        if let Some(record) = installed {
-            store::atomic(
-                &journal.join("previous.json"),
-                &serde_json::to_vec(&record)?,
-                0o600,
-            )?;
-        }
-        // An operation becomes discoverable only after its complete admission
-        // and prior-state evidence is durable. Orphan pre-admission files have
-        // never been queued and cannot have executed effects.
-        self.store.create_operation(&operation)?;
         // The canonical release and audit metadata are durable. Neither bearer
         // proof nor raw request is retained in the queue or on disk.
         request.release = None;
@@ -651,6 +769,7 @@ impl Coordinator {
                 operation_id: id.clone(),
                 deadline,
                 admitted_at: at,
+                internal: false,
                 policy_digest,
                 _guard: guard,
                 response,

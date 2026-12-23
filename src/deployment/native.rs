@@ -37,6 +37,8 @@ mod backup_settlement;
 mod return_decision;
 #[path = "return_effects.rs"]
 mod return_effects;
+#[path = "return_resume.rs"]
+mod return_resume;
 #[path = "task_lifetime.rs"]
 mod task_lifetime;
 #[path = "task_process.rs"]
@@ -1912,6 +1914,15 @@ fn settle_preparation(
     }
 }
 
+/// The release that was prepared before this operation prepared another one.
+fn replaced_preparation(store: &Store, operation: &Operation) -> PathBuf {
+    store
+        .root
+        .join("journal")
+        .join(&operation.operation_id)
+        .join("prepared-before.json")
+}
+
 /// Keep a new release for the next start of a stopped instance. If this fails,
 /// the instance is as it was: stopped, with the release that was prepared
 /// before.
@@ -1927,6 +1938,9 @@ fn prepare_stopped(
     } else {
         None
     };
+    if let Some(body) = &before {
+        store::atomic(&replaced_preparation(store, operation), body, 0o600)?;
+    }
     let effect = (|| {
         store::atomic(&path, &serde_json::to_vec(prepared)?, 0o600)?;
         super::fault::point("release-prepared")?;
@@ -4959,6 +4973,9 @@ impl Backend for Native {
         services?;
         routes
     }
+    fn unfinished(&self, store: &Store) -> Vec<Operation> {
+        super::return_record::unfinished(store)
+    }
     fn execute(
         &self,
         store: &Store,
@@ -5000,6 +5017,9 @@ impl Native {
         job: &Job,
         operation: &mut Operation,
     ) -> Result<()> {
+        if job.internal {
+            return return_resume::resume(store, policy, job, operation);
+        }
         let application = &job.request.application;
         let instance = &job.request.instance;
         let engine = Engine {
