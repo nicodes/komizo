@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 88e3bfa0eaa12f1a93f429aa4f11968ba569125d8d1c150ed09594ded3fc0aa0 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 784ea13b02e81044c921fa9ded544c3726c7c521ba087c341d1a82c87eb4feed -->
 
 # komizo
 
@@ -527,11 +527,11 @@ A requested backup ends as `failed` if its program fails, if the program reaches
 
 Then Core admits the next backup or deployment without an owner. If a proof does not hold, the operation waits for an owner `recover` and blocks the other requests of the instance.
 
-Core stops the program itself, so that time remains for these proofs. The program ends at `backup.timeout_seconds`, or 120 seconds before the time limit of the operation, whichever comes first. If the operation has less than 480 seconds, the program gets three quarters of them. The program finds this time in `KOMIZO_DEADLINE_UNIX`. The proofs can continue for at most 120 seconds after the time limit of the operation. Core also keeps 8 MiB of disk free for them while the program runs.
+Core stops the program itself, so that time remains for these proofs. The program ends at `backup.timeout_seconds`, or 120 seconds before the time limit of the operation, whichever comes first. If the operation has less than 480 seconds, the program gets three quarters of them. The program finds this time in `KOMIZO_DEADLINE_UNIX`. If the program still runs at its end, for example in its own cleanup, the backup fails and Core removes its export, also a complete one. The proofs can continue for at most 120 seconds after the time limit of the operation. Core also keeps 8 MiB of disk free for them while the program runs.
 
 Core ends the program by a kill of its resource group. PostgreSQL does not see at once that a killed client is gone, and its session can keep locks. So a program that dumps a PostgreSQL database must set `client_connection_check_interval`, for example with `PGOPTIONS='-c client_connection_check_interval=100ms'`. The backup bundle of Komizo sets it.
 
-If Core or the host stops during a backup, the operation gets the phase `needs_reconciliation`. After its next start, Core stops the program and makes the same proofs one time, in an internal `recover` operation. If they hold, the instance is free again, and the interrupted operation keeps its record. Core never removes a finished export: if the program ended successfully, or if the receipt fits the snapshot, the owner decides. A backup that an older version of Core left behind also waits for its owner.
+If Core or the host stops during a backup, the operation gets the phase `needs_reconciliation`. After its next start, Core stops the program and makes the same proofs one time, in an internal `recover` operation. If they hold, the instance is free again, and the interrupted operation keeps its record. This repair never removes a finished export: if the program ended successfully, or if the receipt fits the snapshot, the owner decides. A backup that an older version of Core left behind also waits for its owner.
 
 The failure record keeps the phase, the code and the reason:
 
