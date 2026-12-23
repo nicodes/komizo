@@ -970,6 +970,7 @@ def main():
                 guest.copy(ROOT / 'tests/support/native_host_postgres.py', '/root/native-host/fixture_postgres.py')
                 guest.copy(ROOT / 'tests/support/native_host_preview.py', '/root/native-host/fixture_preview.py')
                 guest.copy(ROOT / 'tests/support/native_host_udp.py', '/root/native-host/fixture_udp.py')
+                guest.copy(ROOT / 'tests/support/native_host_idle.py', '/root/native-host/fixture_idle.py')
                 guest.copy(ROOT / 'tests/support/native_host_performance.py','/root/native-host/fixture_performance.py')
                 guest.copy(FIXTURES / 'baseline.json', '/root/native-host/baseline.json')
                 print('Running native bootstrap and authority boundaries',flush=True)
@@ -977,7 +978,7 @@ def main():
                 setup_seconds=time.monotonic()-setup_started
                 guest.submission_boundary(submit)
                 print('Running exact native workload effects and protected recovery fixtures',flush=True)
-                guest.command('python3 /root/native-host/acceptance.py runtime', timeout=600)
+                guest.command('python3 /root/native-host/acceptance.py runtime', timeout=900)
                 owner_checks=owner_recovery(guest,directory,recovery_key,sources)
                 (args.output / 'owner-recovery.json').write_text(json.dumps({'version': 1,
                     'source': {'revision': os.environ.get('NATIVE_HOST_SOURCE'), 'binary_sha256': binary_sha},

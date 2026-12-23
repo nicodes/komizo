@@ -15,6 +15,7 @@ use std::{
     fs,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -228,29 +229,38 @@ pub fn asset_root(document: &ReleaseDocument) -> PathBuf {
 }
 
 pub fn instances(store: &Store) -> Result<Vec<Installed>> {
-    let mut records = Vec::new();
+    instance_files(store)?
+        .iter()
+        .map(|path| instance(store, path))
+        .collect()
+}
+
+/// Each complete record of the instance ledger.
+pub(super) fn instance_files(store: &Store) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
     for entry in fs::read_dir(store.root.join("instances"))? {
         let path = entry?.path();
-        if store::pending(&path, MAX_DOCUMENT_BYTES as u64)? {
-            continue;
+        if !store::pending(&path, MAX_DOCUMENT_BYTES as u64)? {
+            paths.push(path);
         }
-        let record: Installed =
-            serde_json::from_slice(&store::read_protected(&path, MAX_DOCUMENT_BYTES)?)?;
-        ensure!(
-            path.file_name().and_then(|p| p.to_str())
-                == Some(&format!(
-                    "{}.json",
-                    Store::instance_key(&record.application, &record.instance)?
-                )),
-            "instance ledger scope changed"
-        );
-        records.push(
-            store
-                .installed(&record.application, &record.instance)?
-                .ok_or_else(|| anyhow!("instance ledger disappeared"))?,
-        );
     }
-    Ok(records)
+    Ok(paths)
+}
+
+pub(super) fn instance(store: &Store, path: &Path) -> Result<Installed> {
+    let record: Installed =
+        serde_json::from_slice(&store::read_protected(path, MAX_DOCUMENT_BYTES)?)?;
+    ensure!(
+        path.file_name().and_then(|p| p.to_str())
+            == Some(&format!(
+                "{}.json",
+                Store::instance_key(&record.application, &record.instance)?
+            )),
+        "instance ledger scope changed"
+    );
+    store
+        .installed(&record.application, &record.instance)?
+        .ok_or_else(|| anyhow!("instance ledger disappeared"))
 }
 
 pub fn upstreams(
@@ -261,6 +271,50 @@ pub fn upstreams(
     upstreams_from(installed, document, |record, name| {
         engine.owned_container(record, &installed.application, &installed.instance, name)
     })
+}
+
+/// The same as `upstreams`. A healthy service that the kernel proves
+/// unchanged needs no new inspection. An instance that waits for its owner,
+/// for example after a backup, gets no maintenance pass, so its inspections
+/// are kept here.
+fn upstreams_background(
+    engine: &Engine,
+    installed: &Installed,
+    document: &ReleaseDocument,
+) -> Result<BTreeMap<String, String>> {
+    upstreams_from(installed, document, |record, name| {
+        let scope = (
+            installed.application.as_str(),
+            installed.instance.as_str(),
+            name,
+        );
+        let limits = &document.release.workload.services[name].limits;
+        match super::inspections::glance_in_round(record, scope, limits) {
+            Some(value) => Ok(Some((*value).clone())),
+            None => {
+                let began = Instant::now();
+                let found = engine.owned_container(
+                    record,
+                    &installed.application,
+                    &installed.instance,
+                    name,
+                )?;
+                let checked = document.release.workload.services[name].health.is_some();
+                if let Some(value) = &found
+                    && healthy(value, checked)
+                {
+                    super::inspections::remember(record, scope, limits, value.clone(), began);
+                }
+                Ok(found)
+            }
+        }
+    })
+}
+
+/// The service runs, and its last health probe passed if it has one.
+fn healthy(value: &serde_json::Value, checked: bool) -> bool {
+    value["State"]["Running"] == true
+        && (!checked || value["State"]["Health"]["Status"] == "healthy")
 }
 
 fn upstreams_from(
@@ -312,14 +366,14 @@ fn upstreams_from(
 
 pub fn refresh(store: &Store, deadline: Instant) -> Result<()> {
     let _lock = super::controller::resource_lease(store, "platform", "proxy", deadline)?;
-    refresh_locked(store, deadline)
+    refresh_locked(store, deadline, false)
 }
 
 pub fn refresh_background(store: &Store, deadline: Instant) -> Result<()> {
     let Some(_lock) = super::controller::maintenance_lease(store, "platform", "proxy")? else {
         return Ok(());
     };
-    refresh_locked(store, deadline)
+    refresh_locked(store, deadline, true)
 }
 
 /// The preparation of a new preview release failed before anything of the
@@ -381,28 +435,44 @@ fn preserved_by(
     Ok(previous == serde_json::to_value(installed)?)
 }
 
-fn refresh_locked(store: &Store, deadline: Instant) -> Result<()> {
-    system::reconcile_framework_units(store, "platform", "proxy", deadline)?;
+/// The maintenance loop runs this each second. In the `background` it uses
+/// what it remembers of finished records and healthy services.
+fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<()> {
+    if background {
+        system::reconcile_framework_units_background(store, "platform", "proxy", deadline)?;
+    } else {
+        system::reconcile_framework_units(store, "platform", "proxy", deadline)?;
+    }
     let engine = Engine { deadline };
     let policy = policy()?;
     let mut body = globals(&policy);
     body.push_str(&platform_site(&policy));
     let mut hosts = BTreeMap::new();
-    for installed in instances(store)?.into_iter().filter(|r| r.desired_running) {
-        if store
-            .unresolved(&installed.application, &installed.instance)?
-            .iter()
-            .any(|op| {
-                // Backup uncertainty still blocks mutations. Existing routes
-                // may serve after the unchanged installation is reobserved.
-                op.reconciliation_required
-                    && !backup_preserved_installation(store, op, &installed).unwrap_or(false)
-                    && !preparation_preserved_installation(store, op, &installed).unwrap_or(false)
-            })
-        {
+    let installations = if background {
+        super::ledger::instances(store)?
+    } else {
+        instances(store)?.into_iter().map(Arc::new).collect()
+    };
+    for installed in installations.into_iter().filter(|r| r.desired_running) {
+        let unresolved = if background {
+            super::ledger::unresolved(store, &installed.application, &installed.instance)?
+        } else {
+            store.unresolved(&installed.application, &installed.instance)?
+        };
+        if unresolved.iter().any(|op| {
+            // Backup uncertainty still blocks mutations. Existing routes
+            // may serve after the unchanged installation is reobserved.
+            op.reconciliation_required
+                && !backup_preserved_installation(store, op, &installed).unwrap_or(false)
+                && !preparation_preserved_installation(store, op, &installed).unwrap_or(false)
+        }) {
             continue;
         }
-        let document = store.release(&installed.release_digest)?;
+        let document = if background {
+            super::ledger::release(store, &installed.release_digest)?
+        } else {
+            Arc::new(store.release(&installed.release_digest)?)
+        };
         policy.check_routes(&document.release)?;
         super::tls::require(store, &document, &installed.instance)?;
         for host in document
@@ -422,7 +492,12 @@ fn refresh_locked(store: &Store, deadline: Instant) -> Result<()> {
         }
         // Boot/restart may be between container creation and observation. Fail
         // closed for this instance while preserving all other installed sites.
-        let Ok(upstreams) = upstreams(&engine, &installed, &document) else {
+        let addresses = if background {
+            upstreams_background(&engine, &installed, &document)
+        } else {
+            upstreams(&engine, &installed, &document)
+        };
+        let Ok(upstreams) = addresses else {
             continue;
         };
         // The cache is root-owned and the proxy has read-only access. Full
@@ -619,6 +694,18 @@ mod observation_tests {
         let metadata = json!({"State":{"Running":true},"NetworkSettings":{"Networks":{"owned-network":{"IPAddress":"10.42.0.5"}}}});
         (installed, document, metadata)
     }
+    #[test]
+    fn only_the_inspection_of_a_healthy_service_is_kept() {
+        let state = |running: bool, health: &str| json!({"State":{"Running":running,"Health":{"Status":health}}});
+        assert!(healthy(&state(true, "healthy"), true));
+        assert!(!healthy(&state(false, "healthy"), true));
+        assert!(!healthy(&state(true, "starting"), true));
+        assert!(!healthy(&state(true, "unhealthy"), true));
+        assert!(healthy(&state(true, ""), false));
+        assert!(!healthy(&state(false, ""), false));
+        assert!(!healthy(&json!({}), false));
+    }
+
     #[test]
     fn only_a_bound_backup_with_an_unchanged_installation_preserves_routes() {
         let directory = tempfile::tempdir().unwrap();

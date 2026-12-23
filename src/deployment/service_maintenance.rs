@@ -7,9 +7,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A healthy, unchanged service is inspected this often; every other state
-/// (starting, stopped, in backoff, changed) keeps the one-second reaction.
+/// A healthy, unchanged service gets no pass for this long, or until its next
+/// health probe is due, but at most for `STEADY_LONGEST`. Each second the
+/// kernel proves that it still runs. Every other state (starting, stopped, in
+/// backoff, changed) keeps the one-second reaction.
 const STEADY: Duration = Duration::from_secs(5);
+const STEADY_LONGEST: Duration = Duration::from_secs(30);
 /// An unhealthy running service must be seen unhealthy again at least this
 /// many seconds later, backed by a fresh completed probe, before it is stopped.
 const CONFIRM: Duration = Duration::from_secs(5);
@@ -170,13 +173,16 @@ pub(super) fn enqueue(scope: Scope) -> Result<bool> {
 #[derive(Default)]
 struct Steady(BTreeMap<Scope, (Instant, String)>);
 impl Steady {
-    fn mark(&mut self, scope: &Scope, fingerprint: String, now: Instant) {
-        self.0.insert(scope.clone(), (now, fingerprint));
+    /// `quiet` is the time until the next health probe. A service without one
+    /// has no health check.
+    fn mark(&mut self, scope: &Scope, fingerprint: String, quiet: Option<Duration>, now: Instant) {
+        let quiet = quiet.map_or(STEADY_LONGEST, |time| time.clamp(STEADY, STEADY_LONGEST));
+        self.0.insert(scope.clone(), (now + quiet, fingerprint));
     }
     fn skip(&self, scope: &Scope, fingerprint: &str, now: Instant) -> bool {
-        self.0.get(scope).is_some_and(|(at, seen)| {
-            seen == fingerprint && now.saturating_duration_since(*at) < STEADY
-        })
+        self.0
+            .get(scope)
+            .is_some_and(|(until, seen)| seen == fingerprint && now < *until)
     }
 }
 fn steady() -> &'static Mutex<Steady> {
@@ -190,11 +196,13 @@ pub(super) fn steady_skip(scope: &Scope, fingerprint: &str) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .skip(scope, fingerprint, Instant::now())
 }
-pub(super) fn steady_mark(scope: &Scope, fingerprint: String) {
-    steady()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .mark(scope, fingerprint, Instant::now());
+pub(super) fn steady_mark(scope: &Scope, fingerprint: String, quiet: Option<Duration>) {
+    steady().lock().unwrap_or_else(|e| e.into_inner()).mark(
+        scope,
+        fingerprint,
+        quiet,
+        Instant::now(),
+    );
 }
 pub(super) fn steady_clear(scope: &Scope) {
     steady()
@@ -594,18 +602,25 @@ mod tests {
     }
 
     #[test]
-    fn a_healthy_unchanged_service_is_inspected_every_five_seconds_not_every_second() {
+    fn a_healthy_unchanged_service_gets_a_pass_when_its_probe_is_due() {
         let mut cache = Steady::default();
         let service = scope(1);
         let start = Instant::now();
         assert!(!cache.skip(&service, "a", start));
-        cache.mark(&service, "a".into(), start);
-        for second in 1..5 {
-            assert!(cache.skip(&service, "a", start + Duration::from_secs(second)));
+        let seconds = Duration::from_secs;
+        for (quiet, expected) in [
+            (Some(0), 5),
+            (Some(2), 5),
+            (Some(17), 17),
+            (Some(900), 30),
+            (None, 30),
+        ] {
+            cache.mark(&service, "a".into(), quiet.map(seconds), start);
+            assert!(cache.skip(&service, "a", start + seconds(expected - 1)));
+            assert!(!cache.skip(&service, "a", start + seconds(expected)));
         }
-        assert!(!cache.skip(&service, "a", start + STEADY));
         // A changed identity reacts at once.
-        assert!(!cache.skip(&service, "b", start + Duration::from_secs(1)));
+        assert!(!cache.skip(&service, "b", start + seconds(1)));
     }
 
     struct World {

@@ -19,6 +19,22 @@ impl std::error::Error for ProcessEnded {}
 pub(crate) fn process_ended(error: &anyhow::Error) -> bool {
     error.downcast_ref::<ProcessEnded>().is_some()
 }
+/// The two processes of a running container. The kernel uses a process ID
+/// again, but never together with the same start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Lifetimes {
+    payload: (u32, u64),
+    monitor: (u32, u64),
+}
+#[cfg(test)]
+impl Lifetimes {
+    pub(crate) fn for_test(pid: u32, start: u64) -> Self {
+        Self {
+            payload: (pid, start),
+            monitor: (pid + 1, start),
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NativeStatus {
     Unknown,
@@ -451,14 +467,40 @@ mod linux {
             Ok(value) => Ok(value),
         }
     }
+    /// The kernel binds this directory to one process. After its end each read
+    /// fails, also if another process gets the same ID.
+    fn process_directory(pid: u32) -> Result<File> {
+        process_io(
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(format!("/proc/{pid}")),
+        )
+    }
+    fn process_file(directory: &File, name: &str, maximum: usize) -> Result<Vec<u8>> {
+        let name = CString::new(name)?;
+        let descriptor = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if descriptor < 0 {
+            process_io::<()>(Err(std::io::Error::last_os_error()))?;
+        }
+        let input = unsafe { File::from_raw_fd(descriptor) };
+        let mut body = Vec::new();
+        process_io(input.take((maximum + 1) as u64).read_to_end(&mut body))?;
+        ensure!(
+            body.len() <= maximum,
+            "workload process metadata exceeds bounds"
+        );
+        Ok(body)
+    }
     impl Process {
         fn open(pid: u32) -> Result<Self> {
-            let directory = process_io(
-                OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                    .open(format!("/proc/{pid}")),
-            )?;
+            let directory = process_directory(pid)?;
             let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32;
             if descriptor < 0 {
                 process_io::<()>(Err(std::io::Error::last_os_error()))?;
@@ -475,25 +517,7 @@ mod linux {
             Ok(result)
         }
         fn read(&self, name: &str, maximum: usize) -> Result<Vec<u8>> {
-            let name = CString::new(name)?;
-            let descriptor = unsafe {
-                libc::openat(
-                    self.directory.as_raw_fd(),
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
-                )
-            };
-            if descriptor < 0 {
-                process_io::<()>(Err(std::io::Error::last_os_error()))?;
-            }
-            let input = unsafe { File::from_raw_fd(descriptor) };
-            let mut body = Vec::new();
-            process_io(input.take((maximum + 1) as u64).read_to_end(&mut body))?;
-            ensure!(
-                body.len() <= maximum,
-                "workload process metadata exceeds bounds"
-            );
-            Ok(body)
+            process_file(&self.directory, name, maximum)
         }
         fn verify(&self) -> Result<()> {
             ensure!(
@@ -560,27 +584,32 @@ mod linux {
             conmon_argv(&self.read("cmdline", 32768)?, id)
         }
     }
-    fn payload_limits(group: &Group, id: &str, limits: &Limits) -> Result<()> {
-        let directory = process_io(
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(group.path().join(format!("libpod-{id}"))),
-        )?;
-        let metadata = directory.metadata()?;
-        let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
-        ensure!(
-            metadata.uid() == 0
-                && metadata.mode() & 0o022 == 0
-                && unsafe { libc::fstatfs(directory.as_raw_fd(), &mut filesystem) } == 0
-                && filesystem.f_type as u64 == 0x6367_7270,
-            "workload resource files are not protected unified kernel state"
-        );
-        let read = |name: &str| -> Result<String> {
+    /// Protected control files of the container's own resource group.
+    struct Controls(File);
+    impl Controls {
+        fn open(group: &Group, id: &str) -> Result<Self> {
+            let directory = process_io(
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(group.path().join(format!("libpod-{id}"))),
+            )?;
+            let metadata = directory.metadata()?;
+            let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+            ensure!(
+                metadata.uid() == 0
+                    && metadata.mode() & 0o022 == 0
+                    && unsafe { libc::fstatfs(directory.as_raw_fd(), &mut filesystem) } == 0
+                    && filesystem.f_type as u64 == 0x6367_7270,
+                "workload resource files are not protected unified kernel state"
+            );
+            Ok(Self(directory))
+        }
+        fn read(&self, name: &str) -> Result<String> {
             let name = CString::new(name)?;
             let descriptor = unsafe {
                 libc::openat(
-                    directory.as_raw_fd(),
+                    self.0.as_raw_fd(),
                     name.as_ptr(),
                     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 )
@@ -601,19 +630,25 @@ mod linux {
                 "workload resource control exceeds its finite bound"
             );
             Ok(text)
-        };
-        let memory = read("memory.max")?;
-        let swap = read("memory.swap.max")?;
-        let pids = read("pids.max")?;
-        let cpu = read("cpu.max")?;
+        }
+    }
+    fn payload_limits(controls: &Controls, limits: &Limits) -> Result<()> {
+        let memory = controls.read("memory.max")?;
+        let swap = controls.read("memory.swap.max")?;
+        let pids = controls.read("pids.max")?;
+        let cpu = controls.read("cpu.max")?;
         kernel_limits(&memory, &swap, &pids, &cpu, limits)
     }
-    pub(super) fn verify(value: &Value, group: &Group, limits: Option<&Limits>) -> Result<()> {
+    pub(super) fn verify(
+        value: &Value,
+        group: &Group,
+        limits: Option<&Limits>,
+    ) -> Result<Option<Lifetimes>> {
         if let Some(limits) = limits {
             configuration_limits(value, limits)?;
         }
         let Some((pid, conmon, id)) = processes(value, group)? else {
-            return Ok(());
+            return Ok(None);
         };
         let payload = Process::open(pid)?;
         let monitor = Process::open(conmon)?;
@@ -632,17 +667,123 @@ mod linux {
         )?;
         monitor.conmon(&id)?;
         if let Some(limits) = limits {
-            payload_limits(group, &id, limits)?;
+            payload_limits(&Controls::open(group, &id)?, limits)?;
         }
         payload.verify()?;
         monitor.verify()?;
-        Ok(())
+        Ok(Some(Lifetimes {
+            payload: (pid, payload.start),
+            monitor: (conmon, monitor.start),
+        }))
+    }
+    /// `verify`, for an inspection that the caller keeps: the container must
+    /// also run now, because a paused one keeps its processes.
+    pub(super) fn lifetimes(
+        value: &Value,
+        group: &Group,
+        limits: &Limits,
+    ) -> Result<Option<Lifetimes>> {
+        let Some((_, _, id)) = processes(value, group)? else {
+            return Ok(None);
+        };
+        let events = Controls::open(group, &id)?.read("cgroup.events")?;
+        if !running(&events) {
+            return Ok(None);
+        }
+        verify(value, group, Some(limits))
+    }
+    /// The same two processes still run in their groups, under the profile and
+    /// the limits, and they are not paused. `lifetimes` proved the rest when
+    /// `seen` was made, and it cannot change while these processes live.
+    pub(super) fn alive(
+        value: &Value,
+        group: &Group,
+        limits: &Limits,
+        seen: &Lifetimes,
+    ) -> Result<bool> {
+        let Some((pid, conmon, id)) = processes(value, group)? else {
+            return Ok(false);
+        };
+        if (pid, conmon) != (seen.payload.0, seen.monitor.0) {
+            return Ok(false);
+        }
+        let payload = process_directory(pid)?;
+        let monitor = process_directory(conmon)?;
+        let text = |directory: &File, name: &str| -> Result<String> {
+            Ok(String::from_utf8(process_file(directory, name, 65536)?)?)
+        };
+        super::super::engine::workload_label(text(&payload, "attr/apparmor/current")?.trim())?;
+        group_text(
+            &text(&payload, "cgroup")?,
+            &format!("{}/libpod-{id}", group.relative()),
+            "payload",
+        )?;
+        group_text(
+            &text(&monitor, "cgroup")?,
+            &format!("{}/conmon", group.relative()),
+            "monitor",
+        )?;
+        let controls = Controls::open(group, &id)?;
+        payload_limits(&controls, limits)?;
+        if !running(&controls.read("cgroup.events")?) {
+            return Ok(false);
+        }
+        // Last, because it proves that the answers above came from these two.
+        Ok(
+            start_ticks(&text(&payload, "stat")?, pid)? == seen.payload.1
+                && start_ticks(&text(&monitor, "stat")?, conmon)? == seen.monitor.1,
+        )
+    }
+}
+/// The kernel's `cgroup.events` of a group with running processes.
+#[cfg(any(target_os = "linux", test))]
+fn running(events: &str) -> bool {
+    let lines = events.lines().collect::<Vec<_>>();
+    lines.contains(&"populated 1") && lines.contains(&"frozen 0")
+}
+/// Prove that a container still runs as `value` describes it, and return what
+/// identifies its processes. `None` means that it does not run.
+pub(crate) fn lifetimes(
+    value: &Value,
+    group: &Group,
+    limits: &Limits,
+) -> Result<Option<Lifetimes>> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::lifetimes(value, group, limits)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (value, group, limits);
+        Err(anyhow!(
+            "live resource verification requires the supported Alpine host"
+        ))
+    }
+}
+/// Prove with few reads that the processes of `seen` still run as `value`
+/// describes them.
+pub(crate) fn alive(
+    value: &Value,
+    group: &Group,
+    limits: &Limits,
+    seen: &Lifetimes,
+) -> Result<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::alive(value, group, limits, seen)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (value, group, limits, seen);
+        Err(anyhow!(
+            "live resource verification requires the supported Alpine host"
+        ))
     }
 }
 pub fn verify(value: &Value, group: &Group) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        linux::verify(value, group, None)
+        linux::verify(value, group, None).map(drop)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -671,7 +812,7 @@ fn kernel_limits(memory: &str, swap: &str, pids: &str, cpu: &str, limits: &Limit
 pub fn verify_limits(value: &Value, group: &Group, limits: &Limits) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        linux::verify(value, group, Some(limits))
+        linux::verify(value, group, Some(limits)).map(drop)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -751,6 +892,19 @@ mod tests {
             assert!(error.len() < 256);
         }
         assert!(group_text("0::/expected\n", "/expected", "payload").is_ok());
+    }
+    #[test]
+    fn a_reused_process_id_or_a_paused_container_is_no_proof() {
+        assert_ne!(Lifetimes::for_test(7, 100), Lifetimes::for_test(7, 101));
+        assert!(running("populated 1\nfrozen 0\n"));
+        for events in [
+            "populated 1\nfrozen 1\n",
+            "populated 0\nfrozen 0\n",
+            "populated 1\n",
+            "",
+        ] {
+            assert!(!running(events));
+        }
     }
     #[test]
     fn monitor_argv_binds_cid_runtime_and_finite_log_size() {

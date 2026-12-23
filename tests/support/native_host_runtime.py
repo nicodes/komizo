@@ -1044,6 +1044,9 @@ def prepare():
     fixture_backup.failed_task_evidence(report)
     write(ROOT/'report.json',report)
     fixture_preview.expire(report,source_candidate=source_candidate)
+    write(ROOT/'report.json',report)
+    import fixture_idle
+    fixture_idle.check(report)
     fixture_tasks.stop('native-fixture-registry')
     report['runtime_acceptance']=False
     report['remaining']=['small-host capacity acceptance']

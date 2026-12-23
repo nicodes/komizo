@@ -305,24 +305,31 @@ impl Store {
             {
                 continue;
             }
-            let path = self.root.join("reconciliations").join(format!("{id}.json"));
-            if path.try_exists()? {
-                let value = super::validation::bounded_value(&read_protected(&path, 4096)?, 4096)?;
-                let resolved = self.operation(
-                    value["resolved_by"]
-                        .as_str()
-                        .ok_or_else(|| anyhow!("invalid reconciliation record"))?,
-                )?;
-                if resolved.application == application
-                    && resolved.instance == instance
-                    && resolved.ok
-                {
-                    continue;
-                }
+            if self.resolved_in_scope(&operation)? {
+                continue;
             }
             result.push(operation);
         }
         Ok(result)
+    }
+    /// A successful operation of the same instance resolved this one.
+    pub(super) fn resolved_in_scope(&self, operation: &Operation) -> Result<bool> {
+        let path = self
+            .root
+            .join("reconciliations")
+            .join(format!("{}.json", operation.operation_id));
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let value = super::validation::bounded_value(&read_protected(&path, 4096)?, 4096)?;
+        let resolved = self.operation(
+            value["resolved_by"]
+                .as_str()
+                .ok_or_else(|| anyhow!("invalid reconciliation record"))?,
+        )?;
+        Ok(resolved.application == operation.application
+            && resolved.instance == operation.instance
+            && resolved.ok)
     }
     pub fn create_operation(&self, operation: &Operation) -> Result<()> {
         operation.validate()?;
@@ -627,6 +634,16 @@ pub fn pending(path: &Path, maximum: u64) -> Result<bool> {
     Ok(true)
 }
 
+/// The operation that a file of the operation ledger belongs to.
+pub(super) fn operation_name(path: &Path) -> Result<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".json"))
+        .filter(|id| hex(id, 32))
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("unexpected operation ledger member"))
+}
+
 pub struct Guard(File);
 impl Drop for Guard {
     fn drop(&mut self) {
@@ -648,11 +665,7 @@ impl Store {
             if pending(&entry.path(), MAX_DOCUMENT_BYTES as u64)? {
                 continue;
             }
-            let id = filename
-                .strip_suffix(".json")
-                .filter(|id| hex(id, 32))
-                .ok_or_else(|| anyhow!("unexpected operation ledger member"))?;
-            ids.push(id.to_owned());
+            ids.push(operation_name(Path::new(filename))?);
         }
         ids.sort();
         Ok(ids)
@@ -749,6 +762,7 @@ impl Store {
             hex(&operation.operation_id, 32),
             "invalid operation identity"
         );
+        super::ledger::forget_operation(self, &operation.operation_id);
         atomic(
             &self
                 .root
@@ -788,13 +802,16 @@ impl Store {
         }
         atomic(&path, &document.canonical, 0o600)
     }
-    pub fn release(&self, digest_value: &str) -> Result<ReleaseDocument> {
+    pub(super) fn release_path(&self, digest_value: &str) -> Result<PathBuf> {
         ensure!(digest(digest_value), "invalid release identity");
+        Ok(self
+            .root
+            .join("releases")
+            .join(format!("{}.json", &digest_value[7..])))
+    }
+    pub fn release(&self, digest_value: &str) -> Result<ReleaseDocument> {
         let doc = read_release(&read_protected(
-            &self
-                .root
-                .join("releases")
-                .join(format!("{}.json", &digest_value[7..])),
+            &self.release_path(digest_value)?,
             MAX_DOCUMENT_BYTES,
         )?)?;
         ensure!(

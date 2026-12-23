@@ -13,7 +13,8 @@ pub struct Engine {
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum HealthProbe {
-    Completed,
+    Passed,
+    Failed,
     Unavailable125,
 }
 
@@ -133,7 +134,8 @@ fn existence(code: Option<i32>) -> Result<bool> {
 
 fn health_probe_status(code: Option<i32>) -> Result<HealthProbe> {
     match code {
-        Some(0 | 1) => Ok(HealthProbe::Completed),
+        Some(0) => Ok(HealthProbe::Passed),
+        Some(1) => Ok(HealthProbe::Failed),
         Some(125) => Ok(HealthProbe::Unavailable125),
         _ => Err(unavailable("native health probe could not complete")),
     }
@@ -642,7 +644,7 @@ impl Engine {
     /// probe leaf before any executable or health effect can run.
     pub fn health_in_group(&self, id: &str, group: &super::cgroups::Group) -> Result<()> {
         ensure!(
-            self.health_probe_in_group(id, group)? == HealthProbe::Completed,
+            self.health_probe_in_group(id, group)? != HealthProbe::Unavailable125,
             "native health probe could not complete"
         );
         Ok(())
@@ -1500,14 +1502,8 @@ mod host_tests {
     }
     #[test]
     fn only_a_completed_internal_probe_error_is_an_unavailable_observation() {
-        assert_eq!(
-            health_probe_status(Some(0)).unwrap(),
-            HealthProbe::Completed
-        );
-        assert_eq!(
-            health_probe_status(Some(1)).unwrap(),
-            HealthProbe::Completed
-        );
+        assert_eq!(health_probe_status(Some(0)).unwrap(), HealthProbe::Passed);
+        assert_eq!(health_probe_status(Some(1)).unwrap(), HealthProbe::Failed);
         assert_eq!(
             health_probe_status(Some(125)).unwrap(),
             HealthProbe::Unavailable125

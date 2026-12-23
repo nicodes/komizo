@@ -180,7 +180,7 @@ fn unit_records(store: &Store) -> Result<BTreeMap<String, UnitRecord>> {
 fn pending_temporary(path: &Path) -> Result<bool> {
     store::pending(path, 4 << 20)
 }
-fn intent_records(store: &Store) -> Result<Vec<(PathBuf, UnitIntent)>> {
+fn intent_paths(store: &Store) -> Result<Vec<PathBuf>> {
     let directory = store.root.join("unit-intents");
     if !directory.try_exists()? {
         return Ok(Vec::new());
@@ -192,21 +192,55 @@ fn intent_records(store: &Store) -> Result<Vec<(PathBuf, UnitIntent)>> {
         count += 1;
         ensure!(count <= 16384, "unit intent inventory exceeds bound");
         let path = entry?.path();
-        if pending_temporary(&path)? {
-            continue;
+        if !pending_temporary(&path)? {
+            result.push(path);
         }
-        let intent: UnitIntent = serde_json::from_value(crate::strict::value(
-            &store::read_protected(&path, 4 << 20)?,
-            4 << 20,
-        )?)?;
-        intent.validate()?;
-        ensure!(
-            path.file_name().and_then(|n| n.to_str()) == Some(&format!("{}.json", intent.identity)),
-            "unit intent path identity changed"
-        );
-        result.push((path, intent));
     }
     Ok(result)
+}
+fn read_intent(path: &Path) -> Result<UnitIntent> {
+    let intent: UnitIntent = serde_json::from_value(crate::strict::value(
+        &store::read_protected(path, 4 << 20)?,
+        4 << 20,
+    )?)?;
+    intent.validate()?;
+    ensure!(
+        path.file_name().and_then(|n| n.to_str()) == Some(&format!("{}.json", intent.identity)),
+        "unit intent path identity changed"
+    );
+    Ok(intent)
+}
+fn intent_records(store: &Store) -> Result<Vec<(PathBuf, UnitIntent)>> {
+    intent_paths(store)?
+        .into_iter()
+        .map(|path| read_intent(&path).map(|intent| (path, intent)))
+        .collect()
+}
+/// Every intent that is not committed. Only the maintenance loop asks this
+/// way: it reads a committed intent one time, because that never changes again.
+fn open_intent_records(store: &Store) -> Result<Vec<(PathBuf, UnitIntent)>> {
+    if !store.root.join("unit-intents").try_exists()? {
+        return Ok(Vec::new());
+    }
+    super::ledger::open_intents(
+        store,
+        || {
+            intent_paths(store)?
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .map(str::to_owned)
+                        .ok_or_else(|| anyhow!("invalid unit intent filename"))
+                })
+                .collect()
+        },
+        |path| {
+            let intent = read_intent(path)?;
+            let committed = intent.phase == "committed";
+            Ok(((path.to_owned(), intent), committed))
+        },
+    )
 }
 fn scoped(
     intent: &UnitIntent,
@@ -520,7 +554,39 @@ fn reconcile_selected_unit_intents(
         "invalid unit reconciliation scope"
     );
     let _guard = metadata_lease(store, deadline)?;
-    for (path, mut intent) in intent_records(store)? {
+    complete_intents(
+        store,
+        intent_records(store)?,
+        (application, instance, operation_id),
+        files,
+    )
+}
+/// The same as `reconcile_framework_units`, for the maintenance loop.
+pub fn reconcile_framework_units_background(
+    store: &Store,
+    application: &str,
+    instance: &str,
+    deadline: Instant,
+) -> Result<()> {
+    ensure!(
+        name(application) && name(instance),
+        "invalid unit reconciliation scope"
+    );
+    let _guard = metadata_lease(store, deadline)?;
+    complete_intents(
+        store,
+        open_intent_records(store)?,
+        (application, instance, None),
+        &ProtectedUnits,
+    )
+}
+fn complete_intents(
+    store: &Store,
+    records: Vec<(PathBuf, UnitIntent)>,
+    (application, instance, operation_id): (&str, &str, Option<&str>),
+    files: &impl UnitFiles,
+) -> Result<()> {
+    for (path, mut intent) in records {
         if scoped(&intent, application, instance, operation_id) && intent.phase == "pending" {
             reconcile_one(store, &intent, files)?;
             intent.phase = "committed".into();
