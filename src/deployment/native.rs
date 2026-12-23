@@ -5039,7 +5039,9 @@ fn finish_remove(
 impl Backend for Native {
     fn maintenance(&self, store: &Store) -> Result<()> {
         let services = maintain_services(store);
-        let routes = proxy::refresh_background(store, Instant::now() + Duration::from_secs(20));
+        let routes = super::fault::point("proxy-background").and_then(|()| {
+            proxy::refresh_background(store, Instant::now() + Duration::from_secs(20))
+        });
         services?;
         routes
     }
