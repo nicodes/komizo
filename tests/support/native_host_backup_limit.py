@@ -234,7 +234,9 @@ def check(report):
     # The limit of the policy ends first, and the program has filled the disk.
     receipt,times['policy_limit_and_full_disk']=attempt(app,'full-disk',program_seconds=20,request_seconds=180)
     free=Path('/dev/shm/full-disk');left=int(free.read_text());free.unlink();settled(receipt)
-    if left>=1<<20:raise ValueError('the program did not fill the disk: '+str(left))
+    # The last file of 4096 bytes was refused. The file system keeps some blocks
+    # for itself, and root sees them as free.
+    if left>=16<<20:raise ValueError('the program did not fill the disk: '+str(left))
     # The time of the operation ends first, and the cleanup ends after it.
     receipt,times['operation_limit_and_slow_cleanup']=attempt(app,'plain',program_seconds=90,request_seconds=40,slow=True)
     settled(receipt)
