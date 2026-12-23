@@ -104,7 +104,9 @@ def table(report, away):
             name + ': ' + value['how'], value['expected'], str(value['result'].get('phase') or value['result'].get('kind') or value['result'].get('error', ''))[:60],
             str(record.get('state', '-')) + (' (' + record['reason'] + ')' if record.get('reason') else ''),
             str(value['seconds']), 'stays away' if seconds is None else str(seconds),
-            'PROBLEM: ' + '; '.join(value['problems'])[:300] if value.get('problems') else 'equal' if 'problems' in value else 'not compared',
+            'PROBLEM: ' + '; '.join(value['problems'])[:300] if value.get('problems')
+                else 'not compared' if 'problems' not in value
+                else 'old rows kept, one new row of the job' if value.get('rows_added') else 'equal',
             'passed' if value.get('next') else 'FAILED']) + ' |')
     return '\n'.join(lines) + '\n'
 

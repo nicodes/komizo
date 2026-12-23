@@ -62,8 +62,9 @@ CASES = {
     **both('plain-before-proxy', '17', PLAIN, 'all services run, before the proxy refresh', READY, plain, 'proxy-refresh'),
     **both('pg-before-proxy', '17', DATABASE, 'all services run, before the proxy refresh', READY, database, 'proxy-refresh'),
     # The first change of the proxy takes the old route away. The second one brings the new route.
+    # The maintenance must not make that change earlier, when the end can still be another one.
     **one('pg-proxy-file', '17', DATABASE, 'the proxy has not loaded the file with the new route; the controller stops', READY,
-        database, 'proxy-installed stop 1'),
+        database, 'proxy-installed stop 1', *['proxy-background fail'] * 60),
     **both('pg-ready', '17', DATABASE, 'all checks passed, before the last record', READY, database, 'ready-record'),
     **one('static-ready', '17', STATIC, 'all checks passed; the controller stops', READY, static, 'ready-record stop'),
     **both('pg-never-ready', '17', DATABASE, 'the public check never passes; equal data contracts', RETURNED,
@@ -194,6 +195,12 @@ def execute(name):
         note(name + ': the answer was cut off after ' + format(time.monotonic() - began, '.1f') + ' s')
 
 
+def faults_left():
+    """The faults that did not happen. Those of the maintenance are only a delay."""
+    lines = FAULTS.read_text().splitlines() if FAULTS.exists() else []
+    return '\n'.join(line for line in lines if line and not line.startswith('proxy-background'))
+
+
 def compare(name, selected, value, target, operations, wanted):
     """The checks of a failure without a stop, and what is different here."""
     app, instance, end = selected['app'], selected['instance'], selected['end']
@@ -210,7 +217,7 @@ def compare(name, selected, value, target, operations, wanted):
         runtime.until(lambda: app == STATIC or len(running(app, instance)) == len(installed(app, instance)['resources']['containers']), 60)
     operation = json.loads((STATE / 'operations' / (target + '.json')).read_bytes())
     phase = {HELD: 'needs_reconciliation', READY: 'ready'}.get(end, 'failed')
-    value.update(after=observe(app, instance), fault_left=FAULTS.read_text().strip() if FAULTS.exists() else '',
+    value.update(after=observe(app, instance), fault_left=faults_left(),
         result={**operation, 'phase': phase, 'ok': phase == 'ready'}, internal=[item['phase'] for item in operations])
     value['return'] = journal(target, 'return.json')
     value['return_failure'] = journal(target, 'return-failure.json')
