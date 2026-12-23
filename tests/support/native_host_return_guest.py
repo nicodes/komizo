@@ -849,7 +849,8 @@ def killed(app, instance='production'):
             answers(app, record['release_digest'], instance, seconds=60)
             return round(time.monotonic() - began, 1)
         time.sleep(.5)
-    raise ValueError('the service of the returned release did not come back')
+    passes = {path.name: json.loads(path.read_bytes()) for path in (STATE / 'maintenance').glob(name.rsplit('-', 1)[0] + '/*.json')}
+    raise ValueError('the service of the returned release did not come back: ' + json.dumps({'state': state, 'maintenance': passes}))
 
 
 def owner(app, value):
