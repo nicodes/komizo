@@ -371,6 +371,8 @@ def main():
                                 differences[tag + ' ' + key] = {'before': a, 'after': b}
                     return differences
                 def deploy_with(client, label):
+                    # A stateful deploy needs a recent backup of the installed release.
+                    stage('backup', label + '-before', check_name='backup_before_' + label)
                     stage('request', label, client.tag)
                     request = directory / ('request-' + client.tag + '.json')
                     guest.fetch('/root/native-host/client-request-' + client.tag + '.json', request)
@@ -398,6 +400,7 @@ def main():
                         results[kind] = value
                         return value
                     label = phase + '-' + tag.replace('.', '-')
+                    stage('backup', label + '-before', check_name='backup_before_' + label)
                     stage('request', label, client)
                     deployed = send('deploy', '/root/native-host/client-request-' + client + '.json')
                     passed = deployed['ok'] and deployed['receipt'].get('ok') is True
@@ -450,12 +453,21 @@ def main():
                 step('client projection differences after upgrade', count=len(differences), keys=sorted(differences))
                 verify('after-upgrade', args.new, 'second')
                 # 3. Roll back to the older release after deploys on the newer one.
-                swap(args.old, 'rollback', 'readme')
+                swap(args.old, 'rollback')
                 stage('snapshot', 'rolled-back')
                 stage('compare', 'after-upgrade', 'rolled-back')
                 verify('after-rollback', args.old, 'third')
                 # 4. Upgrade again, then public UDP behind UFW.
                 swap(args.new, 'second-upgrade')
+                # Repeat the rollback and the upgrade in the procedure's order.
+                for number in range(1, 4):
+                    swap(args.old, 'cycle-rollback-' + str(number))
+                    swap(args.new, 'cycle-upgrade-' + str(number))
+                with Poller(https_port, ca) as poller:
+                    stage('dns-stress', '10', timeout=1800, check_name='dns_restart_meets_service_start')
+                (args.output / 'poll-dns-stress.json').write_text(json.dumps(poller.rows, indent=1) + '\n')
+                step('served pages during DNS stress', **poller.summary())
+                evidence.setdefault('downtime', {})['dns-stress'] = poller.summary()
                 stage('snapshot', 'upgraded-again')
                 stage('compare', 'after-rollback', 'upgraded-again')
                 check('answers_from_outside_upgraded_again', True, rows=outside(https_port, ca))

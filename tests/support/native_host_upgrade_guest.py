@@ -641,6 +641,45 @@ def controller_log():
     return run(['sh', '-c', 'tail -n 40 /var/log/messages 2>/dev/null'], ok=False).stdout.decode(errors='replace')[-4096:]
 
 
+def dns_stress(count):
+    """Restart komizo-dns repeatedly while Komizo restarts a killed service, so a container start meets the relaunch."""
+    rounds, started = [], time.time()
+    with DnsProbe(DATABASE, 'postgres', 'api', ROOT / 'dns-stress.jsonl') as probe:
+        for number in range(int(count)):
+            before = containers(DATABASE)['api']
+            began = time.time()
+            os.kill(before['pid'], 9)
+            time.sleep(.3)
+            restarted = restart_service('komizo-dns')
+            back = None
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                current = containers(DATABASE).get('api', {})
+                if current.get('running') and current.get('pid') != before['pid']:
+                    back = round(time.time() - began, 2)
+                    break
+                time.sleep(.5)
+            guard = dns_guard_output()
+            rounds.append({'round': number, 'dns': restarted, 'api_back_seconds': back, 'guard': guard,
+                'facts': dns_facts() if guard['code'] or back is None or restarted['code'] != 0 else None})
+            time.sleep(3)
+    value = {'rounds': rounds, 'dns_probe': probe.summary(), 'failures': failures_since(started)}
+    record('dns stress', value)
+    bad = [r for r in rounds if r['api_back_seconds'] is None or r['dns']['code'] != 0 or r['guard']['code']]
+    note('dns stress: ' + str(len(rounds)) + ' rounds, ' + str(len(bad)) + ' bad, probe failed ' + str(value['dns_probe']['failed']))
+    if bad:
+        raise ValueError('DNS restarts met a refused service start: ' + json.dumps(bad)[:4000])
+
+
+def failures_since(moment):
+    found = {}
+    for path in Path('/var/lib/komizo/journal').glob('*/failure.json'):
+        value = json.loads(path.read_bytes())
+        if value.get('observed_at', 0) >= moment - 600:
+            found[path.parent.name] = value
+    return found
+
+
 def restart_after_kill(app, service):
     """Kill one service's process and wait for Komizo to bring it back by itself."""
     before = containers(app)[service]
@@ -794,6 +833,13 @@ def place_rule(text, rule):
     return '\n'.join(lines[:index] + ['# BEGIN ' + MARKER, rule, '# END ' + MARKER] + lines[index:]) + '\n'
 
 
+def rules_test(path):
+    """Load a rules file in test mode against the live tables; nothing is committed."""
+    with open(path, 'rb') as rules:
+        value = subprocess.run(['iptables-restore', '--test', '--noflush'], stdin=rules, capture_output=True, timeout=60)
+    return {'code': value.returncode, 'output': (value.stdout + value.stderr).decode(errors='replace')[-512:]}
+
+
 def ufw_reload():
     value = run(['ufw', 'reload'], ok=False, timeout=60)
     return {'code': value.returncode, 'output': (value.stdout + value.stderr).decode(errors='replace')[-1024:]}
@@ -841,12 +887,22 @@ def udp():
     BEFORE_RULES.write_text(place_rule(original, rule))
     step('before.rules forward rule', rule=rule, reload=ufw_reload(), echo=echo(UDP_PORT), ssh=ssh_alive(),
         listing=run(['iptables', '-S', 'ufw-before-forward']).stdout.decode(errors='replace'))
-    # 4. A broken before.rules: ufw reload refuses it. SSH must stay reachable.
+    # 4. A broken before.rules: a test load finds it first; ufw reload refuses it. SSH must stay reachable.
+    good_test = rules_test(BEFORE_RULES)
     BEFORE_RULES.write_text(place_rule(original, rule + '\n-A ufw-before-forward -p udp --no-such-option -j ACCEPT'))
+    broken_test = rules_test(BEFORE_RULES)
+    step('test load before reload', good=good_test, broken=broken_test)
     broken = ufw_reload()
     step('broken before.rules', reload=broken, ssh=ssh_alive(), echo=echo(UDP_PORT),
         status=run(['ufw', 'status'], ok=False).stdout.decode(errors='replace')[-1024:],
         input_policy=run(['iptables', '-S', 'INPUT'], ok=False).stdout.decode(errors='replace')[-1024:])
+    # A failed reload leaves UFW half loaded and marked off; restore the file and enable it again.
+    BEFORE_RULES.write_text(place_rule(original, rule))
+    enabled = run(['ufw', '--force', 'enable'], ok=False, timeout=60)
+    step('recover after broken reload', enable={'code': enabled.returncode,
+        'output': (enabled.stdout + enabled.stderr).decode(errors='replace')[-512:]}, ssh=ssh_alive(), echo=echo(UDP_PORT),
+        status=run(['ufw', 'status'], ok=False).stdout.decode(errors='replace')[:200],
+        forward=run(['iptables', '-S', 'ufw-before-forward'], ok=False).stdout.decode(errors='replace'))
     # 5. A valid rule for the wrong port: SSH stays, the datagram is dropped.
     BEFORE_RULES.write_text(place_rule(original, forward_rule(device, address, UDP_PORT + 1)))
     step('wrong port rule', reload=ufw_reload(), ssh=ssh_alive(), echo=echo(UDP_PORT))
@@ -861,7 +917,7 @@ def udp():
         dnat={' '.join(map(str, key)): value for key, value in fixture_udp.mappings().items()})
     final = steps
     required = {'no forward rule': False, 'ufw route allow to the public address': False,
-        'before.rules forward rule': True, 'wrong port rule': False, 'working rule again': True,
+        'before.rules forward rule': True, 'recover after broken reload': True, 'wrong port rule': False, 'working rule again': True,
         'after controller restart': True, 'after ufw restart': True}
     for row in final:
         if row['step'] in required and row['echo']['echoed'] != required[row['step']]:
@@ -890,4 +946,4 @@ if __name__ == '__main__':
     stage, arguments = sys.argv[1], sys.argv[2:]
     {'bootstrap': bootstrap, 'snapshot': snapshot, 'compare': compare, 'swap': swap,
      'restart-after-kill': restart_after_kill, 'request': request, 'settle': settle, 'backup': backup,
-     'udp': udp, 'evidence': evidence, 'body': body}[stage](*arguments)
+     'udp': udp, 'evidence': evidence, 'body': body, 'dns-stress': dns_stress}[stage](*arguments)
