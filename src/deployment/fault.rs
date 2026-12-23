@@ -9,7 +9,7 @@ pub(crate) fn point(_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// One line per fault in `/run/komizo-fault`: `<point> <fail|stop> [<skip>]`.
+/// One line per fault in `/run/komizo-fault`: `<point> <fail|stop|reset> [<skip>]`.
 /// The first `skip` arrivals at the point pass. A fault is used one time.
 #[cfg(feature = "fault-injection")]
 pub(crate) fn point(name: &str) -> Result<()> {
@@ -42,6 +42,13 @@ pub(crate) fn point(name: &str) -> Result<()> {
         Some("fail") => anyhow::bail!("KOMIZO-FAULT-INJECTION failed at {name}"),
         // The kernel ends the controller as an ended host would: no cleanup.
         Some("stop") => std::process::abort(),
+        // The whole host ends the same way. What was not synced is lost.
+        Some("reset") => {
+            std::fs::write("/proc/sysrq-trigger", "b")?;
+            loop {
+                std::thread::park();
+            }
+        }
         _ => Ok(()),
     }
 }
