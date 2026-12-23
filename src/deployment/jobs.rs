@@ -208,6 +208,14 @@ trait Runtime {
     fn inspect(&self, kind: &str, name: &str) -> Result<serde_json::Value>;
     fn retained(&self, kind: &str, record: &store::ObjectRecord) -> Result<()>;
 }
+
+fn remove_container(runtime: &impl Runtime, id: &str, options: &[&str]) -> Result<()> {
+    let mut arguments = vec!["rm"];
+    arguments.extend(options);
+    arguments.extend(["--", id]);
+    super::engine::removed(runtime.run(&arguments), || runtime.exists("container", id))
+}
+
 impl Runtime for super::engine::Engine {
     fn prepare_group(&self, group: &super::cgroups::Group, limits: &Limits) -> Result<()> {
         super::cgroups::prepare(group, limits, &ResourceControls::default(), self.deadline)
@@ -1005,7 +1013,7 @@ fn cleanup_removed_with(
             0o600,
         )?;
         runtime.retire_group(&job_group(&receipt)?, cleanup_deadline())?;
-        runtime.run(&["rm", "--force", "--", &receipt.container_id])?;
+        remove_container(runtime, &receipt.container_id, &["--force"])?;
         ensure!(
             !runtime.exists("container", &receipt.container_name)?,
             "job removal remains uncertain"
@@ -1125,7 +1133,7 @@ fn remove_finished_with(
         "job collection refuses a container without its proven terminal state"
     );
     runtime.retire_group(&job_group(receipt)?, cleanup_deadline())?;
-    runtime.run(&["rm", "--", &receipt.container_id])?;
+    remove_container(runtime, &receipt.container_id, &[])?;
     ensure!(
         !runtime.exists("container", &receipt.container_name)?,
         "job container removal remains uncertain"
@@ -1192,7 +1200,7 @@ fn abandon_never_started(
     runtime.retire_empty_group(&job_group(&receipt)?, cleanup_deadline())?;
     // Without --force a concurrent transition to running refuses.
     // Never kill or infer exit evidence for an unstarted job.
-    runtime.run(&["rm", "--", &receipt.container_id])?;
+    remove_container(runtime, &receipt.container_id, &[])?;
     ensure!(
         !runtime.exists("container", &receipt.container_name)?
             && !runtime.exists("container", &receipt.container_id)?,
