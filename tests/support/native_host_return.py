@@ -32,7 +32,8 @@ def module(name):
 
 vm = module('native_host_vm')
 GUEST_FILES = {
-    'native_host_return_guest.py': 'returns.py', 'native_host_acceptance.py': 'acceptance.py',
+    'native_host_return_guest.py': 'returns.py', 'native_host_return_restart_guest.py': 'restarts.py',
+    'native_host_acceptance.py': 'acceptance.py',
     'native_host_fixture.py': 'fixture_tasks.py', 'native_host_runtime.py': 'fixture_runtime.py',
     'native_host_registry.py': 'fixture_registry.py', 'native_host_postgres.py': 'fixture_postgres.py',
 }
@@ -114,6 +115,8 @@ def main():
     parser.add_argument('--proxy-binary', type=Path, required=True)
     parser.add_argument('--proxy-receipt', type=Path, required=True)
     parser.add_argument('--only', default='', help='run only the cases whose names have one of these words, separated by commas')
+    parser.add_argument('--group', default='failures', choices=['failures', 'stop', 'reset'],
+        help='failures of a deployment, or a stop of the controller or of the whole guest during it')
     parser.add_argument('--output', type=Path, default=ROOT / '.artifacts/native-return')
     args = parser.parse_args()
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
@@ -153,11 +156,21 @@ def main():
         network = vm.user_network(ssh_port, {}) + ',hostfwd=tcp:127.0.0.1:' + str(https_port) + '-:443'
         guest = vm.Guest(directory, owner, host.with_suffix('.pub'), ssh_port)
 
-        def stage(*words, timeout=1500):
-            guest.command('cd /root/native-host && python3 -B returns.py ' + ' '.join(words), timeout=timeout)
+        program = 'cd /root/native-host && python3 -B ' + ('returns.py ' if args.group == 'failures' else 'restarts.py ')
 
-        def read(word):
-            return json.loads(guest.command('cd /root/native-host && python3 -B returns.py ' + word, timeout=60, capture_output=True).stdout)
+        def stage(*words, timeout=1500):
+            guest.command(program + ' '.join(words), timeout=timeout)
+
+        def read(*words):
+            return json.loads(guest.command(program + ' '.join(words), timeout=60, capture_output=True).stdout)
+
+        def cut_off(name):
+            """The guest resets during this stage, so nobody closes the connection."""
+            result = vm.run(['ssh', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=4', *guest.arguments,
+                'root@127.0.0.1', program + 'execute ' + name], timeout=600, check=False)
+            if result.returncode != 255:
+                raise ValueError('the guest did not reset: ' + str(result.returncode))
+            guest.ready(process, time.monotonic() + 240)
 
         def attempt(name, selected):
             app = selected['app']
@@ -167,7 +180,14 @@ def main():
             with Poller(https_port, ca, page) as poller:
                 time.sleep(2)
                 try:
-                    stage('execute', name)
+                    if selected.get('kill') == 'reset':
+                        cut_off(name)
+                    else:
+                        stage('execute', name)
+                    if selected.get('kill'):
+                        stage('resumed', name)
+                    if selected.get('again'):
+                        stage('again', name)
                 finally:
                     time.sleep(2)
                     away[name] = poller.away()
@@ -218,7 +238,7 @@ def main():
                 stage('bootstrap')
                 ca = directory / 'proxy-root.crt'
                 guest.fetch('/var/lib/komizo-proxy/data/pki/authorities/local/root.crt', ca)
-                cases = read('cases')
+                cases = read('cases', args.group)
                 words = [word for word in args.only.split(',') if word]
                 for name, selected in cases.items():
                     if words and not any(word in name for word in words):
