@@ -18,9 +18,6 @@ WITNESS_QUERY = ("SELECT pg_catalog.pg_backend_pid()::text || ':' || pg_catalog.
     " || ':' || pg_catalog.current_setting('transaction_read_only')"
     " || ':' || pg_catalog.current_setting('transaction_isolation')")
 MAX_QUERY = 16 << 20
-# The server looks for its client during a statement too. Otherwise a session
-# that waits for a lock outlives a capture that the host stopped.
-SESSION_OPTIONS = '-c client_connection_check_interval=2s'
 PROC_ROOT = Path('/proc')
 
 
@@ -79,8 +76,7 @@ class Client:
     def arguments(self, program):
         if program not in {'psql', 'pg_dump'}:
             raise ValueError('PostgreSQL capture client requires its fixed native program')
-        return ['/usr/bin/podman', '--remote=false', 'exec', '--user=65534:65534', '--env=PGOPTIONS=' + SESSION_OPTIONS,
-            self.container_id, program]
+        return ['/usr/bin/podman', '--remote=false', 'exec', '--user=65534:65534', self.container_id, program]
 
     def run(self, arguments, *, body=None, output=None, timeout=600):
         with tempfile.TemporaryFile() as errors, tempfile.TemporaryFile() as captured:
