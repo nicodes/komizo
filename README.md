@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 53df85f206451c0d93a0a27d3ffe98f1176ee31f7e33f5053688dc907fdf5a93 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 887b829a7fafdd73d8f9b77f1d74f1b798d3ef46aeb0ffe4c5e0d2107e59fbe3 -->
 
 # komizo
 
@@ -64,7 +64,7 @@ komizo-box install --authorized-keys /absolute/path/submission-public-keys
 
 Bootstrap verifies the Caddy executable and provenance receipt, manages fixed OpenRC infrastructure services and creates the restricted `komizo-submit` account and independent unprivileged `komizo-proxy` account. Individual applications do not receive host SSH accounts. GitHub application/action authorization is checked independently inside the protected controller; possession of a submission key grants no application authority.
 
-To replace `komizo-box` with a newer version, install the new executable and restart the `komizo-controller` service together, and submit nothing in between. The controller sends a diagnostic line before a refused or failed result, and a `submit` from an older version cannot read it: that submitter loses the receipt. A newer `submit` works with an older controller.
+To replace `komizo-box` with a newer version, install the new executable, restart the `komizo-dns` service, and then restart the `komizo-controller` service. Submit nothing until all three steps are done. Keep this order: while containers run, a newer controller refuses the DNS service of the older version and restarts again and again. The controller sends a diagnostic line before a refused or failed result, and a `submit` from an older version cannot read it: that submitter loses the receipt. A newer `submit` works with an older controller.
 
 Komizo does not edit the host firewall. If an application uses a public UDP port, [allow it in the forward path](#allow-the-traffic-through-the-owners-firewall).
 
