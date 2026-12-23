@@ -3669,8 +3669,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     let store = Store::new(scope.root.clone())?;
     let frozen = {
         trace.stage = "instance-lease";
-        let Some(_lease) =
-            controller::maintenance_lease(&store, &scope.application, &scope.instance)?
+        let Some(_lease) = controller::service_lease(&store, &scope.application, &scope.instance)?
         else {
             return trace.skip("instance-lease-busy");
         };
@@ -3690,8 +3689,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     // discard immediately instead of starting a long stale health command.
     {
         trace.stage = "recheck-after-probe-lock";
-        let Some(_lease) =
-            controller::maintenance_lease(&store, &scope.application, &scope.instance)?
+        let Some(_lease) = controller::service_lease(&store, &scope.application, &scope.instance)?
         else {
             return trace.skip("instance-lease-busy-after-probe-lock");
         };
@@ -3893,8 +3891,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     let restart = matches!(observed, Ok(Some(false)));
     let stopped = {
         trace.stage = "commit-lease";
-        let Some(_lease) =
-            controller::maintenance_lease(&store, &scope.application, &scope.instance)?
+        let Some(_lease) = controller::service_lease(&store, &scope.application, &scope.instance)?
         else {
             return trace.skip("instance-lease-busy-before-commit");
         };
@@ -4013,8 +4010,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     observation::guard(&scope.application, &scope.instance, &scope.service)?;
     let after_start_binding = {
         trace.stage = "restart-lease";
-        let Some(_lease) =
-            controller::maintenance_lease(&store, &scope.application, &scope.instance)?
+        let Some(_lease) = controller::service_lease(&store, &scope.application, &scope.instance)?
         else {
             return trace.skip("instance-lease-busy-before-restart");
         };
@@ -4143,7 +4139,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     // No operational metadata or source acceptance is inferred from this old
     // observation if admission changed the instance while readiness ran.
     trace.stage = "restart-final-check";
-    let Some(_lease) = controller::maintenance_lease(&store, &scope.application, &scope.instance)?
+    let Some(_lease) = controller::service_lease(&store, &scope.application, &scope.instance)?
     else {
         return trace.skip("instance-lease-busy-after-restart");
     };
