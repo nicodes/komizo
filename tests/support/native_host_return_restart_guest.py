@@ -61,6 +61,9 @@ CASES = {
     # The new release can be healthy.
     **both('plain-before-proxy', '17', PLAIN, 'all services run, before the proxy refresh', READY, plain, 'proxy-refresh'),
     **both('pg-before-proxy', '17', DATABASE, 'all services run, before the proxy refresh', READY, database, 'proxy-refresh'),
+    # The first change of the proxy takes the old route away. The second one brings the new route.
+    **one('pg-proxy-file', '17', DATABASE, 'the proxy has not loaded the file with the new route; the controller stops', READY,
+        database, 'proxy-installed stop 1'),
     **both('pg-ready', '17', DATABASE, 'all checks passed, before the last record', READY, database, 'ready-record'),
     **one('static-ready', '17', STATIC, 'all checks passed; the controller stops', READY, static, 'ready-record stop'),
     **both('pg-never-ready', '17', DATABASE, 'the public check never passes; equal data contracts', RETURNED,

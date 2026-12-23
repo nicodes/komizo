@@ -525,27 +525,111 @@ fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<
         )?);
     }
     body.push_str(&render::catchall());
-    let path = Path::new(system::PROXY_CONFIG);
-    if store::read_protected(path, 1 << 20)? == body.as_bytes() {
-        return Ok(());
+    publish(&Host { store, deadline }, body.as_bytes())
+}
+
+/// What a new configuration changes on the host.
+trait Publication {
+    fn current(&self) -> Result<Vec<u8>>;
+    /// The digest of the configuration that the running proxy accepted.
+    fn loaded(&self) -> Result<Option<String>>;
+    fn record(&self, digest: Option<&str>) -> Result<()>;
+    fn validate(&self, body: &[u8]) -> Result<()>;
+    fn install(&self, body: &[u8], rollback: bool) -> Result<()>;
+    fn reload(&self) -> Result<()>;
+}
+
+/// Install and load a configuration. Equal bytes in the file do not prove that
+/// the proxy runs them: a stop between the two steps leaves the old routes in
+/// use. So the record of the loaded configuration goes away before the first
+/// step and comes back after the last one. Without it, the proxy loads again.
+fn publish(host: &impl Publication, body: &[u8]) -> Result<()> {
+    let wanted = document_digest(body);
+    let previous = host.current()?;
+    if previous == body {
+        if host.loaded()?.as_ref() == Some(&wanted) {
+            return Ok(());
+        }
+        host.reload()?;
+        return host.record(Some(&wanted));
     }
-    let staged = store.root.join("proxy-staged.caddy");
-    store::atomic(&staged, body.as_bytes(), 0o600)?;
-    system::caddy_validate(&staged, deadline)?;
-    let previous = store::read_protected(path, 1 << 20)?;
-    system::install(store, path, "platform", "proxy", body.as_bytes(), deadline)?;
-    if let Err(error) = system::caddy_reload(deadline) {
-        system::install(
-            store,
-            path,
-            "platform",
-            "proxy",
-            &previous,
-            Instant::now() + Duration::from_secs(5),
-        )?;
+    host.validate(body)?;
+    host.record(None)?;
+    host.install(body, false)?;
+    if let Err(error) = host.reload() {
+        host.install(&previous, true)?;
         return Err(error);
     }
-    Ok(())
+    host.record(Some(&wanted))
+}
+
+struct Host<'a> {
+    store: &'a Store,
+    deadline: Instant,
+}
+
+impl Host<'_> {
+    fn record_path(&self) -> PathBuf {
+        self.store.root.join("proxy-loaded.json")
+    }
+}
+
+impl Publication for Host<'_> {
+    fn current(&self) -> Result<Vec<u8>> {
+        store::read_protected(Path::new(system::PROXY_CONFIG), 1 << 20)
+    }
+    fn loaded(&self) -> Result<Option<String>> {
+        let path = self.record_path();
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let value = crate::strict::value(&store::read_protected(&path, 4096)?, 4096)?;
+        Ok(value["sha256"].as_str().map(str::to_owned))
+    }
+    fn record(&self, digest: Option<&str>) -> Result<()> {
+        let path = self.record_path();
+        match digest {
+            Some(digest) => store::atomic(
+                &path,
+                &canonical(
+                    &serde_json::json!({"kind":"komizo.proxy-loaded","version":1,"sha256":digest}),
+                )?,
+                0o600,
+            ),
+            None if path.try_exists()? => {
+                fs::remove_file(&path)?;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+    fn validate(&self, body: &[u8]) -> Result<()> {
+        let staged = self.store.root.join("proxy-staged.caddy");
+        store::atomic(&staged, body, 0o600)?;
+        system::caddy_validate(&staged, self.deadline)
+    }
+    fn install(&self, body: &[u8], rollback: bool) -> Result<()> {
+        let deadline = if rollback {
+            Instant::now() + Duration::from_secs(5)
+        } else {
+            self.deadline
+        };
+        system::install(
+            self.store,
+            Path::new(system::PROXY_CONFIG),
+            "platform",
+            "proxy",
+            body,
+            deadline,
+        )?;
+        if rollback {
+            return Ok(());
+        }
+        super::fault::point("proxy-installed")
+    }
+    fn reload(&self) -> Result<()> {
+        system::caddy_reload(self.deadline)
+    }
 }
 
 pub fn tree(path: &Path) -> Result<String> {
@@ -854,5 +938,114 @@ mod observation_tests {
                 "{ip}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// A proxy with its file, its loaded configuration and one failing step.
+    #[derive(Default)]
+    struct Fake {
+        file: RefCell<Vec<u8>>,
+        running: RefCell<Vec<u8>>,
+        loaded: RefCell<Option<String>>,
+        reloads: Cell<u32>,
+        fail: Cell<Option<&'static str>>,
+    }
+    impl Fake {
+        fn step(&self, name: &'static str) -> Result<()> {
+            ensure!(self.fail.get() != Some(name), "{name} failed");
+            Ok(())
+        }
+    }
+    impl Publication for Fake {
+        fn current(&self) -> Result<Vec<u8>> {
+            Ok(self.file.borrow().clone())
+        }
+        fn loaded(&self) -> Result<Option<String>> {
+            Ok(self.loaded.borrow().clone())
+        }
+        fn record(&self, digest: Option<&str>) -> Result<()> {
+            if digest.is_some() {
+                self.step("record")?;
+            }
+            *self.loaded.borrow_mut() = digest.map(str::to_owned);
+            Ok(())
+        }
+        fn validate(&self, _: &[u8]) -> Result<()> {
+            self.step("validate")
+        }
+        fn install(&self, body: &[u8], rollback: bool) -> Result<()> {
+            // A stop of the controller takes the rollback away too.
+            ensure!(
+                !(rollback && self.fail.get() == Some("stop before reload")),
+                "stopped"
+            );
+            *self.file.borrow_mut() = body.to_vec();
+            Ok(())
+        }
+        fn reload(&self) -> Result<()> {
+            self.step("reload")?;
+            self.step("stop before reload")?;
+            self.reloads.set(self.reloads.get() + 1);
+            *self.running.borrow_mut() = self.file.borrow().clone();
+            Ok(())
+        }
+    }
+
+    fn proxy() -> Fake {
+        let proxy = Fake::default();
+        publish(&proxy, b"old").unwrap();
+        proxy
+    }
+
+    #[test]
+    fn an_equal_configuration_is_loaded_one_time() {
+        let proxy = proxy();
+        publish(&proxy, b"old").unwrap();
+        assert_eq!(proxy.reloads.get(), 1);
+    }
+
+    #[test]
+    fn a_stop_between_the_file_and_the_reload_is_repaired() {
+        let proxy = proxy();
+        proxy.fail.set(Some("stop before reload"));
+        assert!(publish(&proxy, b"new").is_err());
+        assert_eq!(*proxy.file.borrow(), b"new");
+        assert_eq!(*proxy.running.borrow(), b"old");
+        proxy.fail.set(None);
+        publish(&proxy, b"new").unwrap();
+        assert_eq!(*proxy.running.borrow(), b"new");
+        assert_eq!(proxy.reloads.get(), 2);
+        publish(&proxy, b"new").unwrap();
+        assert_eq!(proxy.reloads.get(), 2);
+    }
+
+    #[test]
+    fn an_uncertain_reload_is_repeated() {
+        let proxy = proxy();
+        proxy.fail.set(Some("reload"));
+        assert!(publish(&proxy, b"new").is_err());
+        assert_eq!(*proxy.file.borrow(), b"old");
+        // The proxy may have accepted the new routes before the error.
+        *proxy.running.borrow_mut() = b"new".to_vec();
+        assert!(publish(&proxy, b"old").is_err());
+        proxy.fail.set(None);
+        publish(&proxy, b"old").unwrap();
+        assert_eq!(*proxy.running.borrow(), b"old");
+    }
+
+    #[test]
+    fn a_refused_configuration_changes_nothing() {
+        let proxy = proxy();
+        proxy.fail.set(Some("validate"));
+        assert!(publish(&proxy, b"new").is_err());
+        assert_eq!(*proxy.file.borrow(), b"old");
+        proxy.fail.set(None);
+        publish(&proxy, b"old").unwrap();
+        assert_eq!(proxy.reloads.get(), 1);
     }
 }
