@@ -30,6 +30,7 @@ pub struct Native;
 
 #[path = "service_maintenance.rs"]
 mod service_maintenance;
+pub(super) use service_maintenance::beside_operation;
 
 #[path = "backup_settlement.rs"]
 mod backup_settlement;
@@ -3922,6 +3923,9 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
         return Ok(());
     }
     let restart = matches!(observed, Ok(Some(false)));
+    if restart || observed.is_err() {
+        service_maintenance::end_turn();
+    }
     let stopped = {
         trace.stage = "commit-lease";
         let Some(_lease) = controller::service_lease(&store, &scope.application, &scope.instance)?

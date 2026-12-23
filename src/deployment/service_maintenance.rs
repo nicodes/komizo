@@ -1,9 +1,10 @@
 //! A bounded queue for exact service observations, separate from admitted effects.
 use anyhow::{Result, anyhow};
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, mpsc},
+    sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
@@ -56,6 +57,86 @@ pub(super) struct Scope {
 
 type Work = Arc<dyn Fn(&Scope) + Send + Sync>;
 
+/// How many observations run at the same time.
+const WORKERS: usize = 4;
+/// The same while an operation runs. The programs of an operation, such as a
+/// backup, share one small resource group with the controller. Four more Podman
+/// processes next to them can fill its memory. Then the kernel reads the same
+/// program pages from the disk again and again, and nothing in the group makes
+/// progress until its commands reach their time limits.
+const WORKERS_BESIDE_OPERATION: usize = 1;
+
+/// The turns of the observations. A worker takes one before its pass takes any
+/// lock or starts a clock, so waiting is never a failed reading.
+#[derive(Default)]
+struct Turns {
+    state: Mutex<TurnState>,
+    changed: Condvar,
+}
+#[derive(Default)]
+struct TurnState {
+    observing: usize,
+    operations: usize,
+}
+impl Turns {
+    fn change(&self, change: impl FnOnce(&mut TurnState)) {
+        change(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+        self.changed.notify_all();
+    }
+    fn take(self: &Arc<Self>) -> Turn {
+        let mut state = self
+            .changed
+            .wait_while(
+                self.state.lock().unwrap_or_else(|e| e.into_inner()),
+                |state| {
+                    let limit = if state.operations == 0 {
+                        WORKERS
+                    } else {
+                        WORKERS_BESIDE_OPERATION
+                    };
+                    state.observing >= limit
+                },
+            )
+            .unwrap_or_else(|e| e.into_inner());
+        state.observing += 1;
+        Turn(self.clone())
+    }
+    fn operation(self: &Arc<Self>) -> Beside {
+        self.change(|state| state.operations += 1);
+        Beside(self.clone())
+    }
+}
+struct Turn(Arc<Turns>);
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.0.change(|state| state.observing -= 1);
+    }
+}
+/// An operation runs until this is dropped.
+pub(in super::super) struct Beside(Arc<Turns>);
+impl Drop for Beside {
+    fn drop(&mut self) {
+        self.0.change(|state| state.operations -= 1);
+    }
+}
+
+fn turns() -> &'static Arc<Turns> {
+    static TURNS: OnceLock<Arc<Turns>> = OnceLock::new();
+    TURNS.get_or_init(Arc::default)
+}
+thread_local! {
+    static TURN: RefCell<Option<Turn>> = const { RefCell::new(None) };
+}
+/// Observe the services one after another while the caller runs an operation.
+pub(in super::super) fn beside_operation() -> Beside {
+    turns().operation()
+}
+/// The pass of this worker found something to repair. A repair can take long,
+/// for example a graceful stop, and it must not hold up the other services.
+pub(super) fn end_turn() {
+    TURN.take();
+}
+
 /// A dedupe slot; `started` is set when a worker actually takes the scope.
 struct Slot {
     started: Option<Instant>,
@@ -80,11 +161,12 @@ impl Drop for Pending {
 }
 
 impl Scheduler {
-    fn new(work: Work) -> Result<Self> {
+    fn new(work: Work, turns: &Arc<Turns>) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(64);
         let receiver = Arc::new(Mutex::new(receiver));
         let pending = Arc::new(Mutex::new(BTreeMap::new()));
-        for _ in 0..4 {
+        for _ in 0..WORKERS {
+            let turns = turns.clone();
             let receiver = receiver.clone();
             let pending = pending.clone();
             let work = work.clone();
@@ -100,6 +182,7 @@ impl Scheduler {
                             scope,
                             pending: pending.clone(),
                         };
+                        TURN.set(Some(turns.take()));
                         if let Some(slot) = pending
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -112,6 +195,7 @@ impl Scheduler {
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             work(&_pending.scope)
                         }));
+                        end_turn();
                     }
                 })?;
         }
@@ -160,9 +244,12 @@ pub(super) fn in_flight(scope: &Scope) -> Option<Duration> {
 pub(super) fn enqueue(scope: Scope) -> Result<bool> {
     let mut scheduler = scheduler().lock().unwrap_or_else(|e| e.into_inner());
     if scheduler.is_none() {
-        *scheduler = Some(Scheduler::new(Arc::new(|scope| {
-            let _ = super::maintain_service(scope);
-        }))?);
+        *scheduler = Some(Scheduler::new(
+            Arc::new(|scope| {
+                let _ = super::maintain_service(scope);
+            }),
+            turns(),
+        )?);
     }
     scheduler.as_ref().unwrap().enqueue(scope)
 }
@@ -533,6 +620,15 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    /// Opens a gate, also if its test fails.
+    struct Release(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+
     fn scope(number: usize) -> Scope {
         Scope {
             root: "/synthetic".into(),
@@ -557,13 +653,6 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        struct Release(Arc<(Mutex<bool>, Condvar)>);
-        impl Drop for Release {
-            fn drop(&mut self) {
-                *self.0.0.lock().unwrap() = true;
-                self.0.1.notify_all();
-            }
-        }
         let release = Release(gate.clone());
         let work = {
             let active = active.clone();
@@ -583,7 +672,7 @@ mod tests {
                 }
             }) as Work
         };
-        let scheduler = Scheduler::new(work).unwrap();
+        let scheduler = Scheduler::new(work, &Arc::default()).unwrap();
         for n in 0..4 {
             assert!(scheduler.enqueue(scope(n)).unwrap());
         }
@@ -599,6 +688,70 @@ mod tests {
         assert_eq!(maximum.load(Ordering::SeqCst), 4);
         assert!(scheduler.enqueue(scope(0)).unwrap());
         until(|| scheduler.pending.lock().unwrap().is_empty());
+    }
+
+    /// Beside an operation the services are observed one after another. A pass
+    /// that repairs its service gives its turn back first, so a long graceful
+    /// stop holds up no other service.
+    #[test]
+    fn observations_run_one_at_a_time_beside_an_operation() {
+        let turns: Arc<Turns> = Arc::default();
+        let observing = Arc::new(AtomicUsize::new(0));
+        let maximum = Arc::new(AtomicUsize::new(0));
+        let repairing = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Release(gate.clone());
+        let work = {
+            let (observing, maximum, repairing, gate) = (
+                observing.clone(),
+                maximum.clone(),
+                repairing.clone(),
+                gate.clone(),
+            );
+            Arc::new(move |scope: &Scope| {
+                maximum.fetch_max(
+                    observing.fetch_add(1, Ordering::SeqCst) + 1,
+                    Ordering::SeqCst,
+                );
+                std::thread::sleep(Duration::from_millis(20));
+                observing.fetch_sub(1, Ordering::SeqCst);
+                if scope.service == "service-0" {
+                    end_turn();
+                    repairing.fetch_add(1, Ordering::SeqCst);
+                    let mut open = gate.0.lock().unwrap();
+                    while !*open {
+                        open = gate.1.wait(open).unwrap();
+                    }
+                }
+            }) as Work
+        };
+        let scheduler = Scheduler::new(work, &turns).unwrap();
+        let left = |scheduler: &Scheduler| scheduler.pending.lock().unwrap().len();
+        let first = turns.operation();
+        let second = turns.operation();
+        for n in 0..12 {
+            assert!(scheduler.enqueue(scope(n)).unwrap());
+        }
+        until(|| left(&scheduler) == 1);
+        assert_eq!(repairing.load(Ordering::SeqCst), 1);
+        assert_eq!(maximum.load(Ordering::SeqCst), 1);
+        // One of two operations ended.
+        drop(first);
+        for n in 1..7 {
+            assert!(scheduler.enqueue(scope(n)).unwrap());
+        }
+        until(|| left(&scheduler) == 1);
+        assert_eq!(maximum.load(Ordering::SeqCst), 1);
+        // Without an operation all workers observe at the same time.
+        drop(second);
+        drop(release);
+        until(|| left(&scheduler) == 0);
+        for n in 1..41 {
+            assert!(scheduler.enqueue(scope(n)).unwrap());
+        }
+        until(|| left(&scheduler) == 0);
+        assert_eq!(maximum.load(Ordering::SeqCst), WORKERS);
+        assert_eq!(turns.state.lock().unwrap().observing, 0);
     }
 
     #[test]
@@ -954,7 +1107,7 @@ mod tests {
                 }
             }) as Work
         };
-        let scheduler = Scheduler::new(work).unwrap();
+        let scheduler = Scheduler::new(work, &Arc::default()).unwrap();
         let running = scope(9);
         assert_eq!(in_flight_in(&scheduler, &running), None);
         assert!(scheduler.enqueue(running.clone()).unwrap());

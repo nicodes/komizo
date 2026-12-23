@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import time
 
 DIGEST = re.compile(r'sha256:[a-f0-9]{64}\Z')
 IDENTITY = re.compile(r'[a-f0-9]{64}\Z')
@@ -15,6 +16,9 @@ PROVIDERS = {'cookbook_revision', 'tools_revision', 'core_revision'}
 FIELDS = {'kind', 'version', 'application', 'instance', 'service', 'release_digest',
     'container_id', 'container_name', 'image_ref', 'image_config_digest', 'volumes', 'deployment'}
 MAX_DOCUMENT = 4 << 20
+# A little longer than the 20 seconds of `komizo-box resource` itself, so that
+# its own error arrives.
+QUERY_SECONDS = 30
 
 
 def unique_object(pairs):
@@ -106,19 +110,52 @@ def validate(value, application, service):
     return value
 
 
+def explained(raw):
+    """The end of an error output, on one line. The host redacts it again."""
+    text = ' '.join(''.join(c if c.isprintable() else ' ' for c in raw.decode('utf-8', 'replace')).split())
+    return ': ' + text[-600:] if text else ''
+
+
+def remaining():
+    """The seconds until the running operation ends, at most the time for two tries."""
+    deadline = os.environ.get('KOMIZO_DEADLINE_UNIX')
+    return min(2 * QUERY_SECONDS, int(deadline) - int(time.time())) if deadline else 2 * QUERY_SECONDS
+
+
 def query(application, service):
     if (not isinstance(application, str) or not NAME.fullmatch(application)
             or not isinstance(service, str) or not NAME.fullmatch(service)):
         raise ValueError('installed resource selector is invalid')
+    # The query only reads. A busy host can refuse it once, for example when
+    # its Podman commands reach their time limit, so it gets a second try.
+    try:
+        return query_once(application, service)
+    except ValueError as error:
+        if remaining() < QUERY_SECONDS:
+            raise
+        first = str(error)
+    time.sleep(2)
+    try:
+        return query_once(application, service)
+    except ValueError as error:
+        raise ValueError(str(error) + '; first try: ' + first) from None
+
+
+def query_once(application, service):
+    seconds = max(1, min(QUERY_SECONDS, remaining()))
     try:
         result = subprocess.run(['/usr/local/bin/komizo-box', 'resource', '--application', application,
             '--instance', 'production', '--service', service], env=environment(),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=seconds)
         if result.returncode or not 0 < len(result.stdout) <= MAX_DOCUMENT:
-            raise ValueError('protected installed resource query refused')
+            raise ValueError('protected installed resource query refused with exit code '
+                + str(result.returncode) + explained(result.stderr))
         value = json.loads(result.stdout, object_pairs_hook=unique_object,
             parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite installed resource is refused')))
-    except (OSError, subprocess.TimeoutExpired, UnicodeError, json.JSONDecodeError):
+    except subprocess.TimeoutExpired:
+        raise ValueError('protected installed resource query had no answer after '
+            + str(seconds) + ' seconds') from None
+    except (OSError, UnicodeError, json.JSONDecodeError):
         raise ValueError('protected installed resource query failed') from None
     return validate(value, application, service)
 
