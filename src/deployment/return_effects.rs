@@ -613,23 +613,14 @@ impl Host<'_> {
         document: &ReleaseDocument,
         wanted: bool,
     ) -> Result<()> {
-        for name in document.release.workload.services.keys() {
-            if !installed.resources.containers.contains_key(name) {
-                // Without a creation intent: a recovery would compare it with
-                // the failed release.
-                install_unit(
-                    self.store,
-                    installed,
-                    document,
-                    name,
-                    wanted,
-                    &self.system,
-                    self.id(),
-                    false,
-                )?;
-            }
-        }
-        Ok(())
+        install_missing(
+            self.store,
+            installed,
+            document,
+            wanted,
+            &self.system,
+            self.id(),
+        )
     }
 
     /// Start the previous release as a start does, and never one of its jobs.

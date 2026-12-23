@@ -386,8 +386,16 @@ def when(app, phases, effect):
     return stop
 
 
-def hide_caddy():
-    CADDY.rename(CADDY.with_suffix('.away'))
+def hide_caddy(app):
+    """After the start of the new service, so that only the refresh and the return miss it."""
+    before = set(containers(app))
+    def effect():
+        for _ in range(600):
+            if set(running(app)) - before:
+                CADDY.rename(CADDY.with_suffix('.away'))
+                return
+            time.sleep(.05)
+    return effect
 
 
 def show_caddy():
@@ -573,7 +581,7 @@ class Watch:
             value['production']['memory_bytes'] = value['production']['memory_swap_bytes'] = 64 * MiB
             write(path, value)
         elif self.kind == 'caddy':
-            self.stop = when(self.app, {'jobs'}, hide_caddy)
+            self.stop = when(self.app, {'jobs'}, hide_caddy(self.app))
         elif self.kind == 'disk':
             self.stop = when_job(self.app, fill_disk)
         elif self.kind == 'rotate':
@@ -845,7 +853,10 @@ def killed(app, instance='production'):
 
 
 def owner(app, value):
-    """The way that an owner has today: stop, recover, and start a correct release."""
+    """The way that an owner has today: stop, recover, and start a correct release.
+
+    After a failed return the record names the old release, and a start brings it back too.
+    """
     steps = []
     def step(name, result):
         steps.append({'step': name, 'phase': result.get('phase'), 'ok': result.get('ok')})
@@ -865,6 +876,14 @@ def owner(app, value):
         mended(app, operation)
     else:
         step('recover', result)
+    # The old release cannot sign in any more after `pg-rotated-login`.
+    if ((value['return'] or {}).get('reason') == 'return_failed' and 'login' not in value['how']
+            and installed(app)['operation_id'] != operation):
+        old = value['before']['installed']['release_digest']
+        step('start of the old release', action(app, 'start', timeout_seconds=240))
+        answers(app, old)
+        if app == DATABASE:
+            backup()
     result = step('deploy', deploy(GOOD[app](label('good'))))
     if result['phase'] == 'prepared_stopped':
         step('start', action(app, 'start', result['release_digest'], timeout_seconds=240))

@@ -2613,6 +2613,35 @@ fn install_unit(
     Ok(())
 }
 
+/// Write the units that an installed release lacks. A return that failed after
+/// it wrote the record of the previous release leaves such an instance.
+fn install_missing(
+    store: &Store,
+    installed: &mut Installed,
+    document: &ReleaseDocument,
+    wanted: bool,
+    system: &System,
+    operation_id: &str,
+) -> Result<()> {
+    for name in document.release.workload.services.keys() {
+        if !installed.resources.containers.contains_key(name) {
+            // Without a creation intent: a recovery would compare it with the
+            // release of the operation, and that can be another one.
+            install_unit(
+                store,
+                installed,
+                document,
+                name,
+                wanted,
+                system,
+                operation_id,
+                false,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn service_group(
     installed: &Installed,
     name: &str,
@@ -5316,6 +5345,14 @@ impl Native {
                         system::instance_allocation(store, &system, policy, instance)?;
                         installed.desired_running = true;
                         store.save_installed(&installed)?;
+                        install_missing(
+                            store,
+                            &mut installed,
+                            &old_document,
+                            true,
+                            &system,
+                            &job.operation_id,
+                        )?;
                         wanted(store, &mut installed, true, &system, &job.operation_id)?;
                         for name in order(&old_document)? {
                             if policy
@@ -5404,6 +5441,23 @@ impl Native {
                     udp::preflight(&document.release, job.deadline)?;
                     proxy::check_routes(&document.release)?;
                     data::require(store, &installed, &document, &engine)?;
+                    let missing = document
+                        .release
+                        .workload
+                        .services
+                        .keys()
+                        .filter(|name| !installed.resources.containers.contains_key(*name))
+                        .collect::<Vec<_>>();
+                    if !missing.is_empty() {
+                        // A start runs no job, so a release that never ran
+                        // completely must be deployed again.
+                        for name in document.release.workload.jobs.keys() {
+                            ensure!(
+                                jobs::completed(store, &document, name, &installed)?,
+                                "a job of the installed release never completed"
+                            );
+                        }
+                    }
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
                     capacity::reserve(store, &capacity, policy, &document, job, true)?;
                     advance(store, operation, "jobs")?;
@@ -5421,6 +5475,16 @@ impl Native {
                     installed.desired_running = true;
                     installed.operation_id = job.operation_id.clone();
                     store.save_installed(&installed)?;
+                    if !missing.is_empty() {
+                        install_missing(
+                            store,
+                            &mut installed,
+                            &document,
+                            true,
+                            &system,
+                            &job.operation_id,
+                        )?;
+                    }
                     wanted(store, &mut installed, true, &system, &job.operation_id)?;
                     for name in order(&document)? {
                         if document.release.workload.services.contains_key(&name) {
