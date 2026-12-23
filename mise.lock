@@ -231,62 +231,62 @@ url_api = "https://api.github.com/repos/cli/cli/releases/assets/312497368"
 provenance = "github-attestations"
 
 [[tools."github:nicodes/akros"]]
-version = "0.10.0"
+version = "0.10.1"
 backend = "github:nicodes/akros"
-specifiers = ["0.10.0"]
+specifiers = ["0.10.1"]
 
 [tools."github:nicodes/akros"."platforms.linux-arm64"]
-checksum = "sha256:fec0d447af13c064ac8ad09c2787499cb5be3e381514705b80f4d07010e1615c"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-aarch64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713065"
+checksum = "sha256:7929910ebedda6ff9790c39fb1bf2ced6b20442feba31572d46e26b5227eabc2"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-aarch64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352357"
 provenance = "github-attestations"
 
 [tools."github:nicodes/akros"."platforms.linux-arm64-musl"]
-checksum = "sha256:fec0d447af13c064ac8ad09c2787499cb5be3e381514705b80f4d07010e1615c"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-aarch64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713065"
+checksum = "sha256:7929910ebedda6ff9790c39fb1bf2ced6b20442feba31572d46e26b5227eabc2"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-aarch64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352357"
 provenance = "github-attestations"
 
 [tools."github:nicodes/akros"."platforms.linux-x64"]
-checksum = "sha256:7e34471658f2e6bda6945fd5bd4e85077d38de6e7dd91d0611bf84b549b2f50d"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-x86_64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713189"
+checksum = "sha256:a21099edaf5d4c3366e643ab1d9b9f26f9fdb0e1abead423e94ea17e0be4514d"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352475"
 provenance = "github-attestations"
 
 [tools."github:nicodes/akros"."platforms.linux-x64-baseline"]
-checksum = "sha256:7e34471658f2e6bda6945fd5bd4e85077d38de6e7dd91d0611bf84b549b2f50d"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-x86_64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713189"
+checksum = "sha256:a21099edaf5d4c3366e643ab1d9b9f26f9fdb0e1abead423e94ea17e0be4514d"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352475"
 provenance = "github-attestations"
 
 [tools."github:nicodes/akros"."platforms.linux-x64-musl"]
-checksum = "sha256:7e34471658f2e6bda6945fd5bd4e85077d38de6e7dd91d0611bf84b549b2f50d"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-x86_64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713189"
+checksum = "sha256:a21099edaf5d4c3366e643ab1d9b9f26f9fdb0e1abead423e94ea17e0be4514d"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352475"
 provenance = "github-attestations"
 
 [tools."github:nicodes/akros"."platforms.linux-x64-musl-baseline"]
-checksum = "sha256:7e34471658f2e6bda6945fd5bd4e85077d38de6e7dd91d0611bf84b549b2f50d"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-x86_64-unknown-linux-musl.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713189"
+checksum = "sha256:a21099edaf5d4c3366e643ab1d9b9f26f9fdb0e1abead423e94ea17e0be4514d"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-x86_64-unknown-linux-musl.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352475"
 provenance = "github-attestations"
 
 [tools."github:nicodes/akros"."platforms.macos-arm64"]
-checksum = "sha256:7a4f98be66b5422c112b73ee9231bdd66be75af85dc1f3af5c7a3a47b2ad3b00"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-aarch64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713062"
+checksum = "sha256:beae0d1ac879cfaad2d671c16bb01005feb5bb0cc88cbe8167f308a651207397"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-aarch64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352363"
 provenance = "github-attestations"
 
 [tools."github:nicodes/akros"."platforms.macos-x64"]
-checksum = "sha256:be8c1ab0a1369a1a17d8289c447955644fc5e1d644586d74696ff935c7190c9b"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-x86_64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713057"
+checksum = "sha256:1021a2001e389234583d151aebbd96430c8ac3951901d9a2942c41ad9b888e39"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352360"
 provenance = "github-attestations"
 
 [tools."github:nicodes/akros"."platforms.macos-x64-baseline"]
-checksum = "sha256:be8c1ab0a1369a1a17d8289c447955644fc5e1d644586d74696ff935c7190c9b"
-url = "https://github.com/nicodes/akros/releases/download/v0.10.0/akros-v0.10.0-x86_64-apple-darwin.tar.gz"
-url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/927713057"
+checksum = "sha256:1021a2001e389234583d151aebbd96430c8ac3951901d9a2942c41ad9b888e39"
+url = "https://github.com/nicodes/akros/releases/download/v0.10.1/akros-v0.10.1-x86_64-apple-darwin.tar.gz"
+url_api = "https://api.github.com/repos/nicodes/akros/releases/assets/928352360"
 provenance = "github-attestations"
 
 [[tools.gitleaks]]
