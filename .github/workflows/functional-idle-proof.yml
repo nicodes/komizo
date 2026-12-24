@@ -1,0 +1,75 @@
+name: Functional idle guest proof
+on:
+  push:
+    branches: [proof/functional-idle-capacity]
+
+permissions:
+  contents: read
+
+env:
+  MISE_LOCKED: 'true'
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the exact candidate
+        run: |
+          candidate=9b11f29b60ce3f03bf9ec6ce653c56271cb07e7e
+          git checkout --detach "$candidate"
+          test "$(git rev-parse 'HEAD^{tree}')" = 42a22b8b059cdb99b65e399b29f4e7ae4fe09d51
+          git diff --quiet HEAD --
+          echo "NATIVE_HOST_SOURCE=$candidate" >> "$GITHUB_ENV"
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Build Core and fetch the pinned proxy
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          mise exec -- rustup target add x86_64-unknown-linux-musl
+          mise exec -- cargo build --locked --release -j 4 --bin komizo-box --target x86_64-unknown-linux-musl
+          mise exec -- python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
+      - name: Run the full functional guest profile
+        run: |
+          mise exec -- python3 -I -B tests/support/native_host_vm.py \
+            --profile functional \
+            --binary .artifacts/rust-target/x86_64-unknown-linux-musl/release/komizo-box \
+            --proxy-binary .artifacts/native-proxy/caddy_Linux_x86_64 \
+            --proxy-receipt .artifacts/native-proxy/caddy_Linux_x86_64.json
+          python3 -I - <<'PY'
+          import json
+          from pathlib import Path
+
+          output = Path('.artifacts/native-host')
+          report = json.loads((output / 'report.json').read_text())
+          cleanup = json.loads((output / 'cleanup.json').read_text())
+          names = [
+              'failed_job_no_replay',
+              'unsafe_archive',
+              'idle_controller_cpu_budget',
+              'registry_offline_reboot',
+              'uncertain_job_reboot_no_replay',
+              'interrupted_backup_repaired_after_reboot',
+              'postgresql_offline_owner_restart',
+          ]
+          checks = {name: report['checks'][name] for name in names}
+          if report['profile'] != 'functional' or set(checks.values()) != {'passed'}:
+              raise SystemExit('the full functional guest did not pass its idle and reboot checks')
+          if not cleanup['owned_guest_removed'] or not cleanup['private_storage_removed']:
+              raise SystemExit('the guest or its private storage was left behind')
+          evidence = {'source': report['source'], 'checks': checks,
+                      'idle_controller': report['idle_controller'], 'cleanup': cleanup}
+          text = json.dumps(evidence, indent=2) + '\n'
+          print(text, end='')
+          (output / 'functional-idle-proof.json').write_text(text)
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: functional-idle-proof
+          path: .artifacts/native-host/functional-idle-proof.json
+          if-no-files-found: error
+          retention-days: 7
