@@ -70,6 +70,12 @@ def provision(guest, directory, baseline, sources, args, submit, bundle, recipie
     installed = guest.command('sha256sum /root/native-host/capture-pgbox.bundle', capture_output=True).stdout
     if installed.decode().split()[0] != bundle_digest:
         raise ValueError('guest capture bundle differs from the candidate source bundle')
+    guest.command('install -d -m 700 /root/native-host/recovery')
+    for name, body in sources.helpers.items():
+        path = directory / name
+        path.write_bytes(body)
+        guest.copy(path, GUEST_ROOT + 'recovery/' + name)
+    guest.command('chmod 400 /root/native-host/recovery/*.py; chmod 500 /root/native-host/recovery')
     profile = directory / 'profile.json'
     profile.write_text(json.dumps({**sources.profile('functional'), 'source_candidate': False}))
     guest.copy(profile, GUEST_ROOT + 'profile.json')
@@ -81,6 +87,15 @@ def provision(guest, directory, baseline, sources, args, submit, bundle, recipie
                   'chmod 700 /root/native-host/capture-pgbox.bundle')
     guest.command('python3 /root/native-host/acceptance.py bootstrap', timeout=300)
     return binary_sha
+
+
+def evidence(guest, revision, binary_sha):
+    report = json.loads(guest.command('cat /root/native-host/report.json', capture_output=True).stdout)
+    return {
+        'source': {'revision': revision, 'binary_sha256': binary_sha},
+        'checks': {name: report['checks'][name] for name in CHECKS if name in report['checks']},
+        'deployment_after_timeout': report.get('deployment_after_timeout'),
+    }
 
 
 def main():
@@ -142,18 +157,23 @@ def main():
             guest.command('python3 -I -B /root/native-host/alpine-boot.py')
             reboot(guest, process)
             binary_sha = provision(guest, directory, baseline, sources, args, submit, bundle, recipient)
-            print('Testing hung backups and Core restart', flush=True)
-            guest.command('python3 -B /root/native-host/backup_deadline_guest_case.py exercise', timeout=600)
-            print('Rebooting during a backup with the fixture registry offline', flush=True)
-            reboot(guest, process)
-            guest.command('python3 -B /root/native-host/backup_deadline_guest_case.py verify-reboot', timeout=180)
-            report = json.loads(guest.command('cat /root/native-host/report.json', capture_output=True).stdout)
-            checks = {name: report['checks'][name] for name in CHECKS}
-            if set(checks.values()) != {'passed'}:
-                raise ValueError(checks)
-            evidence = {'source': {'revision': sources.revision, 'binary_sha256': binary_sha},
-                        'checks': checks, 'deployment_after_timeout': report['deployment_after_timeout']}
-            result = json.dumps(evidence, indent=2) + '\n'
+            try:
+                print('Testing hung backups and Core restart', flush=True)
+                guest.command('python3 -B /root/native-host/backup_deadline_guest_case.py exercise', timeout=600)
+                print('Rebooting during a backup with the fixture registry offline', flush=True)
+                reboot(guest, process)
+                guest.command('python3 -B /root/native-host/backup_deadline_guest_case.py verify-reboot', timeout=180)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                try:
+                    partial = evidence(guest, sources.revision, binary_sha)
+                    (args.output / 'backup-deadline-partial.json').write_text(json.dumps(partial, indent=2) + '\n')
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print('Could not preserve partial guest evidence: ' + type(error).__name__, flush=True)
+                raise
+            proof = evidence(guest, sources.revision, binary_sha)
+            if proof['checks'] != dict.fromkeys(CHECKS, 'passed') or not proof['deployment_after_timeout']:
+                raise ValueError(proof)
+            result = json.dumps(proof, indent=2) + '\n'
             print(result, end='')
     (args.output / 'backup-deadline-proof.json').write_text(result)
 
