@@ -870,8 +870,32 @@ fn show(root: &Path, operation_id: &str, with_stderr: bool) -> Result<Value> {
             4096,
         ),
     );
+    let store = Store {
+        root: root.to_owned(),
+    };
+    let mut jobs = Vec::new();
+    let mut repair = None;
+    if let Some(operation) = &operation {
+        let (application, instance) = (&operation.application, &operation.instance);
+        match super::jobs::recorded(&store, application, instance, operation_id) {
+            Ok(recorded) => jobs = recorded,
+            Err(_) => {
+                errors.0.insert("jobs".into(), "unreadable");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        match super::repair::of(&store, operation, deadline) {
+            Ok(needed) => repair = needed,
+            // An operation with a proven end needs no repair.
+            Err(_) if unresolved == Some(false) => {}
+            Err(_) => {
+                errors.0.insert("repair".into(), "unreadable");
+            }
+        }
+    }
     Ok(json!({
         "kind":"komizo.operation-evidence","version":1,"observed_at":controller::now()?,
+        "jobs":jobs,"repair":repair,
         "operation_id":operation_id,"unresolved":unresolved,"operation":operation,
         "admission":admission,"failure":failure,
         "tasks":tasks,"retention":retention,"reconciliation":reconciliation,
@@ -1291,7 +1315,7 @@ bad"#
             self.write(
                 &operation_id,
                 "admission.json",
-                &json!({"kind":"komizo.admission","action":action,"evidence":{"admitted_at":at}}),
+                &json!({"kind":"komizo.admission","version":1,"operation_id":operation_id,"action":action,"evidence":{"admitted_at":at}}),
             );
             operation_id
         }

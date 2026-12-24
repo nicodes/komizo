@@ -33,7 +33,8 @@ capabilities=json.loads(Path('capabilities.json').read_bytes())
 assert capabilities['kind']=='komizo.capabilities' and capabilities['version']==1
 assert capabilities['host']=={'os':'alpine','version':'3.24','engine':'podman','rootful':True}
 assert capabilities['commands']=={'status':'read','inspect':'read','logs':'read','request':'typed',
- 'start':'effect','stop':'effect','restart':'effect','backup':'effect'}
+ 'operation':'read','operations':'read',
+ 'start':'effect','stop':'effect','restart':'effect','backup':'effect','recover':'effect'}
 assert re.fullmatch(r'komizo [A-Za-z0-9.+_-]{1,128}\n',Path('version.txt').read_text())
 assert 'komizo' in Path('help.txt').read_text() and Path('refused.json').read_bytes()==b''
 assert not any(p.name.startswith('.komizo') or p.name in ('mise.toml','komizo.lock') for p in Path('.').iterdir())

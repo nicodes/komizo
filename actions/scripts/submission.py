@@ -41,6 +41,7 @@ MAX_ERROR_OUTPUT = 64 << 10
 MAX_DIAGNOSTIC = 4 << 10
 IDENTIFIER = re.compile(r'[a-z][a-z0-9_]{0,63}\Z')
 FACT_NAME = re.compile(r'[a-z0-9][a-z0-9_.-]{0,63}\Z')
+EXPLANATIONS = Path(__file__).resolve().parent / 'explanations.json'
 
 
 class Receipt(dict):
@@ -50,6 +51,7 @@ class Receipt(dict):
 
 class HostRefusal(ValueError):
     """The host answered with its refusal frame; the message holds only typed, validated facts."""
+    diagnostic = None
 
 
 def diagnostic(errors):
@@ -96,6 +98,35 @@ def describe(value, phase=False):
     if value['code'] != value['reason']:
         text += ' [code ' + value['code'] + ']'
     return text
+
+
+def explanation(value, operation=None):
+    """Sentences for a person: what the state is, why, and the one command that says what to do.
+
+    `komizo operation show` prints the exact commands for the state of the host at that time."""
+    try:
+        texts = json.loads(EXPLANATIONS.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        texts = {'held': {}, 'failure': {}}
+    facts, lines = value['facts'], []
+    if 'held' in facts:
+        lines.append('The instance is held: it is stopped, and its data is kept.')
+        lines.append('Reason: ' + texts['held'].get(str(facts['held']), str(facts['held'])) + '.')
+        if 'job' in facts:
+            lines.append(f'The job "{facts["job"]}" ' + (f'ended with exit code {facts["job_exit_code"]}.'
+                if 'job_exit_code' in facts else 'started and has no exit code.'))
+    sentence = texts['failure'].get(value['reason'])
+    if sentence and 'job' in facts:
+        lines.append(sentence.replace('{job}', str(facts['job'])))
+    blocked = facts.get('operation_id') if value['reason'] == 'instance_needs_reconciliation' else None
+    if isinstance(blocked, str) and NONCE.fullmatch(blocked):
+        lines.append(f'The operation {blocked} on this instance needs its owner first.')
+        operation = blocked
+    elif 'recover' not in facts:
+        operation = None
+    if operation:
+        lines.append(f'The owner of the host runs this command to see what to do: komizo operation show {operation} --host HOST')
+    return lines
 
 
 def failure(result):
@@ -536,7 +567,9 @@ def submit(config, submitted, *, timeout=1500, execute=exchange):
         status, raw, errors = (0, answer, b'') if isinstance(answer, bytes) else answer
         if status != 0:
             if raw == REFUSAL:
-                raise HostRefusal(refusal(diagnostic(errors), proposed))
+                refused = HostRefusal(refusal(diagnostic(errors), proposed))
+                refused.diagnostic = diagnostic(errors)
+                raise refused
             raise ValueError('submission did not return an authenticated completion')
         result = Receipt(receipt(raw, submitted))
     except HostRefusal:
@@ -589,10 +622,11 @@ def main():
         print(oci_registry.canonical(result).decode())
         if result['kind'] == 'komizo.operation' and not result['ok']:
             if failure(result):
-                print(failure(result) + '.', file=sys.stderr)
+                print('\n'.join([failure(result) + '.', *explanation(result.diagnostic, result['operation_id'])]), file=sys.stderr)
             raise SystemExit(1)
     except HostRefusal as refused:
-        parser.exit(1, str(refused) + '.\n')
+        more = explanation(refused.diagnostic) if refused.diagnostic else []
+        parser.exit(1, '\n'.join([str(refused) + '.', *more]) + '\n')
     except (KeyError, OSError, ValueError, TypeError):
         proposed = proposed_operation(body) if 'body' in locals() and body['action'] in MUTATIONS else None
         detail = ' Proposed operation ' + proposed + ' is not confirmed admitted.' if proposed else ''

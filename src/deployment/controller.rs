@@ -560,6 +560,17 @@ impl Coordinator {
                             operation.transition(phase)?;
                         }
                         worker_store.save_operation(&operation)?;
+                        // What the owner can do now, for the caller. The text of
+                        // the failure does not depend on it.
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        if operation.reconciliation_required
+                            && let Ok(Ok(Some(repair))) =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    super::repair::of(&worker_store, &operation, deadline)
+                                }))
+                        {
+                            diagnostic = diagnostic.map(|line| line.with(repair.facts()));
+                        }
                     }
                     Ok((operation, diagnostic))
                 })();
