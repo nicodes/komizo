@@ -43,6 +43,8 @@ jobs:
           TRIAL_GROUP: reset
           TRIAL_ONLY: pg-start-between-reset,static-stop,static-not-ready
         run: |
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -u):rw" /dev/kvm
           nice -n 10 mise run trial:return
           mv .artifacts/native-return .artifacts/native-return-reset
       - name: Verify both reports and guest cleanup
@@ -76,4 +78,5 @@ jobs:
             .artifacts/native-return*/*.log
             .artifacts/native-return*/*.md
           if-no-files-found: warn
+          include-hidden-files: true
           retention-days: 7
