@@ -566,6 +566,8 @@ pub(crate) struct DnsExpected {
     pub binary: (u64, u64),
     pub network: PathBuf,
     pub cgroup: String,
+    /// How long to wait for the facts of a process that starts or exits.
+    pub changing: Duration,
 }
 
 /// How a live `aardvark-dns` process descends from Komizo's fixed DNS runner
@@ -932,8 +934,12 @@ fn dns_suspect<H: DnsHost>(host: &H, pid: u32) -> bool {
 }
 
 /// How long a process may stay without a command line: the kernel gives it one
-/// at the end of its start, and takes it away before it reports the exit.
-const DNS_CHANGING: Duration = Duration::from_millis(100);
+/// at the end of its start, and takes it away before it reports the exit. On a
+/// busy host each of the two can take more than 100 milliseconds.
+const DNS_CHANGING: Duration = Duration::from_secs(2);
+/// The guard may itself wait for a processor, so the time alone is no proof
+/// that it looked often enough.
+const DNS_LOOKS: u32 = 20;
 
 /// The installed program, run by root only to print its version. Each `podman
 /// info` does that through Komizo's helper, also the one that another guard
@@ -957,7 +963,9 @@ fn dns_inspect<H: DnsHost>(
 ) -> Result<Option<DnsProcess>> {
     let began = Instant::now();
     let mut complete = false;
+    let mut looks = 0;
     loop {
+        looks += 1;
         let Some(process) = dns_inspect_once(host, pid, expected)? else {
             return Ok(None);
         };
@@ -965,7 +973,9 @@ fn dns_inspect<H: DnsHost>(
             return Ok(Some(process));
         }
         let has_command_line = host.cmdline(pid).is_ok_and(|argv| !argv.is_empty());
-        if (complete && has_command_line) || began.elapsed() >= DNS_CHANGING {
+        if (complete && has_command_line)
+            || (looks >= DNS_LOOKS && began.elapsed() >= expected.changing)
+        {
             return Ok(Some(process));
         }
         complete = has_command_line;
@@ -1203,6 +1213,7 @@ pub(crate) fn dns_observe() -> Result<DnsObservation> {
             "0::{}",
             super::cgroups::control_leaf(super::cgroups::ControlLeaf::Dns).relative()
         ),
+        changing: DNS_CHANGING,
     };
     let observation = dns_observe_with(&ProcHost, &expected)?;
     if observation.daemon.is_some() || !observation.unrecorded.is_empty() {
@@ -2186,6 +2197,9 @@ mod tests {
                 binary: (1, 2),
                 network: "net:[1]".into(),
                 cgroup: "0::/komizo/dns".into(),
+                // As if the guard got no processor until the time was over:
+                // only the number of its looks can protect a process.
+                changing: Duration::ZERO,
             }
         }
 
@@ -2659,7 +2673,7 @@ mod tests {
             cmdline: Vec::new(),
             ..version_query(1)
         };
-        for at in 1..=total + 30 {
+        for at in 1..=total + 100 {
             for (entry, change) in [
                 (version_query(1), Exit::Zombie),
                 (version_query(1), Exit::Reaped),
