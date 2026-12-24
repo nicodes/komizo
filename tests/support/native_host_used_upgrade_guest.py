@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import signal
@@ -215,7 +216,7 @@ def bootstrap():
         deploy(small(app, label(app)))
     deploy(database(label('first')))
     fixture_tasks.stop('native-fixture-registry')
-    backup()
+    backup('bootstrap')
     record('bootstrap', {'version': version(), 'seconds': round(time.monotonic() - began), 'containers': len(containers())})
 
 
@@ -431,13 +432,56 @@ def status():
     return {'code': result.returncode, 'stderr': result.stderr.decode(errors='replace')[-400:]}
 
 
-def backup():
+def backup_failure(result):
+    """Keep the operation identity and closed diagnostic fields for the synthetic backup."""
+    operation_id = result.get('operation_id')
+    phase = result.get('phase')
+    unresolved = result.get('reconciliation_required')
+    detail = {'phase': phase if phase in ('jobs', 'failed', 'needs_reconciliation', 'ready') else None,
+        'reconciliation_required': unresolved if type(unresolved) is bool else None,
+        'operation_evidence_available': False}
+    if not isinstance(operation_id, str) or not re.fullmatch(r'[0-9a-f]{32}', operation_id):
+        return detail
+    detail['operation_id'] = operation_id
+    try:
+        reply = run([BINARY, 'operation', 'show', operation_id], ok=False, timeout=5)
+        if reply.returncode or len(reply.stdout) > 64 * 1024:
+            return detail
+        evidence = json.loads(reply.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return detail
+    if (not isinstance(evidence, dict) or evidence.get('kind') != 'komizo.operation-evidence'
+            or evidence.get('operation_id') != operation_id):
+        return detail
+    operation, admission = evidence.get('operation'), evidence.get('admission')
+    if (not isinstance(operation, dict) or operation.get('application') != DATABASE
+            or not isinstance(admission, dict) or admission.get('action') != 'backup'):
+        return detail
+    detail['operation_evidence_available'] = True
+    failure = evidence.get('failure')
+    if isinstance(failure, dict) and failure.get('operation_id') == operation_id:
+        reason = failure.get('reason')
+        if reason in ('deadline_exceeded', 'task_failed', 'unclassified', 'disk_reserve', 'capacity',
+                'startup', 'instance_needs_reconciliation', 'active_operation', 'target_changed', 'secret_missing'):
+            detail['reason'] = reason
+        facts = failure.get('facts')
+        if isinstance(facts, dict):
+            for key in ('exit_code', 'signal'):
+                value = facts.get(key)
+                if type(value) is int and 0 <= value <= 255:
+                    detail[key] = value
+    return detail
+
+
+def backup(stage, position='first'):
     """One complete backup, with both files read back through the owner's export."""
     release = runtime.installed(DATABASE)['release_digest']
     began = time.monotonic()
     result = runtime.submit(runtime.request(DATABASE, 'backup', release, timeout_seconds=300))
     if not result.get('ok') or result.get('backup', {}).get('status') != 'ready':
-        raise ValueError('backup failed: ' + json.dumps(result))
+        record('backup failure', {'stage': stage, 'position': position, 'at': time.time(),
+            'seconds': round(time.monotonic() - began, 1), **backup_failure(result)})
+        raise ValueError('synthetic backup failed')
     pair = {item['name']: fixture_backup.export(DATABASE, release, result['operation_id'], item) for item in result['backup']['files']}
     if json.loads(pair['receipt.json'])['ciphertext_sha256'] != hashlib.sha256(pair['snapshot.cms']).hexdigest():
         raise ValueError('the backup and its receipt do not belong together')
@@ -514,16 +558,32 @@ def program(name):
     return TOOL / ('komizo-box-' + name)
 
 
+def proxy_timestamps():
+    """Read guest wall-clock times for proxy publication files without opening them."""
+    files = {'config_mtime': Path('/etc/komizo-proxy/Caddyfile'),
+        'staged_mtime': STATE / 'proxy-staged.caddy', 'loaded_mtime': STATE / 'proxy-loaded.json'}
+    times = {'sampled_at': time.time()}
+    for name, path in files.items():
+        try:
+            times[name] = path.stat().st_mtime
+        except OSError:
+            times[name] = None
+    return times
+
+
 def swap(name, title):
     """Replace the program, restart `komizo-dns`, then restart `komizo-controller`."""
     before = {'version': version(), 'containers': containers(), 'files': files(), 'group': group_facts()}
     checked = tool('check', program(name))
+    proxy_before = proxy_timestamps()
     old = service_pid('komizo-controller')
     since = time.time()
     began = time.monotonic()
     value = {'from': before['version'], 'steps': [checked, tool('swap', program(name))]}
     value.update(to=version(), ready_seconds=controller_ready(old, began, 300))
+    proxy_ready = proxy_timestamps()
     value['steps'].append(tool('after'))
+    value['proxy_timestamps'] = {'before': proxy_before, 'controller_ready': proxy_ready, 'after': proxy_timestamps()}
     after = {'containers': containers(), 'group': group_facts()}
     value.update(services=services(), containers=len(after['containers']), same_containers=after['containers'] == before['containers'],
         group=after['group'], group_before=before['group'], seconds_until_health_check=healthy(APPS[0], 'api', since),
@@ -566,14 +626,14 @@ def checks(title):
             value['recover seconds'] = round(time.monotonic() - began, 1)
             update(lambda current: current.pop('blocked'))
         kept = rows()
-        value['backup seconds'] = backup()
+        value['backup seconds'] = backup(title)
         value['database restart seconds'] = {service: comes_back(DATABASE, service) for service in ['api', 'postgres']}
         text, began = label('row'), time.monotonic()
         deploy(database(text))
         value['database deployment seconds'] = round(time.monotonic() - began, 1)
         if sorted([*kept, text]) != sorted(rows()):
             raise ValueError('the rows of the database changed: ' + json.dumps([kept, rows()]))
-        value['second backup seconds'] = backup()
+        value['second backup seconds'] = backup(title, 'second')
     finally:
         fixture_tasks.stop(name)
     value.update(group=group_facts(), services=services(), sizes=sizes())
@@ -594,6 +654,7 @@ def interrupted():
     """Somebody stops `rc-service` before the controller is ready."""
     checked = tool('check', program('new'))
     before, old = containers(), service_pid('komizo-controller')
+    proxy_before = proxy_timestamps()
     result = subprocess.run(['timeout', '-s', 'INT', '4', 'rc-service', 'komizo-controller', 'restart'], capture_output=True, timeout=120)
     value = {'code': result.returncode, 'output': (result.stdout + result.stderr).decode(errors='replace')[-1500:],
         'services at once': services(), 'group at once': group_members()}
@@ -602,7 +663,9 @@ def interrupted():
     began = time.monotonic()
     value['repair'] = [checked, tool('swap', program('new'))]
     value['ready_seconds'] = controller_ready(old, began, 300)
+    proxy_ready = proxy_timestamps()
     value['repair'].append(tool('after'))
+    value['proxy_timestamps'] = {'before': proxy_before, 'controller_ready': proxy_ready, 'after': proxy_timestamps()}
     value['services'], value['same_containers'] = services(), containers() == before
     record('interrupted restart', value)
     if not value['same_containers']:
@@ -615,8 +678,10 @@ def refused():
     checked = tool('check', program('new'))
     # Any fault that stops the start will do; the way back is the same.
     config, away = Path('/etc/komizo/proxy.json'), ROOT / 'proxy.json.away'
+    proxy_before = proxy_timestamps()
     shutil.move(config, away)
     value = {'version': version(), 'checked': checked, 'swap': tool('swap', program('new'), passes=False)}
+    proxy_refused = proxy_timestamps()
     value.update(services=services(), group=group_members(), log=log())
     for app in [STATIC, FILES, DATABASE, *APPS]:
         answers(app)
@@ -625,7 +690,10 @@ def refused():
     # `check` kept the program that was installed first.
     value['repair'] = [tool('swap', TOOL / 'komizo-box-before')]
     value['ready_seconds'] = controller_ready(controller, began, 300)
+    proxy_ready = proxy_timestamps()
     value['repair'].append(tool('after'))
+    value['proxy_timestamps'] = {'before': proxy_before, 'refused': proxy_refused,
+        'controller_ready': proxy_ready, 'after': proxy_timestamps()}
     value.update(after=version(), services_after=services(), same_containers=containers() == before)
     record('refused start', value)
     if not value['same_containers']:

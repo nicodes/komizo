@@ -78,11 +78,14 @@ class Poller:
         self.worker = threading.Thread(target=self.run, daemon=True)
 
     def fetch(self):
+        started_at = time.time()
         result = subprocess.run(['curl', '-sS', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '5',
             '--cacert', str(self.ca), '--resolve', self.host + ':' + str(self.port) + ':127.0.0.1',
             'https://' + self.host + ':' + str(self.port) + '/'], capture_output=True, timeout=15)
-        return {'at': round(time.time(), 1), 'ok': result.returncode == 0 and result.stdout == b'200',
-            'error': (result.stdout + b' ' + result.stderr).decode(errors='replace')[-160:]}
+        status = int(result.stdout) if len(result.stdout) == 3 and result.stdout.isdigit() else None
+        return {'started_at': started_at, 'at': time.time(),
+            'ok': result.returncode == 0 and result.stdout == b'200',
+            'http_status': status, 'curl_exit_code': result.returncode}
 
     def run(self):
         while not self.stopping.is_set():
@@ -106,8 +109,11 @@ class Pages:
             poller.worker.join(timeout=20)
 
     def summary(self):
+        rows = [row for poller in self.pollers.values() for row in poller.rows]
         failed = {host: [row for row in poller.rows if not row['ok']] for host, poller in self.pollers.items()}
-        return {'requests': sum(len(poller.rows) for poller in self.pollers.values()),
+        return {'requests': len(rows),
+            'first_started_at': min((row['started_at'] for row in rows), default=None),
+            'last_completed_at': max((row['at'] for row in rows), default=None),
             'failed': sum(map(len, failed.values())), 'failures': {host: rows[:20] for host, rows in failed.items() if rows}}
 
 
