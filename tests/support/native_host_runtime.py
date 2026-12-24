@@ -1048,6 +1048,12 @@ def prepare():
     write(ROOT/'report.json',report)
     fixture_preview.expire(report,source_candidate=source_candidate)
     write(ROOT/'report.json',report)
+    # The secret fixture finished its runtime and capture checks. Release its
+    # reservation before measuring idle services. Its data and exports stay.
+    secret = installed('secretbox')
+    stopped = submit(request('secretbox', 'stop', secret['release_digest']))
+    if not stopped.get('ok') or stopped.get('phase') != 'prepared_stopped':
+        raise ValueError('could not release the synthetic secret fixture reservation')
     import fixture_idle
     fixture_idle.check(report)
     fixture_tasks.stop('native-fixture-registry')
