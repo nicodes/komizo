@@ -525,6 +525,13 @@ CASES = {
         lambda n: plain(n, app=LAST, command='exit 7'), reason='job_failed', final=True),
     'pg-disk-full': case('18', DATABASE, 'the disk is full while the job runs', 'interrupted',
         lambda n: database(n, after='sleep 12'), watch='disk'),
+    # The owner changes the policy between two deployments. FRESH can still be deployed at this point.
+    'changed-policy': case('23', DATABASE, 'another backup time, a new secret and other limits; each time a service is killed',
+        'maintained', None, act=lambda: maintained()),
+    'changed-policy-refuses': case('23', FRESH, 'the policy no longer allows the host name; the service is killed',
+        'refused, then maintained', None, act=lambda: refuses()),
+    'changed-policy-return': case('23', FRESH, 'the policy gets other limits, a deployment returns, the service is killed',
+        'returned, then maintained', None, act=lambda: returned_then_maintained()),
 }
 
 
@@ -641,9 +648,186 @@ def registry_down():
     fixture_tasks.stop(report()['registry'])
 
 
+# ----- the policy changes between two deployments -----
+
+def policy_path(app):
+    return Path('/etc/komizo/apps/' + app + '.json')
+
+
+def change_policy(app, change):
+    value = json.loads(policy_path(app).read_bytes())
+    change(value)
+    write(policy_path(app), value)
+
+
+def stated(app):
+    """What `status` says about one application."""
+    value = json.loads(run([BINARY, 'status'], timeout=60).stdout)
+    return next(item for item in value['instances'] if item['application'] == app and item['instance'] == 'production')
+
+
+def expect_policy(app, *, changed, reason=None):
+    seen = stated(app)['maintenance']
+    refusals = [item['reason'] for item in seen['blocked'] if item['code'] == 'policy_refuses']
+    if (seen['policy_changed'] is not changed or seen['active'] is not (reason is None) or len(seen['blocked']) != len(refusals)
+            or bool(refusals) is (reason is None) or (reason or '') not in ''.join(refusals)):
+        raise ValueError('status says about the maintenance: ' + json.dumps(seen))
+    return ''.join(refusals)
+
+
+def service(app):
+    record = installed(app)['resources']['containers']['api']
+    return json.loads(podman('container', 'inspect', record['id']).stdout)[0]
+
+
+def memory_limit(app):
+    """The limit that the kernel has for the whole instance."""
+    group = Path('/proc', str(service(app)['State']['Pid']), 'cgroup').read_text().strip().split('::')[1]
+    parts = group.strip('/').split('/')
+    if parts[:2] != ['komizo', 'production']:
+        raise ValueError('the service is outside its instance group: ' + group)
+    return int(Path('/sys/fs/cgroup', *parts[:3], 'memory.max').read_text())
+
+
+def kill_service(app):
+    value = service(app)
+    os.kill(value['State']['Pid'], 9)
+    return value
+
+
+def comes_back(app, killed_service, seconds=60):
+    """The same container runs again, with the limits that it had, and serves the same release."""
+    began, record = time.monotonic(), installed(app)
+    while time.monotonic() - began < seconds:
+        now = service(app)
+        if now['State']['Running'] and now['State']['Pid'] not in {0, killed_service['State']['Pid']}:
+            if now['Id'] != killed_service['Id'] or now['State']['StartedAt'] == killed_service['State']['StartedAt']:
+                raise ValueError('another container runs')
+            answers(app, record['release_digest'], seconds=60)
+            return round(time.monotonic() - began, 1)
+        time.sleep(.5)
+    raise ValueError('the service did not come back: ' + json.dumps(stated(app)['services']['api']))
+
+
+class KeptPolicy:
+    """The policy of an application as it was, also after a failure."""
+    def __init__(self, app):
+        self.app, self.body = app, policy_path(app).read_bytes()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        write(policy_path(self.app), self.body)
+
+
+def maintained():
+    app, facts = DATABASE, {}
+    record, limit = installed(app), memory_limit(app)
+    def secret(value):
+        grant = value['secrets']['member-login']
+        result = action(app, 'secret-set', secret_updates=[{'reference': 'member-login', 'expected_generation': grant['generation'],
+            'format': 'environment-file', 'value': Path(grant['path']).read_text()}])
+        if not result.get('ok'):
+            raise ValueError('secret-set failed: ' + json.dumps(result))
+        value.clear()
+        value.update(json.loads(policy_path(app).read_bytes()))
+    raised = runtime.limits(288, 600, 200)
+    with KeptPolicy(app):
+        expect_policy(app, changed=False)
+        for name, change in {'backup time': lambda value: value['backup'].update(timeout_seconds=90), 'secret': secret,
+                'limits': lambda value: value.update(limits=raised)}.items():
+            change_policy(app, change)
+            expect_policy(app, changed=True)
+            facts['seconds after a change of the ' + name] = comes_back(app, kill_service(app))
+            if installed(app) != record:
+                raise ValueError('maintenance changed the installed record')
+            if memory_limit(app) != limit:
+                raise ValueError('maintenance applied other limits')
+        seen = stated(app)
+        if seen['secret_generations']['member-login'] == seen['available_secret_generations']['member-login']:
+            raise ValueError('the new secret arrived without a deployment')
+        # The next deployment brings the new policy.
+        base(app)
+        expect_policy(app, changed=False)
+        if memory_limit(app) != raised['memory_bytes']:
+            raise ValueError('the deployment did not apply the new limits')
+        facts['after the next deployment'] = 'the new limits are in the kernel'
+    return facts
+
+
+def refuses():
+    app = FRESH
+    if installed(app) is None:
+        base(app)
+    facts = {}
+    with KeptPolicy(app) as kept:
+        change_policy(app, lambda value: value.update(hostnames=['other.localhost'],
+            readiness=[{'url': 'https://other.localhost/', 'status': 200}]))
+        reason = 'route is outside admitted hostnames'
+        expect_policy(app, changed=True, reason=reason)
+        dead = kill_service(app)
+        time.sleep(20)
+        seen = stated(app)['services']['api']
+        maintenance = seen['maintenance']
+        if service(app)['State']['Running']:
+            raise ValueError('a service came back that the policy refuses')
+        if maintenance['outcome'] != 'error' or maintenance['stage'] != 'policy' or reason not in maintenance['error']:
+            raise ValueError('maintenance does not name the policy: ' + json.dumps(seen))
+        facts['maintenance'] = maintenance['error']
+        # A policy that cannot be read hides no other application.
+        write(policy_path(app), b'{')
+        facts['unusable policy'] = expect_policy(app, changed=None, reason='the policy file cannot be used')
+        expect_policy(DATABASE, changed=False)
+        if service(app)['State']['Running']:
+            raise ValueError('a service came back without a policy')
+        write(policy_path(app), kept.body)
+        expect_policy(app, changed=False)
+        facts['seconds after the repair of the policy'] = comes_back(app, dead)
+    return facts
+
+
+def returned_then_maintained():
+    app = FRESH
+    if installed(app) is None:
+        base(app)
+    record = installed(app)
+    with KeptPolicy(app):
+        raised = runtime.limits(112, 250, 96)
+        change_policy(app, lambda value: value.update(limits=raised))
+        result = deploy(unhealthy(plain(label('changed-policy-return'), app=app)))
+        state = (journal(result.get('operation_id', '-'), 'return.json') or {}).get('state')
+        if result.get('phase') != 'failed' or state != 'returned' or installed(app)['operation_id'] != record['operation_id']:
+            raise ValueError('the deployment did not return: ' + json.dumps([result, state]))
+        expect_policy(app, changed=True)
+        limit = memory_limit(app)
+        seconds = comes_back(app, kill_service(app))
+        if memory_limit(app) != limit:
+            raise ValueError('maintenance applied other limits')
+        return {'seconds after the return': seconds, 'memory limit after the return': limit}
+
+
+def act(name, selected):
+    began = time.monotonic()
+    value = {'row': selected['row'], 'application': selected['app'], 'instance': selected['instance'], 'how': selected['how'],
+        'expected': selected['end'], 'problems': [], 'result': {'phase': 'failed'}}
+    try:
+        value['facts'] = selected['act']()
+        value['result'] = {'phase': 'passed'}
+    except (ValueError, KeyError, OSError) as error:
+        value['problems'] = [str(error)]
+        raise
+    finally:
+        value['seconds'] = round(time.monotonic() - began, 1)
+        update(lambda current: current['cases'].__setitem__(name, value))
+    note(name + ': ' + json.dumps(value['facts']))
+
+
 def execute(name):
     """Cause one failure. The driver asks for the public pages meanwhile."""
     selected = CASES[name]
+    if selected['act']:
+        return act(name, selected)
     app, instance = selected['app'], selected['instance']
     text = label(name)
     document = selected['build'](text)
@@ -761,6 +945,10 @@ def after(name):
     selected = CASES[name]
     app, end = selected['app'], selected['end']
     value = report()['cases'][name]
+    if selected['act']:
+        base(app)
+        update(lambda current: current['cases'][name].__setitem__('next', 'a correct deployment passed'))
+        return
     facts = {}
     if selected['instance'] != 'production':
         if end == RETURNED:

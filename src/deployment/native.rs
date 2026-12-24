@@ -7,7 +7,7 @@ use super::{
     engine::{Engine, volume_identity},
     inspections, jobs, maintenance_state,
     model::*,
-    observation, proxy,
+    observation, present_policy, proxy,
     registry::Registry,
     retention, secrets,
     store::{self, Installed, ObjectRecord, Operation, Resources, Store},
@@ -3152,6 +3152,8 @@ struct ServiceSnapshot {
     installed: Installed,
     document: ReleaseDocument,
     policy: Policy,
+    /// The limits that the resource groups of the instance have.
+    limits: Limits,
     config: units::ServiceConfig,
     record: store::ContainerRecord,
     binding: String,
@@ -3216,25 +3218,13 @@ fn snapshot_or_reason(
         "automatic restart cannot adopt an unrecorded native identity"
     );
     let (policy, policy_digest) =
-        controller::policy(Path::new(observation::POLICIES), &scope.application)
-            .context("snapshot: read policy")?;
-    let admission = store::read_protected(
-        &store
-            .root
-            .join("journal")
-            .join(&installed.operation_id)
-            .join("admission.json"),
-        MAX_DOCUMENT_BYTES,
-    )
-    .context("snapshot: read admission")?;
-    let authority = crate::strict::value(&admission, MAX_DOCUMENT_BYTES)?;
-    ensure!(
-        authority["kind"] == "komizo.admission"
-            && authority["version"] == 1
-            && authority["operation_id"] == installed.operation_id
-            && authority["policy_digest"] == policy_digest,
-        "automatic service maintenance requires its unchanged admitted policy"
-    );
+        present_policy::read(Path::new(observation::POLICIES), &scope.application)?;
+    let (admission, admitted) =
+        present_policy::admission(store, &installed).context("snapshot: read admission")?;
+    present_policy::require(&policy, &policy_digest, &admitted, &document, &installed)?;
+    // The policy can have other limits now. They arrive with a deployment.
+    let allocation = system::recorded_allocation(&scope.application, &scope.instance)
+        .context("snapshot: read instance allocation")?;
     let config = verified_service_configuration(store, &installed, &document, &scope.service)
         .context("snapshot: verify service configuration")?;
     ensure!(config.wanted, "desired service configuration is disabled");
@@ -3266,22 +3256,24 @@ fn snapshot_or_reason(
     let binding = document_digest(&canonical(
         &json!({"installed":installed,"operation":operation,
         "policy_digest":policy_digest,"admission":document_digest(&admission),
-        "configuration":document_digest(&config.bytes()?),"data_admission":data,"completed":completed,
+        "allocation":allocation.sha256,"configuration":document_digest(&config.bytes()?),"data_admission":data,"completed":completed,
         "runtime_epoch":service_epoch(store,&installed).context("snapshot: read service epoch")?}),
     )?);
     if prepare {
         let system = System {
             deadline: Instant::now() + Duration::from_secs(5),
         };
-        system::restore_instance_allocation(store, &system, &policy, &scope.instance)
-            .context("snapshot: restore instance allocation")?;
+        system::restore_instance_allocation(
+            store,
+            &system,
+            &scope.application,
+            &scope.instance,
+            &allocation,
+        )
+        .context("snapshot: restore instance allocation")?;
         let group = service_group(&installed, &scope.service, &record.ownership)?;
         system
-            .prepare_group(
-                &group,
-                instance_limits(&policy, &scope.instance)?,
-                &Default::default(),
-            )
+            .prepare_group(&group, &allocation.limits, &Default::default())
             .context("snapshot: prepare service group")?;
         let probe = super::cgroups::service_probe_group(
             &scope.application,
@@ -3290,17 +3282,14 @@ fn snapshot_or_reason(
             &record.ownership,
         )?;
         system
-            .prepare_group(
-                &probe,
-                instance_limits(&policy, &scope.instance)?,
-                &Default::default(),
-            )
+            .prepare_group(&probe, &allocation.limits, &Default::default())
             .context("snapshot: prepare probe group")?;
     }
     Ok(Ok(ServiceSnapshot {
         installed,
         document,
         policy,
+        limits: allocation.limits,
         config,
         record,
         binding,
@@ -3495,9 +3484,13 @@ impl Trace {
     /// The record of this pass; a started container counts even when a later
     /// step failed.
     fn pass(&self, result: &Result<()>) -> maintenance_state::Pass {
+        let stage = match result {
+            Err(error) if error.downcast_ref::<present_policy::Refused>().is_some() => "policy",
+            _ => self.stage,
+        };
         let (outcome, stage, error) = classify(
             result,
-            self.stage,
+            stage,
             self.skipped.as_deref(),
             self.no_reading.as_deref(),
         );
@@ -3753,11 +3746,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
             stopped_service(&before)?;
             return Ok(Some(false));
         }
-        super::cgroups::verify(
-            &group,
-            instance_limits(&frozen.policy, &scope.instance)?,
-            &Default::default(),
-        )?;
+        super::cgroups::verify(&group, &frozen.limits, &Default::default())?;
         if let Some(health) = &frozen.config.health {
             let mut unavailable = false;
             let now = controller::now()?;
@@ -3865,11 +3854,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
                     &group,
                     &frozen.document.release.workload.services[&scope.service].limits,
                 )?;
-                super::cgroups::verify(
-                    &group,
-                    instance_limits(&frozen.policy, &scope.instance)?,
-                    &Default::default(),
-                )?;
+                super::cgroups::verify(&group, &frozen.limits, &Default::default())?;
             }
             let status = after["State"]["Health"]["Status"].as_str().unwrap_or("");
             let reading = health_observation(status, unavailable)?;
@@ -4079,22 +4064,14 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
         let system = System {
             deadline: command.deadline,
         };
-        system.prepare_group(
-            &group,
-            instance_limits(&current.policy, &scope.instance)?,
-            &Default::default(),
-        )?;
+        system.prepare_group(&group, &current.limits, &Default::default())?;
         let probe = super::cgroups::service_probe_group(
             &scope.application,
             &scope.instance,
             &scope.service,
             &current.record.ownership,
         )?;
-        system.prepare_group(
-            &probe,
-            instance_limits(&current.policy, &scope.instance)?,
-            &Default::default(),
-        )?;
+        system.prepare_group(&probe, &current.limits, &Default::default())?;
         advance_service_epoch(&store, &current.installed)?;
         let started = (|| -> Result<()> {
             let monitor = super::cgroups::workload_monitor_group(
@@ -4104,11 +4081,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
                 &scope.service,
                 &current.record.ownership,
             )?;
-            system.prepare_group(
-                &monitor,
-                instance_limits(&current.policy, &scope.instance)?,
-                &Default::default(),
-            )?;
+            system.prepare_group(&monitor, &current.limits, &Default::default())?;
             command.start_in_group(&current.record.id, &monitor)?;
             // A container was started, whatever follows.
             trace.restarted = true;
@@ -4191,7 +4164,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     Ok(())
 }
 
-fn maintenance_eligible(
+pub(super) fn maintenance_eligible(
     installed: &Installed,
     operation: &Operation,
     unresolved: bool,
@@ -6522,6 +6495,27 @@ mod recovery_tests {
             reasons.len(),
             "duplicate reason in {reasons:?}"
         );
+    }
+
+    #[test]
+    fn a_refusal_by_the_present_policy_has_its_own_stage() {
+        let trace = Trace {
+            stage: "snapshot",
+            ..Default::default()
+        };
+        let refusal = Err::<(), _>(anyhow!("route is outside admitted hostnames"))
+            .context(present_policy::Refused::NotAdmitted);
+        let pass = trace.pass(&refusal);
+        assert_eq!(pass.outcome, "error");
+        assert_eq!(pass.stage.as_deref(), Some("policy"));
+        assert_eq!(
+            pass.error.as_deref(),
+            Some(
+                "the present policy refuses the installed release; change the policy or deploy: route is outside admitted hostnames"
+            )
+        );
+        let other = trace.pass(&Err(anyhow!("unit has no protected ownership record")));
+        assert_eq!(other.stage.as_deref(), Some("snapshot"));
     }
 
     #[test]
