@@ -746,15 +746,25 @@ pub fn status() -> Result<Value> {
             .iter()
             .map(|(alias, snapshot)| (alias, &snapshot.generation))
             .collect::<BTreeMap<_, _>>();
-        let (policy, _) = controller::policy(
-            std::path::Path::new(super::observation::POLICIES),
-            &installed.application,
-        )?;
-        let available = super::secrets::grants(&policy, &installed.instance)?
-            .iter()
+        // A policy that cannot be used must not hide the other applications.
+        let present = super::present_policy::observe(&store, &document, &installed);
+        let eligible = super::native::maintenance_eligible(
+            &installed,
+            &store.operation(&installed.operation_id)?,
+            !unresolved.is_empty(),
+            controller::now()?,
+        );
+        let maintained =
+            super::present_policy::maintenance(&installed, &unresolved, eligible, &present);
+        let available = present
+            .policy
+            .as_ref()
+            .and_then(|policy| super::secrets::grants(policy, &installed.instance).ok())
+            .into_iter()
+            .flatten()
             .map(|(alias, grant)| (alias, &grant.generation))
             .collect::<BTreeMap<_, _>>();
-        let mut instance = json!({"application":installed.application,"instance":installed.instance,"release_digest":installed.release_digest,"source":document.release.source,"routes":document.release.workload.routes.iter().map(|r|json!({"host":r.host,"path":r.path})).collect::<Vec<_>>(),"desired_running":installed.desired_running,"removed":installed.removed,"expires_at":installed.expires_at,"operation_id":installed.operation_id,"prepared":prepared,"actions":actions,"services":services,"log_targets":document.release.workload.services.keys().chain(document.release.workload.jobs.keys()).collect::<Vec<_>>(),"resources":resources,"volumes":installed.resources.volumes,"secret_generations":generations,"available_secret_generations":available,"unresolved_operations":unresolved,"operations":operations});
+        let mut instance = json!({"application":installed.application,"instance":installed.instance,"release_digest":installed.release_digest,"source":document.release.source,"routes":document.release.workload.routes.iter().map(|r|json!({"host":r.host,"path":r.path})).collect::<Vec<_>>(),"desired_running":installed.desired_running,"removed":installed.removed,"expires_at":installed.expires_at,"operation_id":installed.operation_id,"prepared":prepared,"actions":actions,"services":services,"log_targets":document.release.workload.services.keys().chain(document.release.workload.jobs.keys()).collect::<Vec<_>>(),"resources":resources,"volumes":installed.resources.volumes,"secret_generations":generations,"available_secret_generations":available,"maintenance":maintained,"unresolved_operations":unresolved,"operations":operations});
         super::udp::describe(&mut instance, &installed.resources.udp);
         instances.push(instance);
     }
