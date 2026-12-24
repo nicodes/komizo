@@ -1,7 +1,7 @@
 name: Used upgrade trial
 on:
   push:
-    branches: [engineer-80/349-used-upgrade]
+    branches: [engineer-80/350-proxy-telemetry]
 
 permissions: {}
 

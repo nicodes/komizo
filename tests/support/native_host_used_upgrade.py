@@ -12,11 +12,13 @@ The old version is a release, checked against its checksum and attestation.
 The new version is a release too, or a file.
 """
 import argparse
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import subprocess
 import threading
@@ -37,6 +39,7 @@ def module(name):
 vm = module('native_host_vm')
 GUEST_FILES = {
     'native_host_used_upgrade_guest.py': 'used.py', 'native_host_acceptance.py': 'acceptance.py',
+    'native_host_used_proxy.py': 'used-proxy.py',
     'native_host_fixture.py': 'fixture_tasks.py', 'native_host_runtime.py': 'fixture_runtime.py',
     'native_host_registry.py': 'fixture_registry.py', 'native_host_postgres.py': 'fixture_postgres.py',
     'native_host_backup.py': 'fixture_backup.py',
@@ -117,6 +120,52 @@ class Pages:
             'failed': sum(map(len, failed.values())), 'failures': {host: rows[:20] for host, rows in failed.items() if rows}}
 
 
+@contextmanager
+def proxy_watch(guest, title, report):
+    """Collect read-only guest diagnostics without changing probe acceptance."""
+    if title not in ('second-upgrade', 'refused start'):
+        yield
+        return
+    observations = report.setdefault('proxy_telemetry', {})
+    process = None
+    ready = False
+    clock = {'host_started_at': time.time()}
+    try:
+        process = subprocess.Popen(['ssh', *guest.arguments, 'root@127.0.0.1',
+            'python3 -I -B /root/native-host/used-proxy.py'], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ready = bool(select.select([process.stdout], [], [], 5)[0]) and process.stdout.readline(16) == b'ready\n'
+        if ready:
+            clock['host_ready_at'] = time.time()
+    except (OSError, ValueError):
+        pass
+    try:
+        yield
+    finally:
+        clock['host_stop_at'] = time.time()
+        record = {'state': 'unavailable', 'reason': 'capture' if ready else 'startup', 'clock': clock}
+        observations[title] = record
+        if process is not None:
+            try:
+                if not ready and process.poll() is None:
+                    process.terminate()
+                body, _ = process.communicate(timeout=6)
+                if ready and process.returncode == 0 and len(body) <= 1 << 20:
+                    evidence = json.loads(body)
+                    if isinstance(evidence, dict) and type(evidence.get('version')) is int and evidence['version'] == 1:
+                        record.update(evidence, state='observed')
+                        del record['reason']
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            finally:
+                if process.poll() is None:
+                    try:
+                        process.kill()
+                        process.communicate(timeout=5)
+                    except (OSError, subprocess.SubprocessError):
+                        record['cleanup'] = 'unverified'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--from', dest='old', default='v0.9.0', help='release that is installed first, and that the way back installs')
@@ -177,7 +226,7 @@ def main():
             """One stage in which each public page must answer all the time."""
             pages = Pages(https_port, ca)
             try:
-                with pages:
+                with proxy_watch(guest, title, report), pages:
                     time.sleep(5)
                     stage(*words)
                     time.sleep(10)
