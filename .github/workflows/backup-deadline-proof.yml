@@ -23,6 +23,12 @@ jobs:
           candidate=721075a48b5fe5a1fdd0080ec6cc6d6adf9dc04b
           git checkout --detach "$candidate"
           test "$(git rev-parse HEAD)" = "$candidate"
+          for name in backup_deadline_guest_proof.py backup_deadline_guest_case.py; do
+            path="tests/support/$name"
+            test ! -e "$path"
+            git show "$GITHUB_SHA:$path" > "$path"
+          done
+          git diff --quiet HEAD --
           echo "NATIVE_HOST_SOURCE=$candidate" >> "$GITHUB_ENV"
       - uses: ./.akros
       - uses: ./.github/actions/host-tools
@@ -34,38 +40,16 @@ jobs:
           mise exec -- python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
       - name: Prove backup timeout and restart on the disposable guest
         run: |
-          mise exec -- python3 -I -B tests/support/native_host_vm.py \
+          mise exec -- python3 -E -s -B tests/support/backup_deadline_guest_proof.py \
             --binary .artifacts/rust-target/x86_64-unknown-linux-musl/release/komizo-box \
             --proxy-binary .artifacts/native-proxy/caddy_Linux_x86_64 \
-            --proxy-receipt .artifacts/native-proxy/caddy_Linux_x86_64.json
-          python3 -I - <<'PY'
-          import json
-          from pathlib import Path
-
-          report = json.loads(Path('.artifacts/native-host/report.json').read_text())
-          names = [
-              'stopped_backup_settles',
-              'stopped_backup_settles_with_a_full_disk',
-              'stopped_backup_cleanup_after_the_deadline',
-              'stopped_backup_foreign_file_blocks',
-              'stopped_backup_changed_record_blocks',
-              'stopped_dump_leaves_no_session',
-              'backup_after_a_stopped_dump',
-              'interrupted_backup_repaired_after_restart',
-              'interrupted_backup_foreign_file_blocks',
-              'interrupted_backup_keeps_a_finished_export',
-              'interrupted_backup_repaired_after_reboot',
-          ]
-          checks = {name: report['checks'][name] for name in names}
-          if set(checks.values()) != {'passed'}:
-              raise SystemExit(checks)
-          result = json.dumps({'source': report['source'], 'checks': checks}, indent=2)
-          print(result)
-          Path('.artifacts/backup-deadline-proof.json').write_text(result + '\n')
-          PY
+            --proxy-receipt .artifacts/native-proxy/caddy_Linux_x86_64.json \
+            --output .artifacts/backup-deadline-proof
       - uses: actions/upload-artifact@v7
         with:
           name: backup-deadline-proof
-          path: .artifacts/backup-deadline-proof.json
+          path: |
+            .artifacts/backup-deadline-proof/backup-deadline-proof.json
+            .artifacts/backup-deadline-proof/cleanup.json
           if-no-files-found: error
           retention-days: 7
