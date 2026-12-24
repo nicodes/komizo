@@ -124,8 +124,8 @@ CASES = {
         lambda n: unhealthy(plain(n, command='true')), step('stop'), step('blocked'), step('recover'), step('prepared'),
         reason='data_may_have_changed'),
     'pg-owner-recovers': case(DATABASE, 'the owner recovers, updates the job secret and deploys the same job code',
-        lambda n: database(n, after=SECOND_TIME), refused('job_unchanged', same_job), step('recover'), step('rotate'),
-        repaired(same_job), wrote=True),
+        lambda n: database(n, after=SECOND_TIME), refused('job_unchanged', same_job), step('recover', activates=True),
+        step('rotate'), repaired(same_job), wrote=True, restore=True),
     # Core stops during the repair.
     **stops('pg-decided', 'repair-decided', 'the repair is decided, before the backup'),
     **stops('pg-data-started', 'repair-data-started', 'the database runs for the backup'),
@@ -358,7 +358,9 @@ def blocked(name, selected, current):
 def recover(name, selected, current):
     app, held = selected['app'], target(name)
     person = returns.Owner(app)
-    person.recover(held)
+    repair, _ = person.recover(held)
+    if repair.get('deployment_activates') is not current.get('activates', False):
+        raise ValueError('the recovery instructions give the wrong deployment behavior')
     if running(app):
         raise ValueError('recover started the held instance')
     return person.steps
