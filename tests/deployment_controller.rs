@@ -1071,6 +1071,86 @@ fn a_returned_deployment_fails_in_every_phase_without_blocking_the_next_one() {
 }
 
 #[test]
+fn a_held_instance_admits_a_deployment_until_its_owner_stops_it() {
+    let (_dir, original, _gate, _calls, mut request) = setup(false);
+    let (state, policies) = (original.store.root.clone(), original.policies.clone());
+    drop(original);
+    let backend = Arc::new(Returning {
+        returned: false,
+        phase: "jobs",
+    });
+    let c = Coordinator::new(state, policies, backend).unwrap();
+    let (held, _, _) = settle(&c, &request);
+    assert_eq!(held.phase, "needs_reconciliation");
+    let refused = |request: &Value| {
+        let error = c
+            .admit(
+                serde_json::to_vec(request).unwrap(),
+                0,
+                1000,
+                &mut |_| panic!(),
+            )
+            .err()
+            .expect("the request was admitted");
+        assert_eq!(
+            diagnostic(&error).unwrap()["reason"],
+            "instance_needs_reconciliation"
+        );
+    };
+    // The effects of the deployment are not proven to have ended.
+    request["nonce"] = json!("c".repeat(32));
+    refused(&request);
+
+    let installed = json!({"kind":"komizo.installed","version":1,"application":"mailroom",
+        "instance":"production","release_digest":held.release_digest,"operation_id":held.operation_id,
+        "desired_running":false,"removed":false,"expires_at":null,
+        "resources":{"networks":{},"volumes":{},"containers":{}},"secret_snapshots":{}});
+    c.store
+        .save_installed(&serde_json::from_value(installed).unwrap())
+        .unwrap();
+    let record = json!({"kind":"komizo.return","version":1,"application":"mailroom","instance":"production",
+        "operation_id":held.operation_id,"release_digest":held.release_digest,"goal":"nothing","state":"held",
+        "previous_operation_id":null,"previous_release_digest":null,"backup":null,"allocation":null,
+        "impossible":null,"reason":"job_failed","unproven":false,"attempts":0,"resumed_by":null,
+        "resumptions":0,"changed_at":1000});
+    let journal = c.store.root.join("journal").join(&held.operation_id);
+    store::atomic(
+        &journal.join("return.json"),
+        &serde_json::to_vec(&record).unwrap(),
+        0o600,
+    )
+    .unwrap();
+
+    // Only a deployment. Each other request still needs the owner first.
+    let deployment = request.clone();
+    let without_release = |action: &str, nonce: char| {
+        let mut other = deployment.clone();
+        let fields = other.as_object_mut().unwrap();
+        fields.remove("release");
+        fields.remove("registry");
+        other["action"] = json!(action);
+        other["nonce"] = json!(nonce.to_string().repeat(32));
+        other
+    };
+    for action in ["start", "restart", "backup"] {
+        refused(&without_release(action, 'd'));
+    }
+    let (second, _, _) = settle(&c, &request);
+    assert_ne!(second.operation_id, held.operation_id);
+
+    // The deployment above changed nothing, and it still waits for a repair.
+    request["nonce"] = json!("e".repeat(32));
+    settle(&c, &request);
+
+    // The owner stops the instance. No deployment repairs it any more.
+    assert!(!journal.join("held-ended.json").exists());
+    settle(&c, &without_release("stop", 'f'));
+    assert!(journal.join("held-ended.json").exists());
+    request["nonce"] = json!("9".repeat(32));
+    refused(&request);
+}
+
+#[test]
 fn a_returned_marker_outside_a_deployment_or_start_still_blocks() {
     let (_dir, original, _gate, _calls, _) = setup(false);
     let (state, policies) = (original.store.root.clone(), original.policies.clone());
