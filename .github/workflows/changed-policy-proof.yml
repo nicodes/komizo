@@ -1,0 +1,83 @@
+name: Changed policy guest proof
+on:
+  push:
+    branches: [proof/changed-policy-alpine]
+
+permissions:
+  contents: read
+
+env:
+  MISE_LOCKED: 'true'
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the exact candidate
+        run: |
+          candidate=f5229aad7a8fb49764bb32e70934e5f2aea07657
+          git checkout --detach "$candidate"
+          test "$(git rev-parse HEAD)" = "$candidate"
+          test "$(git rev-parse 'HEAD^{tree}')" = 3fed3781344b98459d568b061825f9f72f1448f1
+          git diff --quiet HEAD --
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Build Core and fetch the pinned proxy
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          mise exec -- rustup target add x86_64-unknown-linux-musl
+          mise exec -- cargo build --locked --release -j 4 --features fault-injection --bin komizo-box --target x86_64-unknown-linux-musl
+          mise exec -- python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
+      - name: Check changed policies and revoked grants
+        env:
+          TRIAL_GROUP: failures
+          TRIAL_ONLY: changed-policy
+        run: |
+          mise run trial:return
+          python3 -I - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import subprocess
+
+          output = Path('.artifacts/native-return')
+          report = json.loads((output / 'report.json').read_text())
+          cleanup = json.loads((output / 'cleanup.json').read_text())
+          selected = {
+              'changed-policy',
+              'changed-policy-refuses',
+              'changed-policy-return',
+              'changed-policy-secret-grant',
+          }
+          if set(report['cases']) != selected or report['failed']:
+              raise SystemExit('the disposable guest did not pass exactly the selected cases')
+          checks = {}
+          for name, case in report['cases'].items():
+              if case['result']['phase'] != 'passed' or case['problems'] or not case['next']:
+                  raise SystemExit(f'{name} did not pass with a successful next deployment')
+              checks[name] = case['facts']
+          if not cleanup['owned_guest_removed'] or not cleanup['private_storage_removed']:
+              raise SystemExit('the guest or its private storage was left behind')
+          binary = Path('.artifacts/rust-target/x86_64-unknown-linux-musl/release/komizo-box')
+          evidence = {
+              'source': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'tree': subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(),
+              'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
+              'checks': checks,
+              'cleanup': cleanup,
+          }
+          text = json.dumps(evidence, indent=2) + '\n'
+          print(text, end='')
+          (output / 'changed-policy-proof.json').write_text(text)
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: changed-policy-proof
+          path: .artifacts/native-return/changed-policy-proof.json
+          if-no-files-found: error
+          retention-days: 7
