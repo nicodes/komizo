@@ -4093,7 +4093,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
     // mutation lease. Its entire frozen authority closure is rechecked below.
     trace.stage = "start-guard";
     observation::guard(&scope.application, &scope.instance, &scope.service)?;
-    let after_start_binding = {
+    let (after_start_binding, restarted) = {
         trace.stage = "restart-lease";
         let Some(_lease) = controller::service_lease(&store, &scope.application, &scope.instance)?
         else {
@@ -4135,7 +4135,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
         )?;
         system.prepare_group(&probe, &current.limits, &Default::default())?;
         advance_service_epoch(&store, &current.installed)?;
-        let started = (|| -> Result<()> {
+        let started = (|| -> Result<_> {
             let monitor = super::cgroups::workload_monitor_group(
                 &scope.application,
                 &scope.instance,
@@ -4162,7 +4162,7 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
                 &scope.service,
             )?
             .ok_or_else(|| anyhow!("restarted service disappeared"))?;
-            super::engine::workload_limits(
+            let lifetimes = super::workload_guard::verified_lifetimes(
                 &after,
                 &group,
                 &current.document.release.workload.services[&scope.service].limits,
@@ -4171,30 +4171,34 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
                 after["State"]["Running"] == true,
                 "service exited during restart"
             );
-            Ok(())
+            Ok(lifetimes)
         })();
-        if let Err(error) = started {
-            advance_service_epoch(&store, &current.installed)?;
-            if cleanup_published(
-                &store,
-                &current.installed.operation_id,
-                &current.installed,
-                &scope.service,
-                Some(&current.record.id),
-                Some(&live),
-                &group,
-            )
-            .is_err()
-            {
-                return Err(error.context(
-                    "service restart failed and exact owned termination remains unproven",
-                ));
+        let restarted = match started {
+            Ok(lifetimes) => lifetimes,
+            Err(error) => {
+                advance_service_epoch(&store, &current.installed)?;
+                if cleanup_published(
+                    &store,
+                    &current.installed.operation_id,
+                    &current.installed,
+                    &scope.service,
+                    Some(&current.record.id),
+                    Some(&live),
+                    &group,
+                )
+                .is_err()
+                {
+                    return Err(error.context(
+                        "service restart failed and exact owned termination remains unproven",
+                    ));
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-        service_snapshot(&store, scope, false)?
+        };
+        let binding = service_snapshot(&store, scope, false)?
             .ok_or_else(|| anyhow!("restarted service authority disappeared"))?
-            .binding
+            .binding;
+        (binding, restarted)
     };
     trace.stage = "restart-readiness";
     // Route generation reads current protected state itself. HTTP readiness is
@@ -4203,12 +4207,22 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
         &store,
         deadline.min(Instant::now() + Duration::from_secs(20)),
     )?;
-    readiness(
-        &frozen.document,
-        &frozen.policy,
-        &scope.instance,
-        deadline.min(Instant::now() + Duration::from_secs(15)),
-    )?;
+    let ready = readiness_runtime()?.block_on(wait_after_restart(
+        readiness_checks(
+            &frozen.document,
+            &frozen.policy,
+            &scope.instance,
+            deadline.min(Instant::now() + Duration::from_secs(15)),
+        ),
+        || {
+            restarted
+                .as_ref()
+                .is_some_and(|payload| payload.payload_exited())
+        },
+    ))?;
+    if !ready {
+        return trace.skip("restarted-container-exited");
+    }
     // No operational metadata or source acceptance is inferred from this old
     // observation if admission changed the instance while readiness ran.
     trace.stage = "restart-final-check";
@@ -4413,7 +4427,45 @@ fn readiness(
     instance: &str,
     deadline: Instant,
 ) -> Result<()> {
-    let client = reqwest::blocking::Client::builder()
+    readiness_runtime()?.block_on(readiness_checks(document, policy, instance, deadline))
+}
+
+fn readiness_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+/// Keep an in-flight readiness request alive while the exact restarted
+/// payload still runs. Dropping the future cancels the request on exit.
+async fn wait_after_restart(
+    readiness: impl Future<Output = Result<()>>,
+    exited: impl Fn() -> bool,
+) -> Result<bool> {
+    let mut readiness = std::pin::pin!(readiness);
+    loop {
+        if exited() {
+            return Ok(false);
+        }
+        if let Ok(result) =
+            tokio::time::timeout(Duration::from_millis(500), readiness.as_mut()).await
+        {
+            return if exited() {
+                Ok(false)
+            } else {
+                result.map(|()| true)
+            };
+        }
+    }
+}
+
+async fn readiness_checks(
+    document: &ReleaseDocument,
+    policy: &Policy,
+    instance: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -4448,8 +4500,8 @@ fn readiness(
                 check.url,
                 last_error
             );
-            let result = (|| -> Result<()> {
-                let response = client
+            let result = async {
+                let mut response = client
                     .get(&check.url)
                     .timeout(
                         deadline
@@ -4457,7 +4509,8 @@ fn readiness(
                             .min(Duration::from_secs(15)),
                     )
                     .header("Cache-Control", "no-cache")
-                    .send()?;
+                    .send()
+                    .await?;
                 ensure!(
                     response.status().as_u16() == check.status,
                     "readiness HTTP status {} differs from {}",
@@ -4473,8 +4526,13 @@ fn readiness(
                     "readiness response has no matching accepted release header"
                 );
                 let mut body = Vec::new();
-                response.take((1 << 20) + 1).read_to_end(&mut body)?;
-                ensure!(body.len() <= 1 << 20, "readiness body exceeds bound");
+                while let Some(chunk) = response.chunk().await? {
+                    ensure!(
+                        chunk.len() <= (1 << 20) - body.len(),
+                        "readiness body exceeds bound"
+                    );
+                    body.extend_from_slice(&chunk);
+                }
                 if let Some(text) = &check.contains {
                     ensure!(
                         std::str::from_utf8(&body)?.contains(text),
@@ -4490,12 +4548,13 @@ fn readiness(
                     );
                 }
                 Ok(())
-            })();
+            }
+            .await;
             match result {
                 Ok(()) => break,
                 Err(error) => last_error = format!("{error:#}").chars().take(768).collect(),
             }
-            std::thread::sleep(Duration::from_millis(500));
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
     Ok(())
@@ -7051,6 +7110,58 @@ mod recovery_tests {
         assert_eq!(pass.outcome, "error");
         assert_eq!(pass.stage.as_deref(), Some("restart-readiness"));
         assert!(!Trace::default().pass(&Ok(())).restarted);
+    }
+
+    #[test]
+    fn an_exited_restart_cancels_in_flight_readiness() {
+        use std::cell::Cell;
+
+        struct Request<'a>(&'a Cell<bool>);
+        impl Drop for Request<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let checks = Cell::new(0);
+        let cancelled = Cell::new(false);
+        let ready = readiness_runtime()
+            .unwrap()
+            .block_on(wait_after_restart(
+                async {
+                    let _request = Request(&cancelled);
+                    std::future::pending().await
+                },
+                || {
+                    checks.set(checks.get() + 1);
+                    checks.get() == 2
+                },
+            ))
+            .unwrap();
+        assert!(!ready);
+        assert!(cancelled.get());
+    }
+
+    #[test]
+    fn a_live_restart_keeps_its_slow_readiness_request_and_its_errors() {
+        let runtime = readiness_runtime().unwrap();
+        let ready = runtime
+            .block_on(wait_after_restart(
+                async {
+                    tokio::time::sleep(Duration::from_millis(550)).await;
+                    Ok(())
+                },
+                || false,
+            ))
+            .unwrap();
+        assert!(ready);
+        let error = runtime
+            .block_on(wait_after_restart(
+                async { Err(anyhow!("readiness refused")) },
+                || false,
+            ))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "readiness refused");
     }
 
     #[test]
