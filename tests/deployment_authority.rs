@@ -689,6 +689,29 @@ fn current_is_only_a_read_selector_and_secret_updates_are_owner_only() {
 }
 
 #[test]
+fn only_an_owner_recovers_an_operation() {
+    let mut p = serde_json::to_value(policy()).unwrap();
+    // The rule holds also for a policy that names a workflow for it.
+    p["authority"]["workflows"]["recover"] = p["authority"]["workflows"]["deploy"].clone();
+    let p: Policy = serde_json::from_value(p).unwrap();
+    let mut r = request();
+    let fields = r.as_object_mut().unwrap();
+    fields.remove("release");
+    fields.remove("release_proof");
+    r["action"] = json!("recover");
+    r["operation"] = json!("5".repeat(32));
+    r["proof"] = json!(sign(&claims(&r)));
+    let refused = admit(&r, &p, 1000).err().unwrap();
+    assert!(
+        format!("{refused:#}").contains("GitHub cannot"),
+        "{refused:#}"
+    );
+    r["authority"] = json!("owner");
+    r.as_object_mut().unwrap().remove("proof");
+    assert!(admit(&r, &p, 0).is_ok());
+}
+
+#[test]
 fn production_removal_requires_owner_and_explicit_volume_fingerprints() {
     let p = policy();
     let mut r = request();
