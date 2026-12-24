@@ -455,7 +455,7 @@ def failing_backup(app, name, body):
 
 
 def failed_operation(receipt, phase, facts):
-    """The receipt, failure record and line agree with the task's own status."""
+    """Check the stored failure and the diagnostic sent to the caller."""
     operation=receipt.get('operation_id')
     if (receipt.get('kind')!='komizo.operation' or receipt.get('ok') is not False or not isinstance(operation,str)
             or receipt.get('phase')!=phase or receipt.get('reconciliation_required') is not (phase=='needs_reconciliation')):
@@ -463,13 +463,20 @@ def failed_operation(receipt, phase, facts):
             {key:receipt.get(key) for key in ['kind','phase','ok','reconciliation_required']}))
     journal=Path('/var/lib/komizo/journal')/operation
     failure=journal/'failure.json'
-    recorded=json.loads(failure.read_text()) if failure.exists() else {}
+    failure_text=failure.read_text() if failure.exists() else ''
+    recorded=json.loads(failure_text) if failure_text else {}
+    if ('on purpose' in json.dumps(runtime.LAST_DIAGNOSTICS)
+            or 'on purpose' in json.dumps(receipt) or 'on purpose' in failure_text):
+        raise ValueError('failed task exposed its protected output')
+    # Both failures were recorded in jobs with the task's own exit status.
+    if (recorded.get('phase'),recorded.get('code'),recorded.get('reason'),recorded.get('facts'))!=(
+            'jobs','jobs_failed','task_failed',facts):
+        raise ValueError('stored task failure differs from its program status')
+    # Only the blocked receipt also tells the caller how to recover.
+    diagnostic_facts={**facts,'recover':'recover','then':'nothing'} if phase=='needs_reconciliation' else facts
     lines=[(d.get('operation_id'),d.get('phase'),d.get('reason'),d.get('facts')) for d in runtime.LAST_DIAGNOSTICS]
-    # The task failed in jobs whatever the outcome; the record keeps that phase.
-    if ((recorded.get('phase'),recorded.get('code'),recorded.get('reason'),recorded.get('facts'))!=('jobs','jobs_failed','task_failed',facts)
-            or lines!=[(operation,'jobs','task_failed',facts)] or 'on purpose' in json.dumps(runtime.LAST_DIAGNOSTICS)
-            or 'on purpose' in json.dumps(receipt) or 'on purpose' in failure.read_text()):
-        raise ValueError('failed task reason differs from its program status: '+json.dumps(lines))
+    if lines!=[(operation,'jobs','task_failed',diagnostic_facts)]:
+        raise ValueError('emitted task diagnostic differs from the expected facts: '+json.dumps(lines))
     return operation,journal
 
 
