@@ -163,6 +163,14 @@ pub(super) fn plan(
         if !admits(policy, &store.release(&previous.release_digest)?, previous) {
             impossible = Some("policy_refuses");
         }
+        if impossible.is_none() {
+            let allocation =
+                system::protected_allocation(store, &previous.application, &previous.instance)?;
+            record.kernel_allocation = Some(return_record::KernelAllocation {
+                limits: allocation.limits,
+                controls: allocation.controls,
+            });
+        }
     }
     if goal == Goal::PreparedRelease {
         let prepared = prepared_path(store, &operation.application, &operation.instance)?;
@@ -702,7 +710,19 @@ impl<'a> Host<'a> {
             record.allocation.as_ref(),
             Some((policy.startup_memory_bytes, self.id())),
         )?;
-        system::instance_allocation(store, &self.system, &policy, &installed.instance)?;
+        if let Some(allocation) = &record.kernel_allocation {
+            system::set_instance_allocation(
+                store,
+                &self.system,
+                &installed.application,
+                &installed.instance,
+                &allocation.limits,
+                &allocation.controls,
+            )?;
+        } else {
+            // A return admitted by an older Core has no kernel snapshot.
+            system::instance_allocation(store, &self.system, &policy, &installed.instance)?;
+        }
         self.install_missing(installed, document, true)?;
         installed.desired_running = true;
         store.save_installed(installed)?;
@@ -718,7 +738,6 @@ impl<'a> Host<'a> {
             }
             start_service(
                 store,
-                &policy,
                 installed,
                 document,
                 &name,

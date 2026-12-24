@@ -2306,6 +2306,120 @@ fn stop_services(
     Ok(())
 }
 
+/// Start only the services of an installed release, never its one-shot jobs.
+fn start_installed_services(
+    store: &Store,
+    installed: &mut Installed,
+    document: &ReleaseDocument,
+    operation_id: &str,
+    deadline: Instant,
+) -> Result<()> {
+    let system = System { deadline };
+    let engine = Engine { deadline };
+    installed.desired_running = true;
+    installed.operation_id = operation_id.to_owned();
+    store.save_installed(installed)?;
+    install_missing(store, installed, document, true, &system, operation_id)?;
+    wanted(store, installed, true, &system, operation_id)?;
+    for name in order(document)? {
+        if document.release.workload.services.contains_key(&name) {
+            start_service(store, installed, document, &name, &engine, &system)?;
+        } else {
+            ensure!(
+                jobs::completed(store, document, &name, installed)?,
+                "start cannot replay a one-shot job"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn allocate_installed_start(
+    store: &Store,
+    policy: &Policy,
+    installed: &mut Installed,
+    document: &ReleaseDocument,
+    job: &Job,
+    operation: &mut Operation,
+) -> Result<capacity::Capacity> {
+    let (application, instance) = (&job.request.application, &job.request.instance);
+    let system = System {
+        deadline: job.deadline,
+    };
+    let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
+    let previous = if job.request.action == "restart" {
+        Some((
+            capacity::allocation(store, application, instance)?,
+            system::protected_allocation(store, application, instance)?,
+        ))
+    } else {
+        None
+    };
+    capacity::reserve(store, &capacity, policy, document, job, true)?;
+    advance(store, operation, "jobs")?;
+    let Some((reservation, limits)) = previous else {
+        system::instance_allocation(store, &system, policy, instance)?;
+        return Ok(capacity);
+    };
+
+    let was_running = installed.desired_running;
+    let previous_operation = installed.operation_id.clone();
+    let stopped = stop_services(
+        store,
+        installed,
+        &Engine {
+            deadline: job.deadline,
+        },
+        &system,
+        false,
+        &job.operation_id,
+    );
+    let restore_limits = stopped.is_ok();
+    let attempt = stopped.and_then(|()| {
+        system::instance_allocation(store, &system, policy, instance)?;
+        super::fault::point("restart-allocation")
+    });
+    let Err(error) = attempt else {
+        return Ok(capacity);
+    };
+
+    // A stop that could not be proved does not authorize kernel changes. If
+    // the stop succeeded, put back the allocation and the previously desired
+    // services, even when the original allocation consumed its deadline.
+    let deadline = Instant::now() + super::return_record::GRACE;
+    let restored = return_effects::contained(|| {
+        capacity::put_back(store, application, instance, reservation.as_ref(), None)?;
+        if !restore_limits {
+            return Ok(());
+        }
+        system::reconcile_framework_units(store, application, instance, deadline)?;
+        system::set_instance_allocation(
+            store,
+            &System { deadline },
+            application,
+            instance,
+            &limits.limits,
+            &limits.controls,
+        )?;
+        if was_running {
+            start_installed_services(store, installed, document, &job.operation_id, deadline)?;
+            proxy::refresh(store, deadline)?;
+            readiness(document, policy, instance, deadline)?;
+            installed.operation_id = previous_operation;
+            store.save_installed(installed)?;
+        }
+        Ok(())
+    });
+    if let Err(restore) = restored {
+        return_effects::note(store, &job.operation_id, &restore);
+        return Err(error);
+    }
+    if restore_limits {
+        return Err(error.context(super::failure::Returned));
+    }
+    Err(error)
+}
+
 /// Stop one recorded service and remove its container, unit and record.
 fn remove_service(
     store: &Store,
@@ -2771,7 +2885,7 @@ pub(super) fn probe_due(
 
 fn service_probe(
     store: &Store,
-    policy: &Policy,
+    limits: &Limits,
     installed: &Installed,
     name: &str,
     value: &serde_json::Value,
@@ -2818,12 +2932,7 @@ fn service_probe(
         name,
         &record.ownership,
     )?;
-    super::cgroups::prepare(
-        &group,
-        instance_limits(policy, &installed.instance)?,
-        &Default::default(),
-        engine.deadline,
-    )?;
+    super::cgroups::prepare(&group, limits, &Default::default(), engine.deadline)?;
     engine.health_in_group(&record.id, &group)?;
     commit_probe(store, installed, name, &record.id, started_at, now)
 }
@@ -2971,7 +3080,6 @@ impl StartupFailure {
 
 fn start_service(
     store: &Store,
-    policy: &Policy,
     installed: &mut Installed,
     document: &ReleaseDocument,
     name: &str,
@@ -2986,16 +3094,10 @@ fn start_service(
             config.wanted && installed.desired_running,
             "service start is not desired by its protected state"
         );
-        let limits = if installed.instance == "production" {
-            &policy.limits
-        } else {
-            &policy
-                .previews
-                .as_ref()
-                .ok_or_else(|| anyhow!("preview allocation missing"))?
-                .limits
-        };
         stage = StartupStage::Prepare;
+        let allocation =
+            system::protected_allocation(store, &installed.application, &installed.instance)?;
+        let limits = &allocation.limits;
         let group = service_group(installed, name, &config.ownership)?;
         system.prepare_group(&group, limits, &Default::default())?;
         let mut record = installed.resources.containers[name].clone();
@@ -3104,7 +3206,7 @@ fn start_service(
                     StartupCondition::Unhealthy
                 );
                 stage = StartupStage::HealthProbe;
-                service_probe(store, policy, installed, name, &value, health, engine)?;
+                service_probe(store, limits, installed, name, &value, health, engine)?;
                 std::thread::sleep(Duration::from_millis(100));
             }
             Ok(())
@@ -3213,18 +3315,6 @@ struct ServiceSnapshot {
     config: units::ServiceConfig,
     record: store::ContainerRecord,
     binding: String,
-}
-
-fn instance_limits<'a>(policy: &'a Policy, instance: &str) -> Result<&'a Limits> {
-    if instance == "production" {
-        Ok(&policy.limits)
-    } else {
-        Ok(&policy
-            .previews
-            .as_ref()
-            .ok_or_else(|| anyhow!("preview allocation missing"))?
-            .limits)
-    }
 }
 
 // Caller holds the short, priority-aware maintenance lease. This reads and
@@ -4356,7 +4446,7 @@ fn activate(
             )?;
             super::fault::point("job-completed")?;
         } else {
-            start_service(store, policy, installed, document, &name, &engine, &system)?;
+            start_service(store, installed, document, &name, &engine, &system)?;
             super::fault::point("service-started")?;
         }
     }
@@ -5574,7 +5664,6 @@ impl Native {
                             {
                                 start_service(
                                     store,
-                                    policy,
                                     &mut installed,
                                     &old_document,
                                     &name,
@@ -5653,13 +5742,6 @@ impl Native {
                     udp::preflight(&document.release, job.deadline)?;
                     proxy::check_routes(&document.release)?;
                     data::require(store, &installed, &document, &engine)?;
-                    let missing = document
-                        .release
-                        .workload
-                        .services
-                        .keys()
-                        .filter(|name| !installed.resources.containers.contains_key(*name))
-                        .collect::<Vec<_>>();
                     // A start runs no job, so a release that never ran completely
                     // must be deployed again. Say so before the first effect.
                     for name in document.release.workload.jobs.keys() {
@@ -5673,52 +5755,21 @@ impl Native {
                             )
                         );
                     }
-                    let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
-                    capacity::reserve(store, &capacity, policy, &document, job, true)?;
-                    advance(store, operation, "jobs")?;
-                    system::instance_allocation(store, &system, policy, instance)?;
-                    if job.request.action == "restart" {
-                        stop_services(
-                            store,
-                            &mut installed,
-                            &engine,
-                            &system,
-                            false,
-                            &job.operation_id,
-                        )?;
-                    }
-                    installed.desired_running = true;
-                    installed.operation_id = job.operation_id.clone();
-                    store.save_installed(&installed)?;
-                    if !missing.is_empty() {
-                        install_missing(
-                            store,
-                            &mut installed,
-                            &document,
-                            true,
-                            &system,
-                            &job.operation_id,
-                        )?;
-                    }
-                    wanted(store, &mut installed, true, &system, &job.operation_id)?;
-                    for name in order(&document)? {
-                        if document.release.workload.services.contains_key(&name) {
-                            start_service(
-                                store,
-                                policy,
-                                &mut installed,
-                                &document,
-                                &name,
-                                &engine,
-                                &system,
-                            )?;
-                        } else {
-                            ensure!(
-                                jobs::completed(store, &document, &name, &installed)?,
-                                "start cannot replay a one-shot job"
-                            );
-                        }
-                    }
+                    let capacity = allocate_installed_start(
+                        store,
+                        policy,
+                        &mut installed,
+                        &document,
+                        job,
+                        operation,
+                    )?;
+                    start_installed_services(
+                        store,
+                        &mut installed,
+                        &document,
+                        &job.operation_id,
+                        job.deadline,
+                    )?;
                     advance(store, operation, "installing")?;
                     advance(store, operation, "activating")?;
                     proxy::refresh(store, job.deadline)?;
@@ -7229,18 +7280,11 @@ mod recovery_tests {
         installed.desired_running = true;
         store.save_release(&document).unwrap();
         store.save_installed(&installed).unwrap();
-        let policy: Policy = serde_json::from_value(json!({
-            "kind":"komizo.policy","version":1,"application":installed.application,
-            "authority":{"kind":"owner"},"artifact_prefixes":["ghcr.io/example/mailroom"],
-            "hostnames":["mail.example"], "limits":document.release.workload.services["api"].limits
-        }))
-        .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         // The isolated Store has no protected unit ledger. Configuration must
         // fail before the first engine command or cgroup change.
         let error = start_service(
             &store,
-            &policy,
             &mut installed,
             &document,
             "api",
