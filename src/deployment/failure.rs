@@ -256,6 +256,20 @@ impl std::fmt::Display for Settled {
     }
 }
 
+/// Marks a failed deployment or start after which the instance is proven to be
+/// as it was before it: the previous release runs again, or nothing changed.
+/// Only this ends such an operation as `failed` once its effects began.
+#[derive(Clone, Copy, Debug)]
+pub struct Returned;
+impl std::fmt::Display for Returned {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the instance is as it was before the failed operation")
+    }
+}
+pub fn returned(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Returned>().is_some()
+}
+
 /// Finds the marker at any depth of the error's context chain, not only
 /// outermost. That is safe because only the native standalone backup
 /// attaches it, after its proofs, and the worker honours it only for a

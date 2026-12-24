@@ -211,6 +211,61 @@ fn alpine_release(os: &str) -> Result<()> {
     Ok(())
 }
 
+/// Podman completes the configuration at the first start: it adds its own
+/// annotations, the default limits, and `HOME` and `HOSTNAME`. An inspection
+/// from before the start does not have them. Everything else must be equal.
+fn started_with(actual: &Value, expected: &Value) -> bool {
+    let additions = |actual: &Value, expected: &Value, allowed: &[&str]| {
+        let (Some(actual), Some(expected)) = (actual.as_array(), expected.as_array()) else {
+            return actual == expected;
+        };
+        actual.starts_with(expected)
+            && actual[expected.len()..].iter().all(|value| {
+                let name = value.as_str().or_else(|| value["Name"].as_str());
+                name.is_some_and(|name| allowed.iter().any(|allowed| name.starts_with(allowed)))
+            })
+    };
+    let annotations = |actual: &Value, expected: &Value| {
+        let expected = expected.as_object();
+        expected.is_none_or(|expected| {
+            expected
+                .iter()
+                .all(|(key, value)| actual.get(key) == Some(value))
+        }) && actual.as_object().is_none_or(|actual| {
+            actual.keys().all(|key| {
+                expected.is_some_and(|expected| expected.contains_key(key))
+                    || [
+                        "io.container.manager",
+                        "org.opencontainers.image.stopSignal",
+                        "org.systemd.property.KillSignal",
+                        "org.systemd.property.TimeoutStopUSec",
+                    ]
+                    .contains(&key.as_str())
+            })
+        })
+    };
+    let rest = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(value) = value.as_object_mut() {
+            for key in ["Annotations", "Env", "Ulimits"] {
+                value.remove(key);
+            }
+        }
+        value
+    };
+    ["Config", "HostConfig"].iter().all(|key| {
+        let (actual, expected) = (&actual[key], &expected[key]);
+        rest(actual) == rest(expected)
+            && annotations(&actual["Annotations"], &expected["Annotations"])
+            && additions(&actual["Env"], &expected["Env"], &["HOME=", "HOSTNAME="])
+            && additions(
+                &actual["Ulimits"],
+                &expected["Ulimits"],
+                &["RLIMIT_NOFILE", "RLIMIT_NPROC"],
+            )
+    })
+}
+
 fn cleanup_identity(actual: &Value, expected: &Value) -> Result<String> {
     let id = expected["Id"]
         .as_str()
@@ -234,17 +289,10 @@ fn cleanup_identity(actual: &Value, expected: &Value) -> Result<String> {
                 .is_some_and(|value| digest(&normalize_id(value)))
             && expected["AppArmorProfile"] == super::bootstrap::WORKLOAD_PROFILE
             && actual["Id"] == id
-            && [
-                "Config",
-                "HostConfig",
-                "Mounts",
-                "Image",
-                "Name",
-                "AppArmorProfile",
-                "OCIRuntime"
-            ]
-            .iter()
-            .all(|key| actual[key] == expected[key]),
+            && ["Mounts", "Image", "Name", "AppArmorProfile", "OCIRuntime"]
+                .iter()
+                .all(|key| actual[key] == expected[key])
+            && started_with(actual, expected),
         "owned cleanup refused changed or incomplete immutable container identity"
     );
     Ok(id.to_owned())
@@ -1547,5 +1595,42 @@ mod host_tests {
         let mut incomplete = expected.clone();
         incomplete["Config"] = json!({});
         assert!(cleanup_identity(&incomplete, &incomplete).is_err());
+    }
+
+    #[test]
+    fn cleanup_accepts_only_what_the_first_start_adds() {
+        use serde_json::json;
+        // Podman 5.8 on Alpine 3.24, before and after `podman start`.
+        let before = json!({"Id":"b".repeat(64),"Image":"sha256:".to_owned()+&"c".repeat(64),"Name":"kmz-fixed-api","AppArmorProfile":super::super::bootstrap::WORKLOAD_PROFILE,"OCIRuntime":"crun","Mounts":[],
+            "HostConfig":{"CgroupParent":"/komizo/production/fixed","Annotations":null,"Ulimits":[{"Name":"RLIMIT_NOFILE","Soft":100,"Hard":200}]},
+            "Config":{"Annotations":null,"Env":["A=1","PATH=/usr/bin","container=podman"],"Labels":{"io.komizo.application":"alpha","io.komizo.instance":"production","io.komizo.service":"api","io.komizo.release":"sha256:".to_owned()+&"d".repeat(64),"io.komizo.ownership":"a".repeat(32)}}});
+        let annotations = json!({"io.container.manager":"libpod","org.opencontainers.image.stopSignal":"15",
+            "org.systemd.property.KillSignal":"15","org.systemd.property.TimeoutStopUSec":"uint64 10000000"});
+        let mut started = before.clone();
+        started["Config"]["Annotations"] = annotations.clone();
+        started["HostConfig"]["Annotations"] = annotations;
+        for entry in ["HOME=/", "HOSTNAME=0123456789ab"] {
+            let environment = started["Config"]["Env"].as_array_mut().unwrap();
+            environment.push(json!(entry));
+        }
+        let limits = started["HostConfig"]["Ulimits"].as_array_mut().unwrap();
+        limits.push(json!({"Name":"RLIMIT_NPROC","Soft":1048576,"Hard":1048576}));
+        cleanup_identity(&started, &before).unwrap();
+        cleanup_identity(&started, &started).unwrap();
+        // A started container never loses these facts again.
+        assert!(cleanup_identity(&before, &started).is_err());
+        for (pointer, value) in [
+            ("/Config/Env/0", json!("A=2")),
+            ("/Config/Env/3", json!("LD_PRELOAD=/x")),
+            ("/Config/Annotations", json!({"run.oci.handler":"x"})),
+            ("/Config/Labels/io.komizo.ownership", json!("e".repeat(32))),
+            ("/HostConfig/CgroupParent", json!("/other")),
+            ("/HostConfig/Ulimits/0/Hard", json!(300)),
+            ("/HostConfig/Ulimits/1/Name", json!("RLIMIT_CORE")),
+        ] {
+            let mut foreign = started.clone();
+            *foreign.pointer_mut(pointer).unwrap() = value;
+            assert!(cleanup_identity(&foreign, &before).is_err(), "{pointer}");
+        }
     }
 }

@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
 
+#[path = "job_ends.rs"]
+mod ends;
+pub(super) use ends::{End, ends};
+
 const NATIVE_TIMER_RESERVE_SECONDS: u64 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -661,6 +665,7 @@ fn run_with(
             "new job already executed before its proven native start"
         );
         before_start = Some(created);
+        super::fault::point("job-created")?;
         let start_deadline = deadline
             - std::time::Duration::from_secs(u64::from(timeout) + NATIVE_TIMER_RESERVE_SECONDS);
         ensure!(
@@ -672,6 +677,7 @@ fn run_with(
         owned(runtime, &receipt, value, installed, config_digest)?;
         receipt.phase = "running".into();
         save(store, &receipt)?;
+        super::fault::point("job-started")?;
         let output = runtime.run(&[
             "wait",
             "--condition=stopped",
@@ -1154,6 +1160,76 @@ pub fn log_id(
     Ok(receipt.container_id)
 }
 
+/// Retire the exactly owned container of a job that the engine proves never
+/// started. The proof is durable before the removal, and the removal before
+/// the receipt changes.
+fn abandon_never_started(
+    store: &Store,
+    runtime: &impl Runtime,
+    mut receipt: Receipt,
+    actual: &serde_json::Value,
+) -> Result<Receipt> {
+    let state = &actual["State"];
+    let proof = canonical(
+        &json!({"kind":"komizo.job-never-started","version":1,"receipt":receipt,
+        "native":{"Id":actual["Id"],"Timeout":actual["Config"]["Timeout"],
+            "config_sha256":document_digest(&canonical(&actual["Config"])?),
+            "State":{"Running":state["Running"],"Paused":state["Paused"],"Pid":state["Pid"],
+                "Status":state["Status"],"ExitCode":state["ExitCode"],
+                "StartedAt":state["StartedAt"],"FinishedAt":state["FinishedAt"],
+                "OOMKilled":state["OOMKilled"]}}}),
+    )?;
+    let path = abandonment_path(store, &receipt);
+    preserve_job_evidence(&path, &proof)?;
+    runtime.retire_empty_group(&job_group(&receipt)?, cleanup_deadline())?;
+    // Without --force a concurrent transition to running refuses.
+    // Never kill or infer exit evidence for an unstarted job.
+    runtime.run(&["rm", "--", &receipt.container_id])?;
+    ensure!(
+        !runtime.exists("container", &receipt.container_name)?
+            && !runtime.exists("container", &receipt.container_id)?,
+        "never-started native removal remains unproven"
+    );
+    receipt.phase = "abandoned_before_start".into();
+    preserve_job_evidence(
+        &path.with_extension("removed.json"),
+        &canonical(&json!({
+        "kind":"komizo.job-never-started-removed","version":1,
+        "proof_sha256":document_digest(&proof),
+        "receipt_sha256":document_digest(&canonical(&serde_json::to_value(&receipt)?)?)}))?,
+    )?;
+    save(store, &receipt)?;
+    Ok(receipt)
+}
+
+/// Complete `abandon_never_started` after a stop between its removal proof and
+/// its receipt.
+fn finish_abandonment(store: &Store, runtime: &impl Runtime, receipt: &Receipt) -> Result<Receipt> {
+    // A durable removal proof can precede the cache update if the
+    // controller dies. Finish metadata only; absence without that
+    // exact proof never establishes that an uncertain job was unused.
+    let proof = crate::strict::value(
+        &store::read_protected(&abandonment_path(store, receipt), 64 << 10)?,
+        64 << 10,
+    )?;
+    ensure!(
+        canonical(&proof["receipt"])? == canonical(&serde_json::to_value(receipt)?)?,
+        "never-started original receipt changed before finalization"
+    );
+    let mut abandoned = receipt.clone();
+    abandoned.phase = "abandoned_before_start".into();
+    validate(&abandoned)?;
+    abandoned_evidence(store, &abandoned)?;
+    ensure!(
+        !runtime.exists("container", &receipt.container_name)?
+            && !runtime.exists("container", &receipt.container_id)?,
+        "never-started removal proof still has a native identity"
+    );
+    runtime.retire_empty_group(&job_group(receipt)?, cleanup_deadline())?;
+    save(store, &abandoned)?;
+    Ok(abandoned)
+}
+
 /// The caller must independently authenticate root-owned data recovery evidence
 /// before setting allow_failed. This resolves the operation, never the job cache.
 pub fn reconcile_with_evidence(
@@ -1250,62 +1326,12 @@ fn reconcile_with(
                 .with_extension("removed.json")
                 .try_exists()?
         {
-            // A durable removal proof can precede the cache update if the
-            // controller dies. Finish metadata only; absence without that
-            // exact proof never establishes that an uncertain job was unused.
-            let proof = crate::strict::value(
-                &store::read_protected(&abandonment_path(store, &receipt), 64 << 10)?,
-                64 << 10,
-            )?;
-            ensure!(
-                canonical(&proof["receipt"])? == canonical(&serde_json::to_value(&receipt)?)?,
-                "never-started original receipt changed before finalization"
-            );
-            let mut abandoned = receipt.clone();
-            abandoned.phase = "abandoned_before_start".into();
-            validate(&abandoned)?;
-            abandoned_evidence(store, &abandoned)?;
-            ensure!(
-                !runtime.exists("container", &receipt.container_name)?
-                    && !runtime.exists("container", &receipt.container_id)?,
-                "never-started removal proof still has a native identity"
-            );
-            runtime.retire_empty_group(&job_group(&receipt)?, cleanup_deadline())?;
-            save(store, &abandoned)?;
+            finish_abandonment(store, runtime, &receipt)?;
             continue;
         }
         let actual = owned(runtime, &receipt, value, installed, config_digest)?;
         if ["starting", "uncertain"].contains(&receipt.phase.as_str()) && never_started(&actual) {
-            let state = &actual["State"];
-            let proof = canonical(
-                &json!({"kind":"komizo.job-never-started","version":1,"receipt":receipt,
-                "native":{"Id":actual["Id"],"Timeout":actual["Config"]["Timeout"],
-                    "config_sha256":document_digest(&canonical(&actual["Config"])?),
-                    "State":{"Running":state["Running"],"Paused":state["Paused"],"Pid":state["Pid"],
-                        "Status":state["Status"],"ExitCode":state["ExitCode"],
-                        "StartedAt":state["StartedAt"],"FinishedAt":state["FinishedAt"],
-                        "OOMKilled":state["OOMKilled"]}}}),
-            )?;
-            let path = abandonment_path(store, &receipt);
-            preserve_job_evidence(&path, &proof)?;
-            runtime.retire_empty_group(&job_group(&receipt)?, cleanup_deadline())?;
-            // Without --force a concurrent transition to running refuses.
-            // Never kill or infer exit evidence for an unstarted job.
-            runtime.run(&["rm", "--", &receipt.container_id])?;
-            ensure!(
-                !runtime.exists("container", &receipt.container_name)?
-                    && !runtime.exists("container", &receipt.container_id)?,
-                "never-started native removal remains unproven"
-            );
-            receipt.phase = "abandoned_before_start".into();
-            preserve_job_evidence(
-                &path.with_extension("removed.json"),
-                &canonical(&json!({
-                "kind":"komizo.job-never-started-removed","version":1,
-                "proof_sha256":document_digest(&proof),
-                "receipt_sha256":document_digest(&canonical(&serde_json::to_value(&receipt)?)?)}))?,
-            )?;
-            save(store, &receipt)?;
+            abandon_never_started(store, runtime, receipt, &actual)?;
             continue;
         }
         let exit = actual["State"]["ExitCode"]
@@ -1347,15 +1373,15 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    struct Fixture {
+    pub(super) struct Fixture {
         _directory: tempfile::TempDir,
-        store: Store,
-        document: ReleaseDocument,
+        pub(super) store: Store,
+        pub(super) document: ReleaseDocument,
         policy: Policy,
-        installed: Installed,
+        pub(super) installed: Installed,
     }
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let directory =
                 tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
             let store = Store::new(directory.path().join("state")).unwrap();
@@ -1426,7 +1452,7 @@ mod tests {
                 installed,
             }
         }
-        fn receipt(&self) -> Option<Receipt> {
+        pub(super) fn receipt(&self) -> Option<Receipt> {
             read(
                 &self.store,
                 "mailroom",
@@ -1435,7 +1461,7 @@ mod tests {
             )
             .unwrap()
         }
-        fn run(&self, runtime: &Fake<'_>) -> Result<Receipt> {
+        pub(super) fn run(&self, runtime: &Fake<'_>) -> Result<Receipt> {
             self.run_until(runtime, Instant::now() + Duration::from_secs(30))
         }
         fn run_until(&self, runtime: &Fake<'_>, deadline: Instant) -> Result<Receipt> {
@@ -1453,17 +1479,18 @@ mod tests {
             )
         }
     }
-    struct Fake<'a> {
+    pub(super) struct Fake<'a> {
         fixture: &'a Fixture,
-        calls: RefCell<Vec<Vec<String>>>,
-        container: RefCell<Option<Value>>,
-        fail: Option<&'static str>,
-        exit: i32,
+        pub(super) calls: RefCell<Vec<Vec<String>>>,
+        pub(super) container: RefCell<Option<Value>>,
+        pub(super) fail: Option<&'static str>,
+        pub(super) exit: i32,
         corrupt_owner: bool,
         corrupt_mount: bool,
         corrupt_timeout: bool,
         corrupt_parent: bool,
-        fail_group: Option<&'static str>,
+        pub(super) fail_group: Option<&'static str>,
+        pub(super) fail_exists: bool,
         fresh_terminal: Option<i32>,
         escaped_process: Option<&'static str>,
         fail_kill: bool,
@@ -1476,7 +1503,7 @@ mod tests {
         next_container_id: RefCell<String>,
     }
     impl<'a> Fake<'a> {
-        fn new(fixture: &'a Fixture) -> Self {
+        pub(super) fn new(fixture: &'a Fixture) -> Self {
             Self {
                 fixture,
                 calls: RefCell::new(vec![]),
@@ -1488,6 +1515,7 @@ mod tests {
                 corrupt_timeout: false,
                 corrupt_parent: false,
                 fail_group: None,
+                fail_exists: false,
                 fresh_terminal: None,
                 escaped_process: None,
                 fail_kill: false,
@@ -1765,6 +1793,7 @@ mod tests {
             }
         }
         fn exists(&self, _kind: &str, _name: &str) -> Result<bool> {
+            ensure!(!self.fail_exists, "synthetic engine failure");
             Ok(self.container.borrow().is_some())
         }
         fn inspect(&self, _kind: &str, _name: &str) -> Result<Value> {
