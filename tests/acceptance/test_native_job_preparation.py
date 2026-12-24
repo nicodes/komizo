@@ -154,11 +154,12 @@ class StoppedUpstreamRecovery(unittest.TestCase):
         self.config['wanted']=False;self.installed['desired_running']=False;self.write_current()
         self.actual['State'].update(Running=False,Pid=0,FinishedAt='2026-11-12T12:00:10Z',ExitCode=143)
 
-    def test_normal_stop_changes_only_wanted(self):
+    def test_normal_stop_changes_only_wanted_and_recovery_preserves_stopped_identity(self):
         before=self.snapshot();self.stop();stopped=self.snapshot()
         fixture.stopped_upstream(before,stopped)
         self.assertNotEqual(before['config_sha256'],stopped['config_sha256'])
         self.assertEqual(before['creation_sha256'],stopped['creation_sha256'])
+        fixture.recovered_upstream(stopped,self.snapshot())
 
     def test_even_self_consistent_foreign_config_hash_is_not_accepted(self):
         for field,value in [('command',['sleep','999']),('options',['--privileged']),
@@ -186,21 +187,15 @@ class StoppedUpstreamRecovery(unittest.TestCase):
                 changed=copy.deepcopy(after);(changed[group] if group else changed)[key]=value
                 with self.assertRaises(ValueError):fixture.stopped_upstream(before,changed)
 
-    def test_never_started_evidence_needs_one_archived_receipt_and_its_original(self):
-        original={'identity':'sha256:'+'1'*64,'operation_id':self.operation,'phase':'uncertain','container_id':'2'*64}
-        jobs=self.root/'jobs'/('kmz-'+hashlib.sha256((self.app+'\0production').encode()).hexdigest()[:20]);jobs.mkdir(parents=True)
-        archived=self.journal/('job-receipt-'+'1'*64+'.json');proof=self.journal/('job-never-started-'+'1'*64+'.json')
-        proof.write_bytes(self.canonical({'receipt':original,'native':{'State':{'Status':'created'}}}))
-        def read():return fixture.never_started_evidence(self.app,self.operation,self.root)
-        with self.assertRaisesRegex(ValueError,'exactly one'):read()
-        archived.write_bytes(self.canonical({**original,'phase':'abandoned_before_start'}))
-        self.assertEqual(read()[:2],(original,{'Status':'created'}))
-        for changed in [{'phase':'uncertain'},{'phase':'abandoned_before_start','container_id':'3'*64}]:
-            archived.write_bytes(self.canonical({**original,**changed}))
-            with self.assertRaisesRegex(ValueError,'proven original'):read()
-        archived.write_bytes(self.canonical({**original,'phase':'abandoned_before_start'}))
-        (jobs/('1'*64+'.json')).write_bytes(b'{}')
-        with self.assertRaisesRegex(ValueError,'still blocks'):read()
+    def test_recovery_cannot_start_service_change_configuration_or_rewrite_original_evidence(self):
+        self.stop();stopped=self.snapshot()
+        for group,key,value in [('native','Running',True),('native','Pid',456),
+            ('native','StartedAt','2026-11-12T12:00:20Z'),('native','FinishedAt','2026-11-12T12:00:21Z'),
+            (None,'config_sha256','f'*64),(None,'original_operation_sha256','f'*64),
+            (None,'creation_sha256','f'*64)]:
+            with self.subTest(key=key):
+                changed=copy.deepcopy(stopped);(changed[group] if group else changed)[key]=value
+                with self.assertRaises(ValueError):fixture.recovered_upstream(stopped,changed)
 
     def test_actual_preparation_declarations_fit_unchanged_sum_allocation(self):
         def limits(memory,cpu,pids):

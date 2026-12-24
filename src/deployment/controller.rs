@@ -409,21 +409,15 @@ impl Coordinator {
                             &operation,
                             error,
                         )?);
-                        // After effects began, an operation ends as failed only
-                        // when its backend proved it settled: a standalone
-                        // backup, in `jobs`, that left nothing behind, or a
-                        // deployment or start after which the instance is as it
-                        // was before. The record above is durable
+                        // Only a standalone backup whose backend proved, in
+                        // `jobs`, that it left nothing behind ends as failed
+                        // after effects began. The record above is durable
                         // first, so a crash before the save below leaves a
                         // live operation that startup marks for owner
                         // reconciliation.
-                        let settled = match job.request.action.as_str() {
-                            "backup" => {
-                                operation.phase == "jobs" && error.is_some_and(failure::settled)
-                            }
-                            "deploy" | "start" => error.is_some_and(failure::returned),
-                            _ => false,
-                        };
+                        let settled = job.request.action == "backup"
+                            && operation.phase == "jobs"
+                            && error.is_some_and(failure::settled);
                         if !operation.terminal() {
                             let phase = if ["admitted", "staging"]
                                 .contains(&operation.phase.as_str())
@@ -686,7 +680,6 @@ impl Coordinator {
         request.release = None;
         request.release_proof = None;
         request.proof.clear();
-        let returns = ["deploy", "start"].contains(&request.action.as_str());
         let (response, receiver) = mpsc::sync_channel(1);
         let queued = self
             .sender
@@ -707,15 +700,11 @@ impl Coordinator {
             return frame(serde_json::to_value(operation)?);
         }
         let store = self.store.clone();
-        // A failed deployment may still start the previous release again.
-        let grace = if returns {
-            super::return_record::GRACE
-        } else {
-            Duration::ZERO
-        } + Duration::from_secs(30);
         Ok(Box::new(move |stream| {
             let operation = receiver
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()) + grace)
+                .recv_timeout(
+                    deadline.saturating_duration_since(Instant::now()) + Duration::from_secs(30),
+                )
                 .map_err(|_| {
                     let phase = store.operation(&id).ok().map(|o| o.phase);
                     anyhow!("operation acknowledgment is uncertain; inspect its proposed identity")

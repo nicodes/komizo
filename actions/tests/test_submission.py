@@ -247,13 +247,6 @@ class HostDiagnostics(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, '^' + self.UNKNOWN.format(self.proposed) + '$'):
                 self.submit(status, stdout, diagnostic())
 
-    def test_a_host_that_answers_after_the_deadline_leaves_an_unknown_outcome_with_its_operation(self):
-        # After a failed deployment the host returns to the previous release before it answers.
-        late = [sys.executable, '-c', 'import time; time.sleep(30)']
-        body = {**self.body, 'timeout_seconds': 1}
-        with self.assertRaisesRegex(ValueError, '^' + self.UNKNOWN.format(submission.proposed_operation(body)) + '$'):
-            submission.submit(self.config, body, execute=lambda _, **fields: submission.exchange(late, **fields))
-
     def test_an_inspection_refusal_is_definite_and_names_its_reason(self):
         inspect = {'action': 'inspect', 'release_digest': 'current', 'application': 'mailroom',
                    'instance': 'production', 'timeout_seconds': 60}
