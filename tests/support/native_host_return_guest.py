@@ -1118,17 +1118,19 @@ def repeat(name, selected, value):
     return 'the second failure returned too; the record keeps its first operation ID'
 
 
-def killed(app, instance='production'):
+def killed(app, instance='production', *, observe=lambda *_: None):
     """Kill the public service. Komizo starts it again without an owner."""
     record = installed(app, instance)
     name = record['resources']['containers']['api']['name']
     pid = json.loads(podman('container', 'inspect', name).stdout)[0]['State']['Pid']
     began = time.monotonic()
+    observe('kill', pid)
     os.kill(pid, 9)
     while time.monotonic() - began < 120:
         state = json.loads(podman('container', 'inspect', name).stdout)[0]['State']
         if state['Running'] and state['Pid'] not in {0, pid}:
             answers(app, record['release_digest'], instance, seconds=60)
+            observe('back', state['Pid'])
             return round(time.monotonic() - began, 1)
         time.sleep(.5)
     passes = {path.name: json.loads(path.read_bytes()) for path in (STATE / 'maintenance').glob(name.rsplit('-', 1)[0] + '/*.json')}

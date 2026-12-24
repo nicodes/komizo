@@ -27,6 +27,11 @@ pub(crate) struct Lifetimes {
     monitor: (u32, u64),
 }
 impl Lifetimes {
+    #[cfg(feature = "fault-injection")]
+    pub(super) fn payload_pid(&self) -> u32 {
+        self.payload.0
+    }
+
     /// A missing or reused PID proves that this exact payload ended.
     pub(super) fn payload_exited(&self) -> bool {
         #[cfg(target_os = "linux")]

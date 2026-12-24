@@ -4207,20 +4207,53 @@ fn maintain_service_traced(scope: &service_maintenance::Scope, trace: &mut Trace
         &store,
         deadline.min(Instant::now() + Duration::from_secs(20)),
     )?;
-    let ready = readiness_runtime()?.block_on(wait_after_restart(
-        readiness_checks(
-            &frozen.document,
-            &frozen.policy,
-            &scope.instance,
-            deadline.min(Instant::now() + Duration::from_secs(15)),
-        ),
-        || {
-            restarted
-                .as_ref()
-                .is_some_and(|payload| payload.payload_exited())
-        },
-    ))?;
-    if !ready {
+    #[cfg(feature = "fault-injection")]
+    let repeat_crash_fixture =
+        scope.application == "pgbox" && scope.instance == "production" && scope.service == "api";
+    #[cfg(feature = "fault-injection")]
+    let record_wait = |event: &str| {
+        use std::io::Write;
+
+        if repeat_crash_fixture
+            && let Some(payload) = &restarted
+            && let Ok(mut log) = fs::OpenOptions::new()
+                .append(true)
+                .open("/root/native-host/restart-readiness.log")
+            && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        {
+            let _ = writeln!(log, "{} {} {event}", now.as_millis(), payload.payload_pid());
+        }
+    };
+    let checks = readiness_checks(
+        &frozen.document,
+        &frozen.policy,
+        &scope.instance,
+        deadline.min(Instant::now() + Duration::from_secs(15)),
+    );
+    #[cfg(feature = "fault-injection")]
+    let checks = {
+        let hold = repeat_crash_fixture && Path::new("/root/native-host/hold-readiness").is_file();
+        async move {
+            if hold {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+            checks.await
+        }
+    };
+    #[cfg(feature = "fault-injection")]
+    record_wait("waiting");
+    let ready = readiness_runtime()?.block_on(wait_after_restart(checks, || {
+        restarted
+            .as_ref()
+            .is_some_and(|payload| payload.payload_exited())
+    }));
+    #[cfg(feature = "fault-injection")]
+    record_wait(match &ready {
+        Ok(true) => "ready",
+        Ok(false) => "exited",
+        Err(_) => "error",
+    });
+    if !ready? {
         return trace.skip("restarted-container-exited");
     }
     // No operational metadata or source acceptance is inferred from this old

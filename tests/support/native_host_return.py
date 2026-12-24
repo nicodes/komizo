@@ -120,6 +120,8 @@ def main():
     parser.add_argument('--only', default='', help='run only the cases whose names have one of these words, separated by commas')
     parser.add_argument('--group', default='failures', choices=['failures', 'stop', 'reset'],
         help='failures of a deployment, or a stop of the controller or of the whole guest during it')
+    parser.add_argument('--repeat-crashes', action='store_true',
+        help='measure 40 service crashes under the one-core control profile')
     parser.add_argument('--output', type=Path, default=ROOT / '.artifacts/native-return')
     args = parser.parse_args()
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
@@ -159,7 +161,8 @@ def main():
         network = vm.user_network(ssh_port, {}) + ',hostfwd=tcp:127.0.0.1:' + str(https_port) + '-:443'
         guest = vm.Guest(directory, owner, host.with_suffix('.pub'), ssh_port)
 
-        program = 'cd /root/native-host && python3 -B ' + ('returns.py ' if args.group == 'failures' else 'restarts.py ')
+        guest_script = 'returns.py ' if args.group == 'failures' and not args.repeat_crashes else 'restarts.py '
+        program = 'cd /root/native-host && python3 -B ' + guest_script
 
         def stage(*words, timeout=1500):
             guest.command(program + ' '.join(words), timeout=timeout)
@@ -242,7 +245,14 @@ def main():
                 stage('bootstrap')
                 ca = directory / 'proxy-root.crt'
                 guest.fetch('/var/lib/komizo-proxy/data/pki/authorities/local/root.crt', ca)
-                cases = read('cases', args.group)
+                cases = {} if args.repeat_crashes else read('cases', args.group)
+                if args.repeat_crashes:
+                    stage('repeat-crash-profile')
+                    for turn in range(40):
+                        log('Control ' + str(turn))
+                        stage('repeat-crash')
+                    stage('repeat-crash-overlap')
+                    stage('repeat-crash-summary')
                 words = [word for word in args.only.split(',') if word]
                 for name, selected in cases.items():
                     if words and not any(word in name for word in words):

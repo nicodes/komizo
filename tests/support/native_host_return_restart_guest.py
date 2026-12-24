@@ -9,6 +9,9 @@ that one stays `needs_reconciliation`, and an internal operation resolves it.
 """
 import json
 import os
+from pathlib import Path
+import secrets
+import statistics
 import sys
 import time
 
@@ -293,7 +296,118 @@ def cases(kind):
         | {'again': bool(value['again'])} for name, value in CASES.items() if value['kill'] in words}))
 
 
+READINESS_TRACE = returns.ROOT / 'restart-readiness.log'
+HOLD_READINESS = returns.ROOT / 'hold-readiness'
+
+
+def repeat_crash_profile():
+    """Recreate the retained records and CPU constraints of the prior probe."""
+    def fill(directory, total, identity, qualifies):
+        paths = sorted(directory.glob('*.json'))
+        rows = [json.loads(path.read_bytes()) for path in paths]
+        samples = [row for row in rows if qualifies(row)]
+        if len(rows) > total or not samples:
+            raise ValueError('fixture cannot reproduce the saved state profile')
+        for index in range(total - len(rows)):
+            key = secrets.token_hex(16)
+            write(directory / (key + '.json'), {**samples[index % len(samples)], identity: key})
+
+    fill(STATE / 'operations', 1135, 'operation_id', lambda row: row['phase'] == 'ready' and row['ok'])
+    fill(STATE / 'unit-intents', 2962, 'identity', lambda row: row['phase'] == 'committed')
+    Path('/sys/devices/system/cpu/cpu1/online').write_text('0')
+    limit = Path('/sys/fs/cgroup/komizo/control/cpu.max')
+    limit.write_text('300000 1000000')
+    profile = {'cpus': len(os.sched_getaffinity(0)), 'control_cpu_max': limit.read_text().strip(),
+        'operations': len(list((STATE / 'operations').glob('*.json'))),
+        'intents': len(list((STATE / 'unit-intents').glob('*.json')))}
+    if profile != {'cpus': 1, 'control_cpu_max': '300000 1000000', 'operations': 1135, 'intents': 2962}:
+        raise ValueError('repeat-crash profile differs: ' + json.dumps(profile))
+    write(READINESS_TRACE, b'')
+    update(lambda value: value.update(repeat_crashes={'profile': profile, 'crashes': []}))
+    time.sleep(30)
+
+
+def crash_observation():
+    document = installed(DATABASE)
+    answers(DATABASE, document['release_digest'], seconds=180)
+    times = {}
+    def observed(event, pid):
+        times[event] = {'at_ms': time.time_ns() // 1_000_000, 'pid': pid}
+    seconds = returns.killed(DATABASE, observe=observed)
+    return {'seconds': seconds, **times}
+
+
+def repeat_crash():
+    entry = crash_observation()
+    update(lambda value: value['repeat_crashes']['crashes'].append(entry))
+    note('control: back after ' + str(entry['seconds']) + ' s')
+
+
+def repeat_crash_overlap():
+    """Kill the exact payload again after the held readiness wait starts."""
+    write(HOLD_READINESS, b'')
+    try:
+        first = crash_observation()
+        pid = first['back']['pid']
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            lines = READINESS_TRACE.read_text().splitlines()
+            if lines and lines[-1].split()[1:] == [str(pid), 'waiting']:
+                HOLD_READINESS.unlink()
+                second = crash_observation()
+                if second['kill']['pid'] != pid:
+                    raise ValueError('the second crash killed a different payload')
+                update(lambda value: value['repeat_crashes'].update(controlled_crash=second))
+                return
+            time.sleep(.05)
+        raise ValueError('the restarted payload did not enter the held readiness wait')
+    finally:
+        HOLD_READINESS.unlink(missing_ok=True)
+
+
+def repeat_crash_summary():
+    time.sleep(1)
+    windows, began = [], None
+    for line in READINESS_TRACE.read_text().splitlines():
+        at, pid, event = line.split()
+        at, pid = int(at), int(pid)
+        if event == 'waiting':
+            if began is not None:
+                raise ValueError('two restart readiness waits overlap')
+            began = (at, pid)
+        else:
+            if began is None or began[1] != pid or event not in {'ready', 'exited', 'error'}:
+                raise ValueError('restart readiness trace is incomplete')
+            windows.append((began[0], at, pid, event))
+            began = None
+    evidence = report()['repeat_crashes']
+    crashes = evidence['crashes']
+    controlled_kill = evidence['controlled_crash']['kill']
+    kills = [entry['kill'] for entry in crashes]
+    def matching(signals):
+        return [{'held_ms': end - kill['at_ms'], 'pid': pid, 'end': outcome}
+            for start, end, pid, outcome in windows for kill in signals
+            if kill['pid'] == pid and start <= kill['at_ms'] <= end]
+    overlaps, controlled = matching(kills), matching([controlled_kill])
+    milliseconds = [overlap['held_ms'] for overlap in overlaps + controlled]
+    summary = {'crashes': len(crashes), 'overlaps': overlaps,
+        'cancelled': sum(overlap['end'] == 'exited' for overlap in overlaps),
+        'controlled_overlap': controlled,
+        'longest_wait_after_signal_ms': max(milliseconds, default=0),
+        'median_seconds_to_serve': statistics.median(entry['seconds'] for entry in crashes),
+        'max_seconds_to_serve': max(entry['seconds'] for entry in crashes)}
+    update(lambda value: value['repeat_crashes'].update(summary=summary))
+    note('repeat-crash summary: ' + json.dumps(summary))
+    if began is not None and any(began[1] == kill['pid'] and began[0] <= kill['at_ms'] for kill in kills + [controlled_kill]):
+        raise ValueError('a crash left a readiness wait open')
+    if (len(crashes) != 40 or [overlap['end'] for overlap in controlled] != ['exited']
+            or summary['longest_wait_after_signal_ms'] >= 3000):
+        raise ValueError('the repeat-crash trial did not prove prompt readiness cancellation')
+
+
 if __name__ == '__main__':
     stage, arguments = sys.argv[1], sys.argv[2:]
     {'bootstrap': returns.bootstrap, 'base': returns.base, 'execute': execute, 'after': after, 'resumed': resumed, 'again': again,
-     'reset': returns.reset, 'cases': cases, 'evidence': returns.evidence}[stage](*arguments)
+     'reset': returns.reset, 'cases': cases, 'evidence': returns.evidence, 'repeat-crash-profile': repeat_crash_profile,
+     'repeat-crash': repeat_crash, 'repeat-crash-overlap': repeat_crash_overlap,
+     'repeat-crash-summary': repeat_crash_summary}[stage](*arguments)
