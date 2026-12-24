@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 784ea13b02e81044c921fa9ded544c3726c7c521ba087c341d1a82c87eb4feed -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: ad60fb5d563ca92ce30cc46436329cb75e270ea84634615d3a6583fff1ea300d -->
 
 # komizo
 
@@ -548,6 +548,28 @@ Secret values live in private immutable versions. Owner `secret-set` requests co
 Owner `recover` requests select an exact uncertain operation. Recovery verifies protected creation/removal intents, actual native IDs, complete retained mount bindings, unit hashes and task quiescence. It repairs only proven metadata and finishes only accepted cleanup; it never starts an application or replays a migration. Capture helper cleanup uses the exact original protected bundle and removes only its recorded helper containers and owned plaintext staging.
 
 Previews use the same full workload graph, private database, volumes, resource admission and lifecycle as production. They receive isolated secret grants and a bounded lifetime. Expiry or explicit removal deletes only their owned resources, including retained one-shot job containers. The removal receipt preserves job outcomes and uncertainty. Start cannot restore a removed preview; a newly admitted deployment creates a fresh graph. Deliberately stopped instances retain their data and remain stopped when a release is staged. The initial preview policy supports disposable data; a host may refuse a complete preview allocation when capacity is insufficient. Public preview routes also require a root-owned `/etc/komizo/preview-tls.json` allocation for their registered domain. Its `komizo.preview-tls` version-1 document contains `domains` entries with `registered_domain` and `max_new_names_per_seven_days` (1–40). All applications share this host allowance. Actual route names are reserved before preparation; failed attempts remain charged and expiry does not refund them. This bounds hostname growth and preserves distinct browser origins. The owner must allocate this host share from global issuer headroom, including other hosts and production; admission does not guarantee certificate issuance. Preserve Caddy certificate storage across upgrades and recovery.
+
+### Change a policy between deployments
+
+The policy file can change at any time, also through `secret-set`. A change applies fully with the next deployment. Until then, the installed release keeps its limits and its copies of the secrets.
+
+Komizo continues to check the health of the services and starts a stopped service again, but only while the changed policy still admits the installed release. This is the same check as before a `start`. If the policy does not admit the release, running services continue to run, and a service that stops stays down. For example, if you remove the grant of a secret that the release uses, no service of the application starts again.
+
+`komizo status` shows this for each instance in `maintenance`:
+
+| Field | Meaning |
+| --- | --- |
+| `active` | Komizo checks the services of the instance and starts a stopped one again. |
+| `policy_changed` | The policy is not the one of the last deployment, `start` or `restart`. `null` means that Komizo cannot compare them. |
+| `blocked` | Everything that prevents the maintenance, each with a `code` and a `reason`. |
+
+| `code` | What to do |
+| --- | --- |
+| `policy_refuses` | Repair the policy, or deploy a release that it admits. |
+| `needs_reconciliation` | Recover the operation in `operation_id`. |
+| `operation_running` | Wait for the end of the operation in `operation_id`. |
+| `stopped` | Nothing. The instance is stopped or removed. |
+| `not_ready` | Look at the operations of the instance. A preview can also be at its end time. |
 
 ### When a deployment fails
 

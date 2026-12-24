@@ -132,6 +132,9 @@ def restart_time(app):
 def check(report):
     apps=applications();added=[]
     try:
+        # The policy of one application changed after its deployment. Its maintenance goes on, within the same budget.
+        changed=Path('/etc/komizo/apps/'+apps[-1]+'.json');policy=json.loads(changed.read_text())
+        policy['operation_timeout_seconds']=1200;policy['limits']=runtime.limits(28,70,28);write(changed,policy)
         time.sleep(10)
         few=percent(SECONDS//2)
         added+=fill(STATE/'operations',OPERATIONS,lambda row:row['phase']=='ready' and row['ok'],'operation_id')
