@@ -13,6 +13,8 @@ import submission
 
 FILES = {'release.json', 'publication.json', 'validation.json', 'inventory.json', 'build.json', 'test.json'}
 MAX_ARCHIVE = 24 << 20
+ALL_JOBS = ('Run all jobs of this workflow again. A run of only the failed jobs has no packet of its own. '
+            'In GitHub, choose "Re-run all jobs".')
 
 
 def api(path):
@@ -26,6 +28,10 @@ def retrieve(repository, source, run, attempt, destination, lookup=api, *,
         raise ValueError('release authority needs complete same-run artifact metadata')
     name = f'{prefix}-{source}-{run}-{attempt}'
     found = [entry for entry in metadata['artifacts'] if entry.get('name') == name]
+    earlier = {f'{prefix}-{source}-{run}-{number}' for number in range(1, min(int(attempt), 1000))}
+    if not found and any(entry.get('name') in earlier for entry in metadata['artifacts']):
+        # The evidence must come from this attempt. Only a run of every job makes it again.
+        raise ValueError(f'{ALL_JOBS} Attempt {attempt} has no {prefix} artifact. An earlier attempt has one.')
     if (len(found) != 1 or found[0].get('expired') is not False or type(found[0].get('id')) is not int
             or found[0]['id'] < 1 or type(found[0].get('size_in_bytes')) is not int
             or not 0 < found[0]['size_in_bytes'] <= MAX_ARCHIVE
