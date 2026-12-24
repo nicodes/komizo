@@ -566,6 +566,8 @@ pub(crate) struct DnsExpected {
     pub binary: (u64, u64),
     pub network: PathBuf,
     pub cgroup: String,
+    /// How long to wait for the facts of a process that starts or exits.
+    pub changing: Duration,
 }
 
 /// How a live `aardvark-dns` process descends from Komizo's fixed DNS runner
@@ -931,9 +933,59 @@ fn dns_suspect<H: DnsHost>(host: &H, pid: u32) -> bool {
         })
 }
 
-/// Facts about `pid` if it is a live process named aardvark-dns. A process
-/// that exits while it is inspected is skipped, whatever its reads returned.
+/// How long a process may stay without a command line: the kernel gives it one
+/// at the end of its start, and takes it away before it reports the exit. On a
+/// busy host each of the two can take more than 100 milliseconds.
+const DNS_CHANGING: Duration = Duration::from_secs(2);
+/// The guard may itself wait for a processor, so the time alone is no proof
+/// that it looked often enough.
+const DNS_LOOKS: u32 = 20;
+
+/// The installed program, run by root only to print its version. Each `podman
+/// info` does that through Komizo's helper, also the one that another guard
+/// started. It answers no DNS query, so it is not a daemon.
+fn dns_version_query<H: DnsHost>(host: &H, pid: u32, expected: &DnsExpected) -> bool {
+    host.exe_file(pid).is_ok_and(|file| file == expected.binary)
+        && host.uid(pid).is_ok_and(|uid| uid == 0)
+        && host
+            .cmdline(pid)
+            .is_ok_and(|argv| argv == format!("{DNS_BINARY}\0--version\0").as_bytes())
+}
+
+/// Facts about `pid` if it is a live process named aardvark-dns. Facts that
+/// refuse a process count only if it had a command line before and after they
+/// were read, so that a process which starts or exits is not judged by half of
+/// its facts. A process that stays without one is judged as it is.
 fn dns_inspect<H: DnsHost>(
+    host: &H,
+    pid: u32,
+    expected: &DnsExpected,
+) -> Result<Option<DnsProcess>> {
+    let began = Instant::now();
+    let mut complete = false;
+    let mut looks = 0;
+    loop {
+        looks += 1;
+        let Some(process) = dns_inspect_once(host, pid, expected)? else {
+            return Ok(None);
+        };
+        if process.executable == DnsExecutable::Exact && process.reason.is_none() {
+            return Ok(Some(process));
+        }
+        let has_command_line = host.cmdline(pid).is_ok_and(|argv| !argv.is_empty());
+        if (complete && has_command_line)
+            || (looks >= DNS_LOOKS && began.elapsed() >= expected.changing)
+        {
+            return Ok(Some(process));
+        }
+        complete = has_command_line;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// One inspection. A process that exits while it is inspected is skipped,
+/// whatever its reads returned.
+fn dns_inspect_once<H: DnsHost>(
     host: &H,
     pid: u32,
     expected: &DnsExpected,
@@ -973,6 +1025,9 @@ fn dns_inspect<H: DnsHost>(
         }
         Some(path) => DnsExecutable::Other(path),
     };
+    if executable == DnsExecutable::Exact && dns_version_query(host, pid, expected) {
+        return Ok(None);
+    }
     let ancestry = dns_lineage(host, pid, expected)?;
     let reason = if ancestry.lineage == DnsLineage::Foreign {
         Some(ancestry.reason)
@@ -1158,6 +1213,7 @@ pub(crate) fn dns_observe() -> Result<DnsObservation> {
             "0::{}",
             super::cgroups::control_leaf(super::cgroups::ControlLeaf::Dns).relative()
         ),
+        changing: DNS_CHANGING,
     };
     let observation = dns_observe_with(&ProcHost, &expected)?;
     if observation.daemon.is_some() || !observation.unrecorded.is_empty() {
@@ -2079,6 +2135,7 @@ mod tests {
         #[derive(Clone, Debug)]
         pub enum Exit {
             Zombie,
+            Slow,
             Reaped,
             /// Reaped, and its pid immediately reused by another process.
             Reused(Entry),
@@ -2140,6 +2197,9 @@ mod tests {
                 binary: (1, 2),
                 network: "net:[1]".into(),
                 cgroup: "0::/komizo/dns".into(),
+                // As if the guard got no processor until the time was over:
+                // only the number of its looks can protect a process.
+                changing: Duration::ZERO,
             }
         }
 
@@ -2176,10 +2236,16 @@ mod tests {
                 let Some((at, pid, exit)) = &self.exit else {
                     return;
                 };
+                let mut table = self.table.borrow_mut();
+                if matches!(exit, Exit::Slow)
+                    && self.reads.get() == *at + 4
+                    && let Some(entry) = table.get_mut(pid)
+                {
+                    entry.zombie = true;
+                }
                 if self.reads.get() != *at {
                     return;
                 }
-                let mut table = self.table.borrow_mut();
                 let heir = if *pid == RUNNER { 1 } else { RUNNER };
                 for entry in table.values_mut() {
                     if entry.parent == *pid {
@@ -2190,6 +2256,14 @@ mod tests {
                     Exit::Zombie => {
                         if let Some(entry) = table.get_mut(pid) {
                             entry.zombie = true;
+                        }
+                    }
+                    // The memory goes first, then the kernel reports the exit.
+                    Exit::Slow => {
+                        if let Some(entry) = table.get_mut(pid) {
+                            entry.unreadable = true;
+                            entry.file = (0, 0);
+                            entry.cmdline.clear();
                         }
                     }
                     Exit::Reaped => {
@@ -2516,6 +2590,104 @@ mod tests {
         let mut fake = Fake::new(None, &[(70, other("/bin/busybox", 1))]);
         fake.unpinnable.insert(70);
         assert!(observe(&fake).is_ok());
+    }
+
+    /// Podman asks for the version of its DNS program in each `podman info`.
+    /// Komizo's helper passes that on, so the query runs under any caller.
+    fn version_query(parent: u32) -> dns_host::Entry {
+        dns_host::Entry {
+            cmdline: b"/usr/libexec/podman/aardvark-dns\0--version\0".to_vec(),
+            cgroup: "0::/komizo/control/controller".into(),
+            ..aardvark(parent)
+        }
+    }
+
+    #[test]
+    fn dns_version_query_is_not_a_daemon() {
+        // Before the first daemon, during a launch, and next to a daemon.
+        for (pidfile, mut processes, expected) in [
+            (None, vec![], state(None, &[])),
+            (None, vec![(40, aardvark(RUNNER))], state(None, &[40])),
+            (
+                Some("41"),
+                vec![(41, aardvark(RUNNER))],
+                state(Some(41), &[]),
+            ),
+        ] {
+            processes.push((60, other("/usr/local/bin/komizo-box", 1)));
+            processes.push((61, version_query(60)));
+            let fake = Fake::new(pidfile, &processes);
+            assert_eq!(summary(observe(&fake).unwrap()), expected, "{pidfile:?}");
+        }
+    }
+
+    #[test]
+    fn dns_process_that_only_looks_like_a_version_query_is_refused() {
+        let binary = "/usr/libexec/podman/aardvark-dns";
+        let query = || version_query(1);
+        let argv = |text: String| dns_host::Entry {
+            cmdline: text.into_bytes(),
+            ..query()
+        };
+        for entry in [
+            // Another file, another owner, or another command line.
+            dns_host::Entry {
+                file: (9, 9),
+                ..query()
+            },
+            dns_host::Entry {
+                uid: 1000,
+                ..query()
+            },
+            dns_host::Entry {
+                exe: "/tmp/aardvark-dns".into(),
+                ..query()
+            },
+            dns_host::Entry {
+                exe: format!("{binary} (deleted)").into(),
+                ..query()
+            },
+            argv(format!("{binary}\0--version\0run\0")),
+            argv(format!("{binary}\0run\0--version\0")),
+            argv("aardvark-dns\0--version\0".into()),
+            argv(format!("{binary}\0")),
+        ] {
+            let text = observe(&Fake::new(None, &[(61, entry.clone())]))
+                .map(summary)
+                .unwrap_err()
+                .to_string();
+            assert!(text.starts_with(PREFIX), "{text}");
+        }
+        // The pidfile names it: that is not Komizo's daemon.
+        assert!(observe(&Fake::new(Some("61"), &[(61, query())])).is_err());
+    }
+
+    #[test]
+    fn dns_version_query_that_starts_or_exits_at_any_step_is_not_refused() {
+        let total = {
+            let fake = Fake::new(None, &[(61, version_query(1))]);
+            observe(&fake).unwrap();
+            fake.reads.get()
+        };
+        let starting = dns_host::Entry {
+            cmdline: Vec::new(),
+            ..version_query(1)
+        };
+        for at in 1..=total + 100 {
+            for (entry, change) in [
+                (version_query(1), Exit::Zombie),
+                (version_query(1), Exit::Reaped),
+                (version_query(1), Exit::Slow),
+                // The command line appears after the program.
+                (starting.clone(), Exit::Reused(version_query(1))),
+            ] {
+                let mut fake = Fake::new(None, &[(61, entry)]);
+                fake.exit = Some((at, 61, change.clone()));
+                let seen =
+                    observe(&fake).unwrap_or_else(|error| panic!("{change:?} at {at}: {error}"));
+                assert_eq!(summary(seen), state(None, &[]), "{change:?} at {at}");
+            }
+        }
     }
 
     #[test]
