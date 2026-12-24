@@ -1,0 +1,88 @@
+name: Backup deadline release proof
+on:
+  push:
+    branches: [proof/v0103-backup-deadline-193]
+
+permissions:
+  attestations: read
+  contents: read
+
+env:
+  RELEASE_TAG: v0.10.3
+  RELEASE_SOURCE: ab3ae457ab22c143314414e69ff78332105a5e1f
+  RELEASE_TREE: b736331d55c57129bc4a515d6d150d7ac102a25c
+  PROOF_SOURCE: 506e61fedc8c73e922e89da1f46d33fd71e131b3
+  EXPECTED_CORE_SHA256: d828a734e6c05ecb75b966a59b68d6a1e193152a8aee9c91ba119b185ce01e22
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and preserve the released binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED_CORE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$RELEASE_SOURCE"
+          test "$(git rev-parse "$RELEASE_SOURCE^{tree}")" = "$RELEASE_TREE"
+          assets="$RUNNER_TEMP/release-assets"
+          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --dir "$assets" \
+            --pattern checksums.txt --pattern komizo-box_Linux_x86_64 --pattern komizo-box_Linux_x86_64.json \
+            --pattern caddy_Linux_x86_64 --pattern caddy_Linux_x86_64.json
+          (
+            cd "$assets"
+            for name in checksums.txt komizo-box_Linux_x86_64 komizo-box_Linux_x86_64.json caddy_Linux_x86_64 caddy_Linux_x86_64.json; do
+              gh attestation verify "$name" --repo "$GITHUB_REPOSITORY" \
+                --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+                --source-ref refs/heads/main --source-digest "$RELEASE_SOURCE" --deny-self-hosted-runners
+            done
+            grep -E '  (komizo-box|caddy)_Linux_x86_64(\.json)?$' checksums.txt > linux-x64-checksums.txt
+            test "$(wc -l < linux-x64-checksums.txt)" -eq 4
+            sha256sum --check --strict linux-x64-checksums.txt
+            printf '%s  komizo-box_Linux_x86_64\n' "$EXPECTED_CORE_SHA256" | sha256sum --check --strict
+            jq -e --arg source "$RELEASE_SOURCE" --arg version "${RELEASE_TAG#v}" --arg digest "$EXPECTED_CORE_SHA256" \
+              '. == {schema:1, source:$source, version:$version, kind:"host", platform:"Linux/x86_64", dependencies:{}, sha256:$digest}' \
+              komizo-box_Linux_x86_64.json
+          )
+      - uses: ./.github/actions/host-tools
+      - name: Run the existing 13-case proof on the released source
+        run: |
+          set -euo pipefail
+          source="$RUNNER_TEMP/release-source"
+          assets="$RUNNER_TEMP/release-assets"
+          git worktree add --detach "$source" "$RELEASE_SOURCE"
+          for file in backup_deadline_guest_proof.py backup_deadline_guest_case.py; do
+            git show "$PROOF_SOURCE:tests/support/$file" > "$source/tests/support/$file"
+          done
+          git -C "$source" diff --exit-code HEAD --
+          cd "$source"
+          export NATIVE_HOST_SOURCE="$RELEASE_SOURCE"
+          nice -n 10 python3 -E -s -B tests/support/backup_deadline_guest_proof.py \
+            --binary "$assets/komizo-box_Linux_x86_64" \
+            --proxy-binary "$assets/caddy_Linux_x86_64" \
+            --proxy-receipt "$assets/caddy_Linux_x86_64.json" \
+            --output "$GITHUB_WORKSPACE/backup-deadline-evidence"
+      - name: Verify the source, next deployment, offline reboot and cleanup
+        run: |
+          jq -e --arg source "$RELEASE_SOURCE" --arg digest "$EXPECTED_CORE_SHA256" '
+            .source == {revision:$source, binary_sha256:$digest}
+            and (.checks | length) == 13
+            and (.checks | all(. == "passed"))
+            and .checks.deployment_after_a_stopped_backup == "passed"
+            and .checks.deployment_after_a_stopped_backup_survives_reboot == "passed"
+            and (.deployment_after_timeout | .backup_operation != .deployment_operation)
+          ' backup-deadline-evidence/backup-deadline-proof.json
+          jq -e '.owned_guest_removed and .private_storage_removed' backup-deadline-evidence/cleanup.json
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: backup-deadline-release-proof
+          path: backup-deadline-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 30
