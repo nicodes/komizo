@@ -493,7 +493,9 @@ def setup_registry():
     ca_key=ca.with_suffix('.key')
     # Caddy persists the certificate and key separately; keep it running until
     # the complete authority needed by the registry signer has been written.
-    until(lambda:all(path.is_file() and path.stat().st_size>0 for path in (ca,ca_key)))
+    # A half-written intermediate pair makes every later reload fail.
+    pair=(ca,ca_key,ca.with_name('intermediate.crt'),ca.with_name('intermediate.key'))
+    until(lambda:all(path.is_file() and path.stat().st_size>0 for path in pair))
     fixture_tasks.stop('native-fixture-pki')
     trust=Path('/usr/local/share/ca-certificates/komizo-native-fixture.crt');trust.write_bytes(ca.read_bytes())
     run(['update-ca-certificates'])

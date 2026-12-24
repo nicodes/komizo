@@ -1,0 +1,55 @@
+name: Used upgrade trial
+on:
+  push:
+    branches: [engineer-35/234-upgrade-trial]
+  workflow_dispatch:
+    inputs:
+      to:
+        description: Release to upgrade to; empty builds this source
+        type: string
+        default: ''
+
+permissions: {}
+
+env:
+  MISE_LOCKED: 'true'
+
+concurrency:
+  group: used-upgrade-trial-${{ github.ref }}
+
+jobs:
+  trial:
+    name: Used upgrade trial
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Build the new version
+        if: inputs.to == ''
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          KOMIZO_VERSION=0.9.1-trial cargo build --locked --release --bin komizo-box --target x86_64-unknown-linux-musl
+      - name: Upgrade, go back and upgrade again on a disposable guest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIAL_TO: ${{ inputs.to || '.artifacts/rust-target/x86_64-unknown-linux-musl/release/komizo-box' }}
+        run: python3 -I -B tests/support/native_host_used_upgrade.py --to "$TRIAL_TO"
+      - name: Keep the trial evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: used-upgrade-evidence
+          path: |
+            .artifacts/native-used-upgrade/*.json
+            .artifacts/native-used-upgrade/*.log
+          if-no-files-found: warn
+          retention-days: 30
