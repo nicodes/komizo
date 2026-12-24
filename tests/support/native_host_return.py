@@ -33,10 +33,12 @@ def module(name):
 vm = module('native_host_vm')
 GUEST_FILES = {
     'native_host_return_guest.py': 'returns.py', 'native_host_return_restart_guest.py': 'restarts.py',
+    'native_host_repair_guest.py': 'repairs.py',
     'native_host_acceptance.py': 'acceptance.py',
     'native_host_fixture.py': 'fixture_tasks.py', 'native_host_runtime.py': 'fixture_runtime.py',
     'native_host_registry.py': 'fixture_registry.py', 'native_host_postgres.py': 'fixture_postgres.py',
 }
+PROGRAMS = {'failures': 'returns.py', 'repair': 'repairs.py'}
 HOSTS = {'staticbox': 'staticbox.localhost', 'plainbox': 'plainbox.localhost', 'pgbox': 'pgbox.localhost',
     'freshbox': 'freshbox.localhost', 'lastbox': 'lastbox.localhost', 'preview': 'pr-61.preview.localhost'}
 
@@ -118,8 +120,8 @@ def main():
     parser.add_argument('--proxy-binary', type=Path, required=True)
     parser.add_argument('--proxy-receipt', type=Path, required=True)
     parser.add_argument('--only', default='', help='run only the cases whose names have one of these words, separated by commas')
-    parser.add_argument('--group', default='failures', choices=['failures', 'stop', 'reset'],
-        help='failures of a deployment, or a stop of the controller or of the whole guest during it')
+    parser.add_argument('--group', default='failures', choices=['failures', 'stop', 'reset', 'repair'],
+        help='failures of a deployment, a stop of the controller or of the whole guest during it, or the repair of a held instance')
     parser.add_argument('--output', type=Path, default=ROOT / '.artifacts/native-return')
     args = parser.parse_args()
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
@@ -159,7 +161,7 @@ def main():
         network = vm.user_network(ssh_port, {}) + ',hostfwd=tcp:127.0.0.1:' + str(https_port) + '-:443'
         guest = vm.Guest(directory, owner, host.with_suffix('.pub'), ssh_port)
 
-        program = 'cd /root/native-host && python3 -B ' + ('returns.py ' if args.group == 'failures' else 'restarts.py ')
+        program = 'cd /root/native-host && python3 -B ' + PROGRAMS.get(args.group, 'restarts.py') + ' '
 
         def stage(*words, timeout=1500):
             guest.command(program + ' '.join(words), timeout=timeout)
@@ -167,10 +169,10 @@ def main():
         def read(*words):
             return json.loads(guest.command(program + ' '.join(words), timeout=60, capture_output=True).stdout)
 
-        def cut_off(name):
+        def cut_off(*words):
             """The guest resets during this stage, so nobody closes the connection."""
             result = vm.run(['ssh', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=4', *guest.arguments,
-                'root@127.0.0.1', program + 'execute ' + name], timeout=600, check=False)
+                'root@127.0.0.1', program + ' '.join(words)], timeout=600, check=False)
             if result.returncode != 255:
                 raise ValueError('the guest did not reset: ' + str(result.returncode))
             guest.ready(process, time.monotonic() + 240)
@@ -184,7 +186,7 @@ def main():
                 time.sleep(2)
                 try:
                     if selected.get('kill') == 'reset':
-                        cut_off(name)
+                        cut_off('execute', name)
                     else:
                         stage('execute', name)
                     if selected.get('kill'):
@@ -197,6 +199,33 @@ def main():
             if selected['end'] == 'interrupted':
                 stage('interrupted', name)
             stage('after', name)
+
+        def attempt_repair(name, selected):
+            stage('execute', name)
+            with Poller(https_port, ca, HOSTS[selected['app']]) as poller:
+                try:
+                    for number, kind in enumerate(selected['steps']):
+                        (cut_off if kind == 'reset' else stage)('step', name, str(number))
+                finally:
+                    time.sleep(2)
+                    away[name] = poller.away()
+            if selected['restore']:
+                restore(name)
+            stage('after', name)
+
+        def restore(name):
+            """Only this side has the key of the backup. The guest gets the plain dump of its made-up rows."""
+            record = read('export', name)
+            copied, payload = directory / (name + '-encrypted'), directory / (name + '-restored')
+            for path in [copied, payload]:
+                path.mkdir(mode=0o700)
+            for metadata in record['files']:
+                path = copied / metadata['name']
+                path.write_bytes(guest.encrypted_export(record, metadata))
+                path.chmod(0o600)
+            sources.snapshot().unseal(copied, directory / 'recipient.key', payload)
+            guest.copy(payload / 'database.dump', '/root/native-host/repair-restore.dump')
+            stage('restore', name)
 
         with (args.output / 'console.log').open('wb') as stream:
             driver = os.getpid()
@@ -249,7 +278,7 @@ def main():
                         continue
                     log('Case ' + name + ' (row ' + selected['row'] + ')')
                     try:
-                        attempt(name, selected)
+                        (attempt_repair if args.group == 'repair' else attempt)(name, selected)
                     except (ValueError, OSError, subprocess.SubprocessError) as error:
                         failed.append(name)
                         log('FAILED ' + name + ': ' + type(error).__name__)

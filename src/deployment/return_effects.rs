@@ -123,6 +123,9 @@ pub(super) struct Before<'a> {
     pub(super) goal: Goal,
     pub(super) previous: Option<&'a Installed>,
     pub(super) allocation: Option<capacity::Allocation>,
+    /// The instance was held. A repair proved its data and made the backup.
+    /// Nothing ran before, so nothing can return.
+    pub(super) held: bool,
 }
 
 /// Prove and record what a return needs, before the first effect on the
@@ -154,7 +157,13 @@ pub(super) fn plan(
             }
             // A start without a backup has accepted volumes that are still
             // empty. The decision proves this again.
-            Err(error) if goal == Goal::PreviousRelease => return Err(error),
+            Err(error)
+                if goal == Goal::PreviousRelease
+                    && !(before.held
+                        && data::fresh_empty(store, previous, &Engine { deadline })?) =>
+            {
+                return Err(error);
+            }
             Err(_) => {}
         }
     }
@@ -162,6 +171,9 @@ pub(super) fn plan(
         let previous = previous.ok_or_else(|| anyhow!("return target missing"))?;
         if !admits(policy, &store.release(&previous.release_digest)?, previous) {
             impossible = Some("policy_refuses");
+        }
+        if before.held {
+            impossible = Some("previous_not_running");
         }
     }
     if goal == Goal::PreparedRelease {
@@ -519,7 +531,7 @@ impl<'a> Host<'a> {
 
     /// A service record is written before its unit. Forget a record whose unit
     /// was never written and that has no container.
-    fn forget_absent(&self, installed: &mut Installed) -> Result<()> {
+    pub(super) fn forget_absent(&self, installed: &mut Installed) -> Result<()> {
         for (name, record) in installed.resources.containers.clone() {
             if units::config_path(&record.name)?.try_exists()? || !record.id.is_empty() {
                 continue;
@@ -751,13 +763,13 @@ impl HostFacts<'_> {
     }
 }
 
-fn never_started(value: &serde_json::Value) -> bool {
+pub(super) fn never_started(value: &serde_json::Value) -> bool {
     unstarted_service(value).is_ok() && value["State"]["StartedAt"] == "0001-01-01T00:00:00Z"
 }
 
 /// The same declaration, the same image and the same secrets: the previous
 /// release would do nothing else with this service.
-fn unchanged(
+pub(super) fn unchanged(
     name: &str,
     current: (&Installed, &ReleaseDocument),
     previous: (&Installed, &ReleaseDocument),

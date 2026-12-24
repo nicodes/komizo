@@ -6,9 +6,11 @@ on:
       - .github/workflows/return-trial.yml
       - src/deployment/fault.rs
       - src/deployment/explain.rs
+      - src/deployment/held_*.rs
       - src/deployment/job_ends.rs
       - src/deployment/repair.rs
       - src/deployment/return_*.rs
+      - tests/support/native_host_repair_guest.py
       - tests/support/native_host_return_restart_guest.py
       - tests/support/native_host_return.py
       - tests/support/native_host_return_guest.py
@@ -35,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [failures, stop, reset]
+        group: [failures, stop, reset, repair]
     timeout-minutes: 120
     permissions:
       contents: read
