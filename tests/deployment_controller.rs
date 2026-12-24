@@ -793,7 +793,7 @@ fn failed_operation_sends_one_typed_line_before_its_unchanged_receipt() {
     assert_eq!(
         serde_json::from_str::<Value>(lines[0]).unwrap(),
         json!({"kind":"komizo.diagnostic","version":1,"operation_id":id,"phase":"jobs",
-            "code":"jobs_failed","reason":"unclassified","facts":{}})
+            "code":"jobs_failed","reason":"unclassified","facts":{"recover":"recover","then":"deploy"}})
     );
     let receipt = c.store.operation(&id).unwrap();
     assert_eq!(lines[1], serde_json::to_string(&receipt).unwrap());

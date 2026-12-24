@@ -1,0 +1,20 @@
+{
+  "held": {
+    "previous_not_running": "the old release was not running before the deployment",
+    "new_release_not_stopped": "Komizo could not prove that the new release has stopped",
+    "job_failed": "a job of the new release failed, so the data may have changed",
+    "job_uncertain": "a job of the new release started, and Komizo did not see it end",
+    "data_service_started": "a service that holds the data started with a new image, new settings or new secrets",
+    "data_may_have_changed": "the new release can have changed the data, and the data contracts do not say that the old release accepts it",
+    "backup_missing": "the backup from before the stop is not the current one or is not complete",
+    "policy_refuses": "the host policy does not admit the old release any more",
+    "files_missing": "images, public files or secret copies of the old release are missing",
+    "deadline_exceeded": "the time for the return was over",
+    "installed_changed": "another release was installed during the return",
+    "return_failed": "the old release may run again, but it did not start"
+  },
+  "failure": {
+    "job_must_change": "The job \"{job}\" of this release already ended without success, and Komizo never runs the same job again. Correct the job: change its image, its command, its settings or its secret. Then deploy again.",
+    "job_not_completed": "The job \"{job}\" of the installed release did not complete, and a start runs no job. Deploy a release instead."
+  }
+}

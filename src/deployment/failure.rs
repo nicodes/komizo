@@ -90,6 +90,15 @@ pub enum Reason {
     InstanceNeedsReconciliation {
         operation_id: Option<Name>,
     },
+    /// This job of the release already ended without success. It needs another
+    /// image, command or setting before the release can be deployed.
+    JobMustChange {
+        job: Option<Name>,
+    },
+    /// A start runs no job, and this job of the release did not complete.
+    JobNotCompleted {
+        job: Option<Name>,
+    },
     ActiveOperation,
     TargetChanged,
     SecretMissing {
@@ -113,6 +122,8 @@ impl Reason {
             Self::Startup { .. } => "startup",
             Self::TaskFailed { .. } => "task_failed",
             Self::InstanceNeedsReconciliation { .. } => "instance_needs_reconciliation",
+            Self::JobMustChange { .. } => "job_must_change",
+            Self::JobNotCompleted { .. } => "job_not_completed",
             Self::ActiveOperation => "active_operation",
             Self::TargetChanged => "target_changed",
             Self::SecretMissing { .. } => "secret_missing",
@@ -184,6 +195,11 @@ impl Reason {
             Self::InstanceNeedsReconciliation { operation_id } => {
                 if let Some(id) = named(operation_id) {
                     put("operation_id", id);
+                }
+            }
+            Self::JobMustChange { job } | Self::JobNotCompleted { job } => {
+                if let Some(job) = named(job) {
+                    put("job", job);
                 }
             }
             Self::SecretMissing { alias } => {
@@ -353,6 +369,24 @@ impl Diagnostic {
             return Self::build(operation_id, phase, code, &Reason::Unclassified);
         }
         Self(line)
+    }
+    /// The same line with more facts, if it still fits.
+    pub fn with(self, more: Map<String, Value>) -> Self {
+        let Ok(mut value) = serde_json::from_slice::<Value>(&self.0) else {
+            return self;
+        };
+        let Some(facts) = value["facts"].as_object_mut() else {
+            return self;
+        };
+        facts.extend(more);
+        // The delivery action accepts at most 16 facts.
+        if facts.len() > 16 {
+            return self;
+        }
+        match serde_json::to_vec(&value) {
+            Ok(line) if line.len() <= MAX_DIAGNOSTIC_BYTES => Self(line),
+            _ => self,
+        }
     }
     pub fn line(&self) -> &[u8] {
         &self.0

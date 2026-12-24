@@ -1,5 +1,5 @@
 //! Owner client. SSH authenticates the owner; the host still admits typed scope.
-use super::{controller, model::*, store, validation::*};
+use super::{controller, explain, model::*, store, validation::*};
 use anyhow::{Result, anyhow, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "komizo -- native owner client\n\n  komizo packet plan MANIFEST OUTPUT [--preview-instance pr-N]\n  komizo packet build MANIFEST OUTPUT [--preview-instance pr-N] [--format json]\n  komizo packet verify DIRECTORY SOURCE [--format json]\n  komizo application validate FILE\n  komizo release validate FILE\n  komizo release render FILE --assets-root DIR [--upstreams FILE] [--http]\n  komizo status --host HOST [--identity PATH]\n  komizo inspect|start|stop|restart|backup --host HOST --application APP [--instance production]\n  komizo logs --host HOST --application APP --service SERVICE_OR_JOB\n  komizo operations --host HOST [--application APP] [--unresolved|--failed]\n  komizo operation show OPERATION_ID --host HOST [--stderr]\n  komizo request --host HOST --file REQUEST.json\n  komizo capabilities\n  komizo version\n\nSSH uses the owner's root identity and strict known-host verification.\n";
+pub const USAGE: &str = "komizo -- native owner client\n\n  komizo packet plan MANIFEST OUTPUT [--preview-instance pr-N]\n  komizo packet build MANIFEST OUTPUT [--preview-instance pr-N] [--format json]\n  komizo packet verify DIRECTORY SOURCE [--format json]\n  komizo application validate FILE\n  komizo release validate FILE\n  komizo release render FILE --assets-root DIR [--upstreams FILE] [--http]\n  komizo status --host HOST [--identity PATH]\n  komizo inspect|start|stop|restart|backup --host HOST --application APP [--instance production]\n  komizo recover --host HOST --application APP --operation OPERATION_ID [--write-evidence FILE|--evidence FILE]\n  komizo logs --host HOST --application APP --service SERVICE_OR_JOB\n  komizo operations --host HOST [--application APP] [--unresolved|--failed]\n  komizo operation show OPERATION_ID --host HOST [--stderr]\n  komizo request --host HOST --file REQUEST.json\n  komizo capabilities\n  komizo version\n\nSSH uses the owner's root identity and strict known-host verification.\n";
 
 fn options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
     ensure!(
@@ -27,7 +27,9 @@ fn options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
                 "--file",
                 "--service",
                 "--operation",
-                "--release"
+                "--release",
+                "--evidence",
+                "--write-evidence"
             ]
             .contains(&pair[0].as_str())
                 && !pair[1].is_empty()
@@ -90,7 +92,14 @@ fn exchange(
         || context.check().is_err(),
     )?;
     // The host's typed reason, whether or not it confirmed the admission.
-    let _ = super::failure::relay(&output.stderr, &mut std::io::stderr());
+    let mut line = Vec::new();
+    let _ = super::failure::relay(&output.stderr, &mut line);
+    let _ = std::io::stderr().write_all(&line);
+    if let Ok(value) = bounded_value(&line, super::failure::MAX_DIAGNOSTIC_BYTES + 1)
+        && let Some(text) = explain::diagnostic(&value, &explain::Access { host, identity })
+    {
+        eprintln!("{text}");
+    }
     ensure!(
         output.status.success(),
         "owner transport did not confirm admission; inspect the proposed operation before retrying"
@@ -176,11 +185,179 @@ fn evidence(
         .ok_or_else(|| anyhow!("owner host is required"))?;
     let result = transport(host, options.get("--identity").copied(), &command)?;
     output.write_all(&result)?;
+    let value = bounded_value(&result, MAX_DOCUMENT_BYTES)?;
     ensure!(
-        bounded_value(&result, MAX_DOCUMENT_BYTES)?["kind"] != "komizo.error",
+        value["kind"] != "komizo.error",
         "host did not return operation evidence"
     );
+    if value["repair"].is_object() {
+        let identity = options.get("--identity").copied();
+        let access = explain::Access { host, identity };
+        eprint!("{}", explain::repair(&value["repair"], &access));
+    }
     Ok(())
+}
+
+/// `recover`: read what the operation needs, then write the evidence file or
+/// send the request. Nothing is sent that the host is known to refuse.
+fn recover(flags: &[String], output: &mut dyn Write, transport: Submit<'_>) -> Result<()> {
+    let options = options(flags)?;
+    let required = |key: &str| {
+        options
+            .get(key)
+            .copied()
+            .ok_or_else(|| anyhow!("recover requires {key}"))
+    };
+    ensure!(
+        options.keys().all(|key| [
+            "--host",
+            "--identity",
+            "--application",
+            "--instance",
+            "--operation",
+            "--evidence",
+            "--write-evidence"
+        ]
+        .contains(key))
+            && !(options.contains_key("--evidence") && options.contains_key("--write-evidence")),
+        "recover accepts --application, --instance, --operation and one of --write-evidence or --evidence"
+    );
+    let (host, application) = (required("--host")?, required("--application")?);
+    let instance = options.get("--instance").copied().unwrap_or("production");
+    let id = required("--operation")?;
+    ensure!(
+        name(application) && name(instance) && hex(id, 32),
+        "invalid recovery scope"
+    );
+    let identity = options.get("--identity").copied();
+    let access = explain::Access { host, identity };
+    let command = format!("komizo-box operation show {id}");
+    let shown = bounded_value(
+        &transport(host, identity, &command, None)?,
+        MAX_DOCUMENT_BYTES,
+    )?;
+    ensure!(
+        shown["kind"] == "komizo.operation-evidence"
+            && shown["operation"]["application"] == application
+            && shown["operation"]["instance"] == instance,
+        "operation {id} does not belong to {application} {instance}"
+    );
+    ensure!(
+        shown.get("repair").is_some(),
+        "Komizo Core on this host cannot tell what the operation needs; upgrade Core first"
+    );
+    let repair = &shown["repair"];
+    if repair.is_null() {
+        ensure!(
+            shown["unresolved"] == false,
+            "the host cannot read what the operation needs; run: {}",
+            access.show(id)
+        );
+        return Err(anyhow!("operation {id} needs no recovery"));
+    }
+    let target = repair["operation_id"].as_str().unwrap_or("");
+    if target != id {
+        eprint!("{}", explain::repair(repair, &access));
+        return Err(anyhow!("recover operation {target} instead"));
+    }
+    if let Some(path) = options.get("--write-evidence") {
+        let statement = explain::evidence(&shown)?;
+        let mut body = serde_json::to_vec_pretty(&statement)?;
+        body.push(b'\n');
+        let mut file = std::os::unix::fs::OpenOptionsExt::mode(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            0o600,
+        )
+        .open(path)
+        .map_err(|error| anyhow!("cannot create {path}: {}", error.kind()))?;
+        file.write_all(&body)?;
+        serde_json::to_writer(
+            &mut *output,
+            &json!({"kind":"komizo.evidence-file","version":1,"path":path,"operation_id":id,
+                "jobs":statement.jobs}),
+        )?;
+        output.write_all(b"\n")?;
+        eprintln!(
+            "Look at the data, and write in the field \"found\" of {path} what is there. Then run:\n    {} --evidence {path}",
+            access.recover(repair)
+        );
+        return Ok(());
+    }
+    let step = repair["step"].as_str().unwrap_or("");
+    let statement = match options.get("--evidence") {
+        Some(path) => {
+            let body = super::commands::read_document(path, RecoveryStatement::MAXIMUM)?;
+            let statement: RecoveryStatement =
+                serde_json::from_value(bounded_value(&body, RecoveryStatement::MAXIMUM)?)
+                    .map_err(|_| anyhow!("{path} is not a recovery evidence file"))?;
+            statement.validate()?;
+            let mut expected = explain::evidence(&shown)?;
+            expected.found.clone_from(&statement.found);
+            expected.created_at = statement.created_at;
+            ensure!(
+                expected == statement,
+                "{path} differs from the jobs on this host; write a new evidence file"
+            );
+            Some(statement)
+        }
+        None => None,
+    };
+    if step != "recover" && !(step == "evidence" && statement.is_some()) {
+        eprint!("{}", explain::repair(repair, &access));
+        return Err(anyhow!("this operation cannot be recovered yet; see above"));
+    }
+    let release = repair["release_digest"]
+        .as_str()
+        .filter(|value| digest(value))
+        .ok_or_else(|| anyhow!("the host returned no release for this recovery"))?;
+    let mut request = request(application, instance, "recover", release)?;
+    request["operation"] = json!(id);
+    if let Some(statement) = &statement {
+        request["recovery_statement"] = json!(statement);
+    }
+    let proposed = store::operation_identity(&serde_json::from_value(request.clone())?)?;
+    let result = transport(
+        host,
+        identity,
+        "komizo-box submit",
+        Some(&canonical(&request)?),
+    )
+    .map_err(|_| {
+        anyhow!("admission is unconfirmed; inspect proposed operation {proposed} before retrying")
+    })?;
+    output.write_all(&result)?;
+    let value = bounded_value(&result, MAX_DOCUMENT_BYTES)?;
+    if value["kind"] != "komizo.operation" || value["ok"] != true {
+        return Err(anyhow!(
+            "the recovery did not end; see why:\n    {}",
+            access.show(&proposed)
+        ));
+    }
+    eprintln!("The operation {id} is recovered.");
+    eprint!("{}", explain::after(repair, &access));
+    Ok(())
+}
+type Submit<'a> = &'a mut dyn FnMut(&str, Option<&str>, &str, Option<&[u8]>) -> Result<Vec<u8>>;
+
+/// After a failure that needs the owner, ask the host what to do. The answer is
+/// only text for a person, so a problem here changes nothing.
+fn explain_failure(value: &Value, host: &str, identity: Option<&str>, transport: Submit<'_>) {
+    let Some(id) = value["operation_id"]
+        .as_str()
+        .filter(|id| hex(id, 32) && value["reconciliation_required"] == true)
+    else {
+        return;
+    };
+    let access = explain::Access { host, identity };
+    let command = format!("komizo-box operation show {id}");
+    let shown = transport(host, identity, &command, None)
+        .and_then(|body| bounded_value(&body, MAX_DOCUMENT_BYTES));
+    match shown {
+        Ok(shown) if shown["repair"].is_object() => {
+            eprint!("{}", explain::repair(&shown["repair"], &access));
+        }
+        _ => eprintln!("Ask what to do:\n    {}", access.show(id)),
+    }
 }
 pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
     let Some((action, flags)) = args.split_first() else {
@@ -195,7 +372,7 @@ pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
         ensure!(flags.is_empty(), "capabilities takes no options");
         serde_json::to_writer(
             &mut *output,
-            &json!({"kind":"komizo.capabilities","version":1,"host":{"os":"alpine","version":"3.24","engine":"podman","rootful":true},"commands":{"status":"read","inspect":"read","logs":"read","request":"typed","start":"effect","stop":"effect","restart":"effect","backup":"effect"},
+            &json!({"kind":"komizo.capabilities","version":1,"host":{"os":"alpine","version":"3.24","engine":"podman","rootful":true},"commands":{"status":"read","inspect":"read","logs":"read","request":"typed","start":"effect","stop":"effect","restart":"effect","backup":"effect","recover":"effect","operation":"read","operations":"read"},
                 "packet":{"result_version":1,"plan":{"default_format":"json","local_only":true,"reports_prerequisites":true},"build":{"default_format":"text","formats":["text","json"]},"verify":{"default_format":"text","formats":["text","json"]}},
                 "application":{"validate":{"local_only":true}},
                 "release":{"validate":{"local_only":true},"render":{"local_only":true}}}),
@@ -207,6 +384,9 @@ pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
         return evidence(action, flags, output, &mut |host, identity, command| {
             exchange(host, identity, command, None)
         });
+    }
+    if action == "recover" {
+        return recover(flags, output, &mut exchange);
     }
     ensure!(
         [
@@ -290,7 +470,9 @@ pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
         )?
     } else {
         ensure!(
-            !options.contains_key("--file") && !options.contains_key("--service"),
+            !["--file", "--service", "--evidence", "--write-evidence"]
+                .iter()
+                .any(|key| options.contains_key(key)),
             "owner action does not take a file"
         );
         let application = *options
@@ -344,6 +526,9 @@ pub fn run(args: &[String], output: &mut dyn Write) -> Result<()> {
         value["kind"] != "komizo.error",
         "host did not confirm an accepted result; inspect the proposed operation before retrying"
     );
+    if mutation && value["kind"] == "komizo.operation" && value["ok"] != true {
+        explain_failure(&value, host, identity, &mut exchange);
+    }
     ensure!(
         !mutation || value["kind"] != "komizo.operation" || value["ok"] == true,
         "operation did not reach an accepted state; inspect its recorded operation identity"
@@ -795,5 +980,116 @@ mod tests {
         assert_eq!(value["release"]["validate"]["local_only"], true);
         assert_eq!(value["release"]["render"]["local_only"], true);
         assert!(value.get("ready").is_none());
+    }
+
+    const OPERATION: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    fn shown(step: &str) -> Value {
+        json!({"kind":"komizo.operation-evidence","version":1,"observed_at":100,"unresolved":true,
+            "operation":{"application":"mailroom","instance":"production"},
+            "repair":{"operation_id":OPERATION,"application":"mailroom","instance":"production",
+                "action":"deploy","release_digest":format!("sha256:{}", "b".repeat(64)),
+                "held":"job_failed","unproven":false,"working":null,"step":step,"then":"deploy",
+                "jobs":if step == "evidence" { json!([{"job":"migrate",
+                    "identity":format!("sha256:{}", "c".repeat(64)),
+                    "container_id":"d".repeat(64),"end":"no_exit_code","exit_code":null}]) }
+                    else { json!([]) }}})
+    }
+    /// Run `recover` against a host that shows this, and return what it was sent.
+    fn recovered(shown: &Value, more: &[&str]) -> (Result<()>, Option<Value>) {
+        let mut flags = args(&["--host", "server.example", "--application", "mailroom"]);
+        flags.extend(args(&["--operation", OPERATION]));
+        flags.extend(args(more));
+        let mut sent = None;
+        let result = recover(&flags, &mut Vec::new(), &mut |host, _, command, body| {
+            assert_eq!(host, "server.example");
+            match body {
+                None => {
+                    assert_eq!(command, format!("komizo-box operation show {OPERATION}"));
+                    Ok(serde_json::to_vec(shown).unwrap())
+                }
+                Some(body) => {
+                    assert_eq!(command, "komizo-box submit");
+                    let request: Value = serde_json::from_slice(body).unwrap();
+                    sent = Some(request);
+                    Ok(br#"{"kind":"komizo.operation","ok":true}"#.to_vec())
+                }
+            }
+        });
+        (result, sent)
+    }
+
+    #[test]
+    fn recover_sends_the_exact_operation_and_release() {
+        let shown = shown("recover");
+        let (result, sent) = recovered(&shown, &[]);
+        result.unwrap();
+        let sent = sent.unwrap();
+        assert_eq!(sent["action"], "recover");
+        assert_eq!(sent["operation"], OPERATION);
+        assert_eq!(sent["release_digest"], shown["repair"]["release_digest"]);
+        assert!(sent.get("recovery_statement").is_none());
+    }
+
+    #[test]
+    fn recover_sends_nothing_that_the_host_would_refuse() {
+        let mut other = shown("recover");
+        other["operation"]["application"] = json!("other");
+        let mut old = shown("recover");
+        old.as_object_mut().unwrap().remove("repair");
+        let mut solved = shown("recover");
+        solved["repair"] = Value::Null;
+        solved["unresolved"] = json!(false);
+        let mut redirected = shown("recover");
+        redirected["repair"]["operation_id"] = json!("f".repeat(32));
+        for (value, words) in [
+            (shown("evidence"), "cannot be recovered yet"),
+            (shown("stop"), "cannot be recovered yet"),
+            (shown("wait"), "cannot be recovered yet"),
+            (other, "does not belong"),
+            (old, "upgrade Core first"),
+            (solved, "needs no recovery"),
+            (redirected, "instead"),
+        ] {
+            let (result, sent) = recovered(&value, &[]);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(words), "{error}");
+            assert!(sent.is_none());
+        }
+    }
+
+    #[test]
+    fn the_evidence_file_is_written_completed_and_sent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("evidence.json");
+        let path = path.to_str().unwrap();
+        let shown = shown("evidence");
+        let (result, sent) = recovered(&shown, &["--write-evidence", path]);
+        result.unwrap();
+        assert!(sent.is_none());
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(path).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+        // It never overwrites what an owner wrote.
+        assert!(recovered(&shown, &["--write-evidence", path]).0.is_err());
+
+        // The owner did not write yet what is in the data.
+        let (result, sent) = recovered(&shown, &["--evidence", path]);
+        assert!(result.unwrap_err().to_string().contains("found"));
+        assert!(sent.is_none());
+
+        let mut value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        value["found"] = json!("The new column exists. All rows are there.");
+        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (result, sent) = recovered(&shown, &["--evidence", path]);
+        result.unwrap();
+        assert_eq!(sent.unwrap()["recovery_statement"], value);
+
+        value["jobs"][0]["end"] = json!("failed");
+        value["jobs"][0]["exit_code"] = json!(1);
+        std::fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let (result, sent) = recovered(&shown, &["--evidence", path]);
+        assert!(result.unwrap_err().to_string().contains("differs"));
+        assert!(sent.is_none());
     }
 }

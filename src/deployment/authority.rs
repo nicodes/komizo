@@ -309,6 +309,19 @@ pub fn admit(
                 && digest(hash)),
         "data recovery evidence requires an exact owner recovery request"
     );
+    if let Some(statement) = &request.recovery_statement {
+        ensure!(
+            request.authority == "owner"
+                && request.action == "recover"
+                && request.recovery_evidence.is_none()
+                && request.operation.as_ref() == Some(&statement.operation_id)
+                && request.application == statement.application
+                && request.instance == statement.instance
+                && request.release_digest == statement.release_digest,
+            "recovery evidence belongs to another request"
+        );
+        statement.validate()?;
+    }
     ensure!(
         request.instance == "production"
             || request

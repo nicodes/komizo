@@ -1,3 +1,5 @@
+use super::validation::{digest, hex, name};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -549,6 +551,73 @@ pub struct ProtectedTask {
     pub services: Vec<String>,
 }
 
+/// How a job ended that did not succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobOutcome {
+    /// The engine proved an exit code other than zero.
+    Failed,
+    /// It started and stopped, and nobody knows its exit code. A time limit,
+    /// or a reset of the host, ended it.
+    NoExitCode,
+    /// It still runs. No evidence can name this.
+    Running,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobEnd {
+    pub job: String,
+    pub identity: String,
+    pub container_id: String,
+    pub end: JobOutcome,
+    pub exit_code: Option<i32>,
+}
+
+/// What an owner found after a job that did not succeed. The host wrote every
+/// field except `found`, and compares each of them again before it accepts it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryStatement {
+    pub kind: String,
+    pub version: u32,
+    pub application: String,
+    pub instance: String,
+    pub operation_id: String,
+    pub release_digest: String,
+    pub jobs: Vec<JobEnd>,
+    pub found: String,
+    pub created_at: i64,
+}
+impl RecoveryStatement {
+    pub const MAXIMUM: usize = 64 << 10;
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.kind == "komizo.recovery-evidence"
+                && self.version == 2
+                && name(&self.application)
+                && name(&self.instance)
+                && hex(&self.operation_id, 32)
+                && digest(&self.release_digest)
+                && (1..=256).contains(&self.jobs.len())
+                && self.jobs.iter().all(|end| name(&end.job)
+                    && digest(&end.identity)
+                    && hex(&end.container_id, 64)
+                    && match end.end {
+                        JobOutcome::Failed =>
+                            end.exit_code.is_some_and(|code| (1..=255).contains(&code)),
+                        JobOutcome::NoExitCode => end.exit_code.is_none(),
+                        JobOutcome::Running => false,
+                    }),
+            "invalid recovery evidence"
+        );
+        ensure!(
+            (1..=4096).contains(&self.found.trim().len()) && !self.found.contains('\0'),
+            "recovery evidence must say in `found` what the owner found in the data"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -570,6 +639,8 @@ pub struct Request {
     pub operation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_statement: Option<RecoveryStatement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_evidence: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
