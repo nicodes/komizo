@@ -31,7 +31,7 @@ jobs:
           BASELINE_TAG: v0.9.0
           RELEASE_TAG: v0.10.3
           RELEASE_SOURCE: ab3ae457ab22c143314414e69ff78332105a5e1f
-          RELEASE_SHA256: ''
+          RELEASE_SHA256: d828a734e6c05ecb75b966a59b68d6a1e193152a8aee9c91ba119b185ce01e22
         run: |
           set -euo pipefail
           if [[ ! "$RELEASE_SHA256" =~ ^[a-f0-9]{64}$ ]]; then
