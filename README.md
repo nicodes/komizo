@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 838bf942817cc0452b935552cc03a940a648724bd1a79ca6eb176190690ea130 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 7c1015e1bb3411127819690f01f05e4956e8ff82a3eb4a38d07478fb22f69e40 -->
 
 # komizo
 
@@ -561,6 +561,8 @@ Some instances start from a different state:
 - **A preview** follows the same rules and keeps its old end time. It needs no backup.
 
 If the controller or the host stops during a deployment or a return, the operation still ends as `needs_reconciliation`. `journal/<operation>/return.json` on the host records the decision, and which fact was not proven. The reason `return_failed` means that all facts were proven, but the old release did not start. Repair the cause, and then use `stop` and `recover`. If `komizo inspect` then names the old release as installed, `start` starts it again. If not, deploy it again.
+
+If you deploy with the packet workflows, choose **Re-run all jobs** on GitHub to deploy the same commit again. **Re-run failed jobs** does not work: the packet must come from the same attempt of the run, and a run of only the failed jobs has no packet of its own. The job then ends with `Packet deployment refused` and says this.
 
 ## Contributor verification
 
