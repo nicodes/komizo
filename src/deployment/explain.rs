@@ -184,15 +184,17 @@ pub fn repair(repair: &Value, access: &Access<'_>) -> String {
 /// What brings the application back after the recovery.
 pub fn after(repair: &Value, access: &Access<'_>) -> String {
     let start = access.action("start", repair);
-    // A deployment of a stopped instance only prepares its release.
-    let deploy = if repair["running"] == true {
+    let deploy = if repair["deployment_activates"] == true {
+        "The deployment starts the instance. Run `komizo stop` first to keep it stopped.\n".into()
+    } else if repair["running"] == true {
         let stop = access.action("stop", repair);
         format!(
-            "Stop the instance first:\n    {stop}\n  The deployment then only prepares the release. Start it after the deployment:"
+            "Stop the instance first:\n    {stop}\n  The deployment then only prepares the release. Start it after the deployment:\n    {start}\n"
         )
     } else {
-        "The instance is stopped, so the deployment only prepares the release. Then start it:"
-            .into()
+        format!(
+            "The instance is stopped, so the deployment only prepares the release. Then start it:\n    {start}\n"
+        )
     };
     match repair["then"].as_str().unwrap_or("") {
         then @ ("start_previous" | "start_installed") => {
@@ -202,7 +204,7 @@ pub fn after(repair: &Value, access: &Access<'_>) -> String {
                 "installed release again:"
             };
             format!(
-                "  Then repair the cause, and start the {release}\n    {start}\n  Or deploy a corrected release. {deploy}\n    {start}\n"
+                "  Then repair the cause, and start the {release}\n    {start}\n  Or deploy a corrected release. {deploy}"
             )
         }
         "deploy" => {
@@ -217,7 +219,7 @@ pub fn after(repair: &Value, access: &Access<'_>) -> String {
                     changed.join(" and ")
                 )
             };
-            format!("  {what} {deploy}\n    {start}\n")
+            format!("  {what} {deploy}")
         }
         _ => String::new(),
     }
@@ -358,6 +360,22 @@ mod tests {
         assert!(commands[1].starts_with("start "), "{text}");
         assert!(commands[2].starts_with("stop "), "{text}");
         assert!(commands[3].starts_with("start "), "{text}");
+    }
+
+    #[test]
+    fn a_corrected_deployment_activates_after_owner_recovery() {
+        let mut value = sample("recover", "deploy", json!([]));
+        value["deployment_activates"] = json!(true);
+        let text = repair(&value, &ACCESS);
+        assert!(
+            text.contains("The deployment starts the instance."),
+            "{text}"
+        );
+        assert_eq!(
+            commands(&text),
+            [ACCESS.recover(&value).trim_start_matches("komizo ")],
+            "{text}"
+        );
     }
 
     #[test]

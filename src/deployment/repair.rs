@@ -64,6 +64,8 @@ pub(super) struct Repair {
     pub logs: Vec<String>,
     /// The instance is meant to run. A deployment then activates its release.
     pub running: bool,
+    /// A corrected deployment activates after recovery until the owner stops it.
+    pub deployment_activates: bool,
 }
 
 impl Repair {
@@ -179,6 +181,10 @@ fn observe(
         }
     }
     let running = current.is_some_and(|installed| installed.desired_running);
+    let deployment_activates = match current {
+        Some(current) => super::held_deployment::held(store, current)?.is_some(),
+        None => false,
+    };
     Ok(Some(Repair {
         operation_id: id.clone(),
         application: application.clone(),
@@ -196,6 +202,7 @@ fn observe(
         jobs,
         logs,
         running,
+        deployment_activates,
     }))
 }
 
@@ -322,6 +329,7 @@ mod tests {
             (Step::Recover, Then::StartInstalled)
         );
         assert_eq!(found.held.as_deref(), Some("data_may_have_changed"));
+        assert!(found.deployment_activates);
         assert_eq!(
             Value::Object(found.facts()),
             json!({"held":"data_may_have_changed","recover":"recover","then":"start_installed"})
@@ -333,6 +341,14 @@ mod tests {
         assert_eq!(
             (found.step, found.then),
             (Step::Recover, Then::StartPrevious)
+        );
+        assert!(found.deployment_activates);
+        return_record::end_held(&fixture.store, &fixture.operation).unwrap();
+        assert!(
+            !fixture
+                .see(&fixture.operation, false)
+                .unwrap()
+                .deployment_activates
         );
     }
 

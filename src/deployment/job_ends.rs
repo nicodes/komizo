@@ -252,7 +252,8 @@ fn receipts(
         .collect())
 }
 
-fn all(store: &Store, application: &str, instance: &str) -> Result<Vec<Receipt>> {
+/// Every receipt of this instance.
+pub(super) fn all(store: &Store, application: &str, instance: &str) -> Result<Vec<Receipt>> {
     let directory = store
         .root
         .join("jobs")
@@ -294,7 +295,13 @@ fn end(
     );
     match receipt.phase.as_str() {
         "completed" => return Ok(End::Completed),
-        "failed" => return Ok(End::Failed),
+        "failed" => {
+            return Ok(if exit_code(store, &receipt)?.is_some() {
+                End::Failed
+            } else {
+                End::Uncertain
+            });
+        }
         "abandoned_before_start" => {
             abandoned_evidence(store, &receipt)?;
             return archive(store, &receipt);
@@ -703,6 +710,7 @@ mod tests {
             assert_eq!(shown[0]["end"], "no_exit_code");
             assert_eq!(shown[0]["exit_code"], serde_json::Value::Null);
             assert_eq!(shown[0]["ended_by_owner_evidence"], true);
+            assert_eq!(run(&fixture, &runtime).unwrap(), vec![End::Uncertain]);
             // A stop of Core after this step: the same evidence is accepted again.
             accept(&fixture, &runtime, &ended).unwrap();
             // The job never runs again.
@@ -724,6 +732,7 @@ mod tests {
         );
         accept(&fixture, &runtime, &ended).unwrap();
         assert_eq!(open(&fixture, &runtime).unwrap(), ended);
+        assert_eq!(run(&fixture, &runtime).unwrap(), vec![End::Failed]);
     }
 
     #[test]

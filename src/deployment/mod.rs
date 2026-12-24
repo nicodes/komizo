@@ -32,6 +32,7 @@ pub mod evidence;
 pub mod explain;
 pub mod failure;
 pub(crate) mod fault;
+mod held_deployment;
 pub mod infrastructure;
 mod inspections;
 pub mod jobs;

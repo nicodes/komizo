@@ -92,7 +92,7 @@ fn adopt(store: &Store, target: &Operation) -> Result<()> {
     Ok(())
 }
 
-fn journalled(store: &Store, target: &Operation) -> Result<Option<Installed>> {
+pub(super) fn journalled(store: &Store, target: &Operation) -> Result<Option<Installed>> {
     let path = store
         .root
         .join("journal")

@@ -36,6 +36,8 @@ pub(super) use service_maintenance::beside_operation;
 pub(super) mod backup_resume;
 #[path = "backup_settlement.rs"]
 mod backup_settlement;
+#[path = "held_effects.rs"]
+mod held_effects;
 #[path = "return_decision.rs"]
 mod return_decision;
 #[path = "return_effects.rs"]
@@ -378,6 +380,7 @@ impl Native {
         system::reconcile_framework_units(store, "platform", "capacity", deadline)?;
         system::host_pools(store, &System { deadline }, &capacity)?;
         store.reconcile_interrupted()?;
+        held_effects::after_restart(store);
         proxy::policy()?;
         verify_startup_assets(store, |document| proxy::verify_assets(store, document))
     }
@@ -1069,7 +1072,15 @@ fn reconcile_tasks(store: &Store, operation: &Operation, system: &System) -> Res
             // cleans its own capture effects before it may end as failed.
             ensure!(
                 (admission["action"] == "recover"
-                    && admission["target_operation"] == intent.request_operation_id)
+                    && (admission["target_operation"] == intent.request_operation_id
+                        // A repair also cleans an earlier one that Core did
+                        // not finish.
+                        || admission["internal"] == true
+                            && super::return_record::resumes(
+                                store,
+                                &intent.request_operation_id,
+                            )?
+                            .is_some_and(|id| admission["target_operation"] == id.as_str())))
                     || (admission["action"] == "backup"
                         && intent.request_operation_id == operation.operation_id),
                 "cleanup task does not select its admitted interrupted operation"
@@ -5330,6 +5341,16 @@ impl Native {
             }
             "deploy" => {
                 let document = store.release(&job.request.release_digest)?;
+                // Before every other step: a repair that is refused leaves the
+                // instance as it was, and this deployment ends as failed.
+                let held = match &previous {
+                    Some(installed) => super::held_deployment::held(store, installed)?,
+                    None => None,
+                };
+                if let Some(target) = &held {
+                    held_effects::repair(store, policy, job, target, &document)?;
+                    previous = store.installed(application, instance)?;
+                }
                 policy.admit(&document.release, instance)?;
                 proxy::check_routes(&document.release)?;
                 if instance == "production" && !document.release.workload.volumes.is_empty() {
@@ -5350,8 +5371,10 @@ impl Native {
                     Some(previous) => super::return_record::never_ran(store, previous)?,
                     None => true,
                 };
-                let stopped =
-                    !failed_first && previous.as_ref().is_some_and(|p| !p.desired_running);
+                let failed_first = failed_first && held.is_none();
+                let stopped = held.is_none()
+                    && !failed_first
+                    && previous.as_ref().is_some_and(|p| !p.desired_running);
                 if !stopped {
                     let capacity = capacity::read(Path::new("/etc/komizo/capacity.json"))?;
                     capacity::preflight(store, &capacity, policy, &document, job)?;
@@ -5417,6 +5440,7 @@ impl Native {
                                 goal,
                                 previous: previous.as_ref(),
                                 allocation,
+                                held: held.is_some(),
                             },
                             job.deadline,
                         )
@@ -5627,6 +5651,7 @@ impl Native {
                             goal: Goal::PreparedRelease,
                             previous: Some(&installed),
                             allocation,
+                            held: false,
                         },
                         job.deadline,
                     )?;

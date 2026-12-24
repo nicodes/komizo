@@ -135,12 +135,6 @@ pub(super) fn decide(facts: &mut impl Facts, goal: Goal) -> Verdict {
 }
 
 fn prove(facts: &mut impl Facts, goal: Goal) -> Result<(), Verdict> {
-    if goal == Goal::PreviousRelease {
-        let running = observe(facts, Reason::PreviousNotRunning, |f| {
-            f.previous_was_running()
-        })?;
-        require(running, Reason::PreviousNotRunning)?;
-    }
     let stopped = observe(facts, Reason::NewReleaseNotStopped, |f| {
         f.new_release_stopped()
     })?;
@@ -180,6 +174,12 @@ fn prove(facts: &mut impl Facts, goal: Goal) -> Result<(), Verdict> {
         require(admitted, Reason::PolicyRefuses)?;
         let present = observe(facts, Reason::FilesMissing, |f| f.previous_files_present())?;
         require(present, Reason::FilesMissing)?;
+        // Last: after the repair of a held instance nothing can return, and the
+        // facts above say what an owner must know about the data.
+        let running = observe(facts, Reason::PreviousNotRunning, |f| {
+            f.previous_was_running()
+        })?;
+        require(running, Reason::PreviousNotRunning)?;
     }
     // A fact that was observed after the deadline was not proven in time.
     require(!facts.expired(), Reason::DeadlineExceeded)
@@ -213,7 +213,6 @@ mod tests {
     use anyhow::anyhow;
 
     const FACTS: [&str; 10] = [
-        "previous",
         "stopped",
         "jobs",
         "services",
@@ -223,6 +222,7 @@ mod tests {
         "backup",
         "admits",
         "files",
+        "previous",
     ];
     const OLD: Service = Service {
         started: true,
