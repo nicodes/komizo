@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 4aea84fd8ecd5c6a6afb97ab9022545557699424d2953480ceafe270e4b79053 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 784ea13b02e81044c921fa9ded544c3726c7c521ba087c341d1a82c87eb4feed -->
 
 # komizo
 
@@ -517,7 +517,31 @@ Four time limits apply to a requested backup. Each one must leave time for the l
 
 The client sends Core the time that it has left, and never more than the job has left. So a program limit near 1500 seconds leaves no time for the download: 1200 seconds is a good maximum. For a deployment with a long backup, set `timeout-minutes` to the time of the backup, the upload and the deployment together. A longer time in the client or the job does not make the program limit longer.
 
-A requested backup whose program fails, or whose export is refused after the program succeeded, ends as `failed` when the host proves before the operation's deadline that it left nothing behind: no backup record was saved and the instance's backup and installed records are unchanged, the task's resource group is gone and its watchdog exited, any capture helpers and plaintext staging were removed by the bundle's own cleanup task inside the operation, no job of the instance is running, and the partial export was deleted. Later backups and deploys are then admitted without owner action. Otherwise, and whenever the controller stops during a backup, the operation awaits owner reconciliation and blocks the instance's other requests until an owner `recover` resolves it. A failure recorded after the backup task started keeps its phase, code and reason either way: `task_failed` with the program's exit code or signal when the program failed, and `unclassified` for a refused export. The `context` of its owner-only failure record begins with `failed backup left nothing behind:` when it ended as `failed`, or `failed backup awaits owner reconciliation:` followed by the proof that did not hold, such as `captures not proven`, when it blocks. A backup taken as part of another action, such as Start before a migration, always awaits owner reconciliation when it fails.
+A requested backup ends as `failed` if its program fails, if the program reaches its time limit, or if Core refuses the export. First, Core proves that the backup left nothing behind:
+
+- No backup record was saved, and the backup record and the installed record of the instance did not change.
+- The resource group of the program is empty and removed, and its watchdog ended.
+- The bundle's own cleanup task removed all capture helpers and the plaintext staging.
+- No job of the instance runs.
+- The unfinished export is deleted. It holds only files that a backup writes.
+
+Then Core admits the next backup or deployment without an owner. If a proof does not hold, the operation waits for an owner `recover` and blocks the other requests of the instance.
+
+Core stops the program itself, so that time remains for these proofs. The program ends at `backup.timeout_seconds`, or 120 seconds before the time limit of the operation, whichever comes first. If the operation has less than 480 seconds, the program gets three quarters of them. The program finds this time in `KOMIZO_DEADLINE_UNIX`. If the program still runs at its end, for example in its own cleanup, the backup fails and Core removes its export, also a complete one. The proofs can continue for at most 120 seconds after the time limit of the operation. Core also keeps 8 MiB of disk free for them while the program runs.
+
+Core ends the program by a kill of its resource group. PostgreSQL does not see at once that a killed client is gone, and its session can keep locks. So a program that dumps a PostgreSQL database must set `client_connection_check_interval`, for example with `PGOPTIONS='-c client_connection_check_interval=100ms'`. The backup bundle of Komizo sets it.
+
+If Core or the host stops during a backup, the operation gets the phase `needs_reconciliation`. After its next start, Core stops the program and makes the same proofs one time, in an internal `recover` operation. If they hold, the instance is free again, and the interrupted operation keeps its record. This repair never removes a finished export: if the program ended successfully, or if the receipt fits the snapshot, the owner decides. A backup that an older version of Core left behind also waits for its owner.
+
+The failure record keeps the phase, the code and the reason:
+
+| Reason | Meaning |
+| --- | --- |
+| `task_failed` | The program failed. The record has its exit code or signal |
+| `deadline_exceeded` | The program still ran at its time limit. The `context` has the number of seconds |
+| `unclassified` | Core refused the export |
+
+The `context` of the owner's record starts with `failed backup left nothing behind:` or with `failed backup awaits owner reconciliation:` and the proof that did not hold, such as `captures not proven`. If the proof itself had an error, its message follows in brackets. A backup inside another action, such as a Start before a migration, always waits for its owner when it fails.
 
 Secret values live in private immutable versions. Owner `secret-set` requests contain a finite `secret_updates` batch with expected generations. Komizo validates the complete batch and changes policy references in one atomic commit. Installed secret snapshots remain immutable until a later activation.
 

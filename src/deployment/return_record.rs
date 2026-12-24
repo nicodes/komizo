@@ -232,7 +232,7 @@ pub fn returning(store: &Store, operation: &Operation, installed: &Installed) ->
         }))
 }
 
-fn admission(store: &Store, operation_id: &str) -> Result<serde_json::Value> {
+pub(super) fn admission(store: &Store, operation_id: &str) -> Result<serde_json::Value> {
     let path = path(store, operation_id)?.with_file_name("admission.json");
     let value = crate::strict::value(
         &store::read_protected(&path, MAX_DOCUMENT_BYTES)?,
@@ -272,7 +272,7 @@ const RESUMPTIONS: u32 = 5;
 const ATTEMPTS: u32 = 2;
 
 /// After a start of Core: a deployment or start that it can still finish
-/// without an owner.
+/// without an owner, or a backup that it can prove to have left nothing.
 pub fn resumable(store: &Store, operation: &Operation) -> Result<bool> {
     if !operation.reconciliation_required
         || store.reconciled(&operation.operation_id, operation)?
@@ -293,6 +293,7 @@ pub fn resumable(store: &Store, operation: &Operation) -> Result<bool> {
     let action = admission(store, &operation.operation_id)?["action"].clone();
     Ok(match read(store, &operation.operation_id)? {
         // It stopped before its first effect on the running release.
+        None if action == "backup" => super::native::backup_resume::resumable(store, operation)?,
         None => action == "deploy",
         Some(record) => {
             (action == "deploy" || action == "start")

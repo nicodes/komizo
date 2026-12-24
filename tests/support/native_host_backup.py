@@ -135,7 +135,7 @@ assert request['kind']=='komizo.backup-request' and request['application']=='sec
 root=pathlib.Path('/root/native-host');identity=request['operation_id']
 (root/(identity+'-program-entered')).write_text('entered')
 signal.signal(signal.SIGTERM,signal.SIG_IGN)
-subprocess.Popen([sys.executable,'-I','-B','-c','import pathlib,signal,time,sys;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(12);pathlib.Path(sys.argv[1]).write_text("late")',str(root/(identity+'-late'))],start_new_session=True)
+subprocess.Popen([sys.executable,'-I','-B','-c','import pathlib,signal,time,sys;signal.signal(signal.SIGTERM,signal.SIG_IGN);time.sleep(18);pathlib.Path(sys.argv[1]).write_text("late")',str(root/(identity+'-late'))],start_new_session=True)
 group=pathlib.Path('/proc/self/cgroup').read_text().strip()
 expected='0::/komizo/control/komizo-backup-'+identity+'.service/runner'
 assert group==expected
@@ -149,7 +149,7 @@ subprocess.Popen(['podman','--remote=false','--cgroup-manager=cgroupfs','run','-
     '--read-only','--read-only-tmpfs=false','--cap-drop=all','--security-opt=no-new-privileges','--user=10001:10001',
     '--memory=16m','--memory-swap=16m','--cpu-period=1000000','--cpu-quota=100000','--pids-limit=16',
     '--label=io.komizo.fixture.operation='+identity,'--volume='+volume+':/data:rw','--entrypoint=/bin/busybox',
-    resource['image_config_digest'],'sh','-c','trap "" TERM; echo entered > /data/task-helper-started; /bin/busybox sleep 12; echo late > /data/task-helper-late'],
+    resource['image_config_digest'],'sh','-c','trap "" TERM; echo entered > /data/task-helper-started; /bin/busybox sleep 18; echo late > /data/task-helper-late'],
     stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 end=time.monotonic()+5
 while time.monotonic()<end:
@@ -187,7 +187,7 @@ time.sleep(600)
     write(ROOT/(operation+'-helper-source.json'),{'release_digest':release,
         'image_config_digest':source['image_config_digest'],'volume':source['volumes']['data']['name']})
     # Only data-only resource preparation is outside the negative probe. Its
-    # real native create/start and all effects still share the same eight seconds.
+    # real native create/start and all effects still share the same twelve seconds.
     shared_dns_pid=dns_pid()
     if shared_dns_pid<=0:raise ValueError('task isolation proof lacks its shared control helper')
     dns_executable=Path('/proc')/str(shared_dns_pid)/'exe'
@@ -197,7 +197,7 @@ time.sleep(600)
         raise ValueError('unrelated task isolation helper is outside the shared control budget')
     entered=ROOT/(operation+'-entered');late=ROOT/(operation+'-late')
     helper_record=ROOT/(operation+'-helper.json');helper_cid=ROOT/(operation+'-helper.cid')
-    body=runtime.request('secretbox','backup',release,timeout_seconds=8,nonce=nonce)
+    body=runtime.request('secretbox','backup',release,timeout_seconds=12,nonce=nonce)
     child=subprocess.Popen([BINARY,'submit'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
     child.stdin.write(registry.canonical(body));child.stdin.close();began=time.monotonic()
     unit='komizo-backup-'+operation+'.service'
@@ -272,12 +272,12 @@ time.sleep(600)
         dns_unchanged=dns_unchanged and hashlib.sha256(dns_executable.read_bytes()).hexdigest()==dns_sha256
         dns_unchanged=dns_unchanged and Path('/proc',str(shared_dns_pid),'cgroup').read_text().strip()==dns_group
         if not dns_unchanged:raise ValueError('task expiry killed or replaced an unrelated shared control helper')
-        write(ROOT/'task-deadline.json',{'timeout_seconds':8,'elapsed_seconds':elapsed,
+        write(ROOT/'task-deadline.json',{'timeout_seconds':12,'elapsed_seconds':elapsed,
             'controller_absent_at_expiry':True,'exact_task_runner_killed':runners[0],
             'helper_and_conmon_live_before_deadline_ns':live_before_expiry,'original_deadline_ns':intent['deadline_monotonic_ns'],'task_cgroup_quiescent':quiescent(),'late_write_present':late.exists(),
             'native_helper':helper,'helper_live_after_deadline':helper_live,'conmon_live_after_deadline':conmon_live,'helper_late_write':helper_late,
             'shared_control_helper':{'pid':shared_dns_pid,'executable_sha256':dns_sha256,'cgroup':dns_group[3:],'unchanged':dns_unchanged}})
-        if elapsed>13 or late.exists() or helper_live or conmon_live or helper_late:
+        if elapsed>17 or late.exists() or helper_live or conmon_live or helper_late:
             raise ValueError('protected task or native/new-session descendant exceeded its absolute operation lifetime')
         report['checks'].update({'protected_task_absolute_deadline':'passed',
             'protected_task_survives_controller_death':'passed','protected_task_descendant_deadline':'passed',
