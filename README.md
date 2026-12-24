@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: a348f8078ebf3c3eefd609ac6f33829e9b1cc43dbb02676e2dc004b95b398cae -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 1c50d32ab40852eca90e38b2b2db344d05fc621b1aa6dac43e2fd4e1623713b7 -->
 
 # komizo
 
@@ -549,6 +549,31 @@ Secret values live in private immutable versions. Owner `secret-set` requests co
 Owner `recover` requests select an exact uncertain operation. Recovery verifies protected creation/removal intents, actual native IDs, complete retained mount bindings, unit hashes and task quiescence. It repairs only proven metadata and finishes only accepted cleanup; it never starts an application or replays a migration. Capture helper cleanup uses the exact original protected bundle and removes only its recorded helper containers and owned plaintext staging.
 
 Previews use the same full workload graph, private database, volumes, resource admission and lifecycle as production. They receive isolated secret grants and a bounded lifetime. Expiry or explicit removal deletes only their owned resources, including retained one-shot job containers. The removal receipt preserves job outcomes and uncertainty. Start cannot restore a removed preview; a newly admitted deployment creates a fresh graph. Deliberately stopped instances retain their data and remain stopped when a release is staged. The initial preview policy supports disposable data; a host may refuse a complete preview allocation when capacity is insufficient. Public preview routes also require a root-owned `/etc/komizo/preview-tls.json` allocation for their registered domain. Its `komizo.preview-tls` version-1 document contains `domains` entries with `registered_domain` and `max_new_names_per_seven_days` (1–40). All applications share this host allowance. Actual route names are reserved before preparation; failed attempts remain charged and expiry does not refund them. This bounds hostname growth and preserves distinct browser origins. The owner must allocate this host share from global issuer headroom, including other hosts and production; admission does not guarantee certificate issuance. Preserve Caddy certificate storage across upgrades and recovery.
+
+### Change a policy between deployments
+
+The policy file can change at any time, also through `secret-set`. A change applies fully with the next deployment. Until then, the installed release keeps its limits and its copies of the secrets.
+
+Komizo continues to check the health of the services and starts a stopped service again, but only while the changed policy still admits the installed release. This is the same check as before a `start`. If the policy does not admit the release, running services continue to run, and a service that stops stays down. For example, if you remove the grant of a secret that the release uses, no service of the application starts again.
+
+`komizo status` shows this for each instance in `maintenance`:
+
+| Field | Meaning |
+| --- | --- |
+| `active` | `true`: Komizo checks the services of the instance and starts a stopped one again. `false`: it does neither, so a service that stops stays down. |
+| `summary` | The same in words. |
+| `policy_changed` | The policy is not the one of the last deployment, `start` or `restart`. `null` means that Komizo cannot compare them. |
+| `blocked` | Everything that prevents the maintenance, each with a `code` and a `reason`. |
+
+| `code` | What to do |
+| --- | --- |
+| `policy_refuses` | Repair the policy, or deploy a release that it admits. |
+| `needs_reconciliation` | Recover the operation in `operation_id`. Until then, a service that stops stays down. |
+| `operation_running` | Wait for the end of the operation in `operation_id`. |
+| `stopped` | Nothing. The instance is stopped or removed. |
+| `not_ready` | Look at the operations of the instance. A preview can also be at its end time. |
+
+An unfinished backup does not stop the maintenance. A backup changes nothing in the installed release, so Komizo continues to check the services when the operation waits for its owner. It needs two proofs: the installed record is the one from before the backup, and no process of the backup program runs any more. The instance still refuses new requests until an owner recovers the backup. `unresolved_operations` in `status` names it. Each other operation with the end `needs_reconciliation` stops the maintenance.
 
 ### When a deployment fails
 

@@ -107,11 +107,7 @@ fn export_complete(store: &Store, operation_id: &str, own: &str) -> Result<bool>
 }
 
 fn admits(policy: &Policy, document: &ReleaseDocument, installed: &Installed) -> bool {
-    policy
-        .admit(&document.release, &installed.instance)
-        .and_then(|()| proxy::check_routes(&document.release))
-        .and_then(|()| udp::authorize(policy, &document.release, installed, None))
-        .is_ok()
+    present_policy::admits(policy, document, installed).is_ok()
 }
 
 fn saved_prepared(store: &Store, operation_id: &str) -> PathBuf {

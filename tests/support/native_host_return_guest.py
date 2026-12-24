@@ -539,6 +539,18 @@ CASES = {
         lambda n: plain(n, app=LAST, command='exit 7'), reason='job_failed'),
     'pg-disk-full': case('18', DATABASE, 'the disk is full while the job runs', 'interrupted',
         lambda n: database(n, after='sleep 12'), watch='disk'),
+    # The owner changes the policy between two deployments. FRESH can still be deployed at this point.
+    'changed-policy': case('23', DATABASE, 'another backup time, a new secret and other limits; each time a service is killed',
+        'maintained', None, act=lambda: maintained()),
+    'changed-policy-refuses': case('23', FRESH, 'the policy no longer allows the host name; the service is killed',
+        'refused, then maintained', None, act=lambda: refuses()),
+    'changed-policy-secret-grant': case('23', DATABASE, 'the owner removes the secret grant; the member service is killed',
+        'refused, then maintained', None, act=lambda: secret_grant_refused()),
+    'changed-policy-return': case('23', FRESH, 'the policy gets other limits, a deployment returns, the service is killed',
+        'returned, then maintained', None, act=lambda: returned_then_maintained()),
+    # The backup changed nothing, so only its owner's requests wait.
+    'unfinished-backup': case('24', DATABASE, 'a backup waits for its owner; services are killed, and one is paused',
+        'maintained, then recovered', None, act=lambda: unfinished_backup()),
 }
 
 
@@ -655,9 +667,260 @@ def registry_down():
     fixture_tasks.stop(report()['registry'])
 
 
+# ----- the policy changes between two deployments -----
+
+def policy_path(app):
+    return Path('/etc/komizo/apps/' + app + '.json')
+
+
+def change_policy(app, change):
+    value = json.loads(policy_path(app).read_bytes())
+    change(value)
+    write(policy_path(app), value)
+
+
+def stated(app):
+    """What `status` says about one application."""
+    value = json.loads(run([BINARY, 'status'], timeout=60).stdout)
+    return next(item for item in value['instances'] if item['application'] == app and item['instance'] == 'production')
+
+
+def expect_policy(app, *, changed, reason=None):
+    seen = stated(app)['maintenance']
+    refusals = [item['reason'] for item in seen['blocked'] if item['code'] == 'policy_refuses']
+    if (seen['policy_changed'] is not changed or seen['active'] is not (reason is None) or len(seen['blocked']) != len(refusals)
+            or bool(refusals) is (reason is None) or (reason or '') not in ''.join(refusals)):
+        raise ValueError('status says about the maintenance: ' + json.dumps(seen))
+    return ''.join(refusals)
+
+
+def service(app, name='api'):
+    record = installed(app)['resources']['containers'][name]
+    return json.loads(podman('container', 'inspect', record['id']).stdout)[0]
+
+
+def memory_limit(app):
+    """The limit that the kernel has for the whole instance."""
+    group = Path('/proc', str(service(app)['State']['Pid']), 'cgroup').read_text().strip().split('::')[1]
+    parts = group.strip('/').split('/')
+    if parts[:2] != ['komizo', 'production']:
+        raise ValueError('the service is outside its instance group: ' + group)
+    return int(Path('/sys/fs/cgroup', *parts[:3], 'memory.max').read_text())
+
+
+def kill_service(app, name='api'):
+    value = service(app, name)
+    os.kill(value['State']['Pid'], 9)
+    return value
+
+
+def comes_back(app, killed_service, seconds=60, *, name='api'):
+    """The same container runs again, with the limits that it had, and serves the same release."""
+    began, record = time.monotonic(), installed(app)
+    while time.monotonic() - began < seconds:
+        now = service(app, name)
+        if now['State']['Running'] and now['State']['Pid'] not in {0, killed_service['State']['Pid']}:
+            if now['Id'] != killed_service['Id'] or now['State']['StartedAt'] == killed_service['State']['StartedAt']:
+                raise ValueError('another container runs')
+            answers(app, record['release_digest'], seconds=60)
+            return round(time.monotonic() - began, 1)
+        time.sleep(.5)
+    raise ValueError('the service did not come back: ' + json.dumps(stated(app)['services'][name]))
+
+
+class KeptPolicy:
+    """The policy of an application as it was, also after a failure."""
+    def __init__(self, app):
+        self.app, self.body = app, policy_path(app).read_bytes()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        write(policy_path(self.app), self.body)
+
+
+def maintained():
+    app, facts = DATABASE, {}
+    record, limit = installed(app), memory_limit(app)
+    def secret(value):
+        grant = value['secrets']['member-login']
+        result = action(app, 'secret-set', secret_updates=[{'reference': 'member-login', 'expected_generation': grant['generation'],
+            'format': 'environment-file', 'value': Path(grant['path']).read_text()}])
+        if not result.get('ok'):
+            raise ValueError('secret-set failed: ' + json.dumps(result))
+        value.clear()
+        value.update(json.loads(policy_path(app).read_bytes()))
+    raised = runtime.limits(288, 600, 200)
+    with KeptPolicy(app):
+        expect_policy(app, changed=False)
+        for name, change in {'backup time': lambda value: value['backup'].update(timeout_seconds=90), 'secret': secret,
+                'limits': lambda value: value.update(limits=raised)}.items():
+            change_policy(app, change)
+            expect_policy(app, changed=True)
+            facts['seconds after a change of the ' + name] = comes_back(app, kill_service(app))
+            if installed(app) != record:
+                raise ValueError('maintenance changed the installed record')
+            if memory_limit(app) != limit:
+                raise ValueError('maintenance applied other limits')
+        seen = stated(app)
+        if seen['secret_generations']['member-login'] == seen['available_secret_generations']['member-login']:
+            raise ValueError('the new secret arrived without a deployment')
+        # The next deployment brings the new policy.
+        base(app)
+        expect_policy(app, changed=False)
+        if memory_limit(app) != raised['memory_bytes']:
+            raise ValueError('the deployment did not apply the new limits')
+        facts['after the next deployment'] = 'the new limits are in the kernel'
+    return facts
+
+
+def stays_down(app, name, reason):
+    expect_policy(app, changed=True, reason=reason)
+    dead = kill_service(app, name)
+    time.sleep(20)
+    seen = stated(app)['services'][name]
+    maintenance = seen['maintenance']
+    if service(app, name)['State']['Running']:
+        raise ValueError('a service came back that the policy refuses')
+    if maintenance['outcome'] != 'error' or maintenance['stage'] != 'policy' or reason not in maintenance['error']:
+        raise ValueError('maintenance does not name the policy: ' + json.dumps(seen))
+    return dead, maintenance['error']
+
+
+def refuses():
+    app = FRESH
+    if installed(app) is None:
+        base(app)
+    facts = {}
+    with KeptPolicy(app) as kept:
+        change_policy(app, lambda value: value.update(hostnames=['other.localhost'],
+            readiness=[{'url': 'https://other.localhost/', 'status': 200}]))
+        dead, facts['maintenance'] = stays_down(app, 'api', 'route is outside admitted hostnames')
+        # A policy that cannot be read hides no other application.
+        write(policy_path(app), b'{')
+        facts['unusable policy'] = expect_policy(app, changed=None, reason='the policy file cannot be used')
+        expect_policy(DATABASE, changed=False)
+        if service(app)['State']['Running']:
+            raise ValueError('a service came back without a policy')
+        write(policy_path(app), kept.body)
+        expect_policy(app, changed=False)
+        facts['seconds after the repair of the policy'] = comes_back(app, dead)
+    return facts
+
+
+def secret_grant_refused():
+    app = DATABASE
+    with KeptPolicy(app):
+        change_policy(app, lambda value: value['secrets'].pop('member-login'))
+        dead, refusal = stays_down(app, 'member', 'unknown secret reference')
+    expect_policy(app, changed=False)
+    return {'maintenance': refusal, 'seconds after restoring the grant': comes_back(app, dead, name='member')}
+
+
+def returned_then_maintained():
+    app = FRESH
+    if installed(app) is None:
+        base(app)
+    record = installed(app)
+    with KeptPolicy(app):
+        raised = runtime.limits(112, 250, 96)
+        change_policy(app, lambda value: value.update(limits=raised))
+        result = deploy(unhealthy(plain(label('changed-policy-return'), app=app)))
+        state = (journal(result.get('operation_id', '-'), 'return.json') or {}).get('state')
+        if result.get('phase') != 'failed' or state != 'returned' or installed(app)['operation_id'] != record['operation_id']:
+            raise ValueError('the deployment did not return: ' + json.dumps([result, state]))
+        expect_policy(app, changed=True)
+        limit = memory_limit(app)
+        seconds = comes_back(app, kill_service(app))
+        if memory_limit(app) != limit:
+            raise ValueError('maintenance applied other limits')
+        return {'seconds after the return': seconds, 'memory limit after the return': limit}
+
+
+def unfinished_backup():
+    app, facts = DATABASE, {}
+    record, before = installed(app), rows()
+    # A file that nobody expects: Core cannot prove that the backup left nothing behind.
+    program = (b'#!/usr/bin/python3\nimport json, pathlib, sys\n'
+        b'request = json.load(sys.stdin)\n'
+        b"(pathlib.Path(request['output_directory']) / 'foreign').write_text('x')\nsys.exit(3)\n")
+    path = ROOT / 'capture-foreign.py'
+    write(path, program, 0o700)
+    with KeptPolicy(app):
+        change_policy(app, lambda value: value['backup'].update(program=str(path), sha256=registry.digest(program)))
+        result = action(app, 'backup')
+    if result.get('phase') != 'needs_reconciliation':
+        raise ValueError('the backup does not wait for its owner: ' + json.dumps(result))
+    operation = result['operation_id']
+    def expect(active):
+        seen = stated(app)
+        value = seen['maintenance']
+        if (value['active'] is not active or [item['operation_id'] for item in seen['unresolved_operations']] != [operation]
+                or [item.get('operation_id') for item in value['blocked']] != ([] if active else [operation])):
+            raise ValueError('status says about the maintenance: ' + json.dumps([value, seen['unresolved_operations']]))
+        return value
+    expect(True)
+    # `member` needs a completed job, so its start has one more guard.
+    for name in ['api', 'member']:
+        facts['seconds until ' + name + ' is back'] = comes_back(app, kill_service(app, name), name=name)
+    # A backup program that was killed can leave the database frozen.
+    frozen = service(app, 'postgres')
+    podman('pause', frozen['Id'])
+    facts['seconds until the paused database is back'] = comes_back(app, frozen, seconds=120, name='postgres')
+    runtime.until(lambda: rows() == before, seconds=60)
+    for kind in ['backup', 'reconcile']:
+        group = Path('/sys/fs/cgroup/komizo/control') / f'komizo-{kind}-{operation}.service'
+        group.mkdir()
+        program = subprocess.Popen(['sleep', '600'])
+        try:
+            (group / 'cgroup.procs').write_text(str(program.pid))
+            facts[f'{kind} task group is populated'] = expect(False)
+            dead = kill_service(app)
+            time.sleep(20)
+            if service(app)['State']['Running']:
+                raise ValueError(f'a service came back while the {kind} task group was populated')
+        finally:
+            program.kill()
+            program.wait()
+            runtime.until(lambda: 'populated 0' in (group / 'cgroup.events').read_text(), seconds=10)
+            group.rmdir()
+        facts[f'seconds after the {kind} task group is empty'] = comes_back(app, dead)
+        expect(True)
+    if installed(app) != record:
+        raise ValueError('maintenance changed the installed record')
+    refused = deploy(database(label('good')))
+    if refused.get('kind') != 'komizo.error':
+        raise ValueError('an unfinished backup admitted a deployment: ' + json.dumps(refused))
+    recovered = action(app, 'recover', operation=operation)
+    seen = stated(app)
+    if not recovered.get('ok') or seen['unresolved_operations'] or not seen['maintenance']['active']:
+        raise ValueError('recover failed: ' + json.dumps([recovered, seen['maintenance']]))
+    backup()
+    return facts
+
+
+def act(name, selected):
+    began = time.monotonic()
+    value = {'row': selected['row'], 'application': selected['app'], 'instance': selected['instance'], 'how': selected['how'],
+        'expected': selected['end'], 'problems': [], 'result': {'phase': 'failed'}}
+    try:
+        value['facts'] = selected['act']()
+        value['result'] = {'phase': 'passed'}
+    except (ValueError, KeyError, OSError) as error:
+        value['problems'] = [str(error)]
+        raise
+    finally:
+        value['seconds'] = round(time.monotonic() - began, 1)
+        update(lambda current: current['cases'].__setitem__(name, value))
+    note(name + ': ' + json.dumps(value['facts']))
+
+
 def execute(name):
     """Cause one failure. The driver asks for the public pages meanwhile."""
     selected = CASES[name]
+    if selected['act']:
+        return act(name, selected)
     app, instance = selected['app'], selected['instance']
     text = label(name)
     document = selected['build'](text)
@@ -781,6 +1044,10 @@ def after(name):
     selected = CASES[name]
     app, end = selected['app'], selected['end']
     value = report()['cases'][name]
+    if selected['act']:
+        base(app)
+        update(lambda current: current['cases'][name].__setitem__('next', 'a correct deployment passed'))
+        return
     facts = {}
     if selected['instance'] != 'production':
         if end == RETURNED:

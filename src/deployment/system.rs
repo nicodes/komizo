@@ -811,40 +811,77 @@ pub fn instance_allocation(
     system.prepare_group(&group, limits, controls)
 }
 
-/// Restore an admitted allocation after boot without entering or modifying the
+/// The limits that an instance has. A deployment, a start or a restart records
+/// them, and they stay until the next one, also if the policy changes.
+#[derive(Clone, Debug)]
+pub struct InstanceAllocation {
+    pub limits: Limits,
+    pub controls: ResourceControls,
+    /// The hash of the protected record.
+    pub sha256: String,
+    path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllocationRecord {
+    kind: String,
+    version: u32,
+    group: String,
+    limits: Limits,
+    controls: ResourceControls,
+}
+
+pub fn recorded_allocation(application: &str, instance: &str) -> Result<InstanceAllocation> {
+    let path = units::config_path(&format!(
+        "cgroup-{}",
+        units::namespace(application, instance)?
+    ))?;
+    allocation_at(path, &cgroups::instance_group(application, instance)?)
+}
+
+fn allocation_at(path: PathBuf, group: &Group) -> Result<InstanceAllocation> {
+    let body = store::read_protected(&path, 1 << 20)?;
+    let value = crate::strict::value(&body, 1 << 20)?;
+    let record: AllocationRecord = serde_json::from_value(value.clone())?;
+    ensure!(
+        record.kind == "komizo.cgroup-allocation"
+            && record.version == 1
+            && record.group == group.relative()
+            && canonical(&value)? == body,
+        "recorded allocation belongs to another resource group"
+    );
+    record.limits.validate()?;
+    record.controls.validate(&record.limits)?;
+    Ok(InstanceAllocation {
+        limits: record.limits,
+        controls: record.controls,
+        sha256: document_digest(&body),
+        path,
+    })
+}
+
+/// Restore the recorded allocation after boot without entering or modifying the
 /// shared configuration ledger from a background actor.
 pub fn restore_instance_allocation(
     store: &Store,
     system: &System,
-    policy: &Policy,
+    application: &str,
     instance: &str,
+    allocation: &InstanceAllocation,
 ) -> Result<()> {
-    let (limits, controls) = if instance == "production" {
-        (&policy.limits, &policy.controls)
-    } else {
-        let preview = policy
-            .previews
-            .as_ref()
-            .ok_or_else(|| anyhow!("preview allocation missing"))?;
-        (&preview.limits, &preview.controls)
-    };
-    let group = cgroups::instance_group(&policy.application, instance)?;
-    let path = units::config_path(&format!(
-        "cgroup-{}",
-        units::namespace(&policy.application, instance)?
-    ))?;
-    let body = canonical(
-        &serde_json::json!({"kind":"komizo.cgroup-allocation", "version":1,
-        "group":group.relative(), "limits":limits, "controls":controls}),
-    )?;
     verify_unit(
         store,
-        &path,
-        &policy.application,
+        &allocation.path,
+        application,
         instance,
-        &document_digest(&body),
+        &allocation.sha256,
     )?;
-    system.prepare_group(&group, limits, controls)
+    system.prepare_group(
+        &cgroups::instance_group(application, instance)?,
+        &allocation.limits,
+        &allocation.controls,
+    )
 }
 
 pub fn caddy_validate(config: &Path, deadline: Instant) -> Result<()> {
@@ -985,5 +1022,76 @@ mod metadata_lease_tests {
         )
         .unwrap();
         assert!(metadata_lease(&store, metadata_deadline()).is_err());
+    }
+
+    #[test]
+    fn a_recorded_allocation_is_used_only_with_its_own_group_bytes_and_owner() {
+        let directory = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+        let store = Store::new(directory.path().join("state")).unwrap();
+        let path = store.root.join("cgroup-example.json");
+        let group = cgroups::instance_group("example", "production").unwrap();
+        let record = serde_json::json!({"kind":"komizo.cgroup-allocation","version":1,"group":group.relative(),
+            "limits":{"memory_bytes":4194304,"memory_swap_bytes":4194304,"milli_cpus":100,"pids":32},
+            "controls":ResourceControls::default()});
+        let write = |value: &serde_json::Value| {
+            store::atomic(&path, &canonical(value).unwrap(), 0o600).unwrap();
+        };
+        write(&record);
+        let allocation = allocation_at(path.clone(), &group).unwrap();
+        assert_eq!(allocation.limits.memory_bytes, 4194304);
+        store::atomic(
+            &store.root.join("units.json"),
+            &serde_json::to_vec(&BTreeMap::from([(
+                path.to_str().unwrap(),
+                UnitRecord {
+                    application: "example".into(),
+                    instance: "production".into(),
+                    sha256: allocation.sha256.clone(),
+                },
+            )]))
+            .unwrap(),
+            0o600,
+        )
+        .unwrap();
+        // The deadline has passed, so a verified record gets no further.
+        let restore = |application: &str, instance: &str, allocation: &InstanceAllocation| {
+            let system = System {
+                deadline: Instant::now(),
+            };
+            let error =
+                restore_instance_allocation(&store, &system, application, instance, allocation)
+                    .unwrap_err();
+            format!("{error:#}")
+        };
+        assert_eq!(
+            restore("example", "production", &allocation),
+            "resource preparation deadline expired"
+        );
+        let refused = "unit differs from its recorded accepted identity";
+        assert_eq!(restore("example", "pr-1", &allocation), refused);
+        assert_eq!(restore("other", "production", &allocation), refused);
+        // Other limits need a new entry in the ledger.
+        let mut raised = record.clone();
+        raised["limits"]["memory_bytes"] = serde_json::json!(8388608);
+        raised["limits"]["memory_swap_bytes"] = serde_json::json!(8388608);
+        write(&raised);
+        let forged = allocation_at(path.clone(), &group).unwrap();
+        assert_ne!(forged.sha256, allocation.sha256);
+        assert_eq!(restore("example", "production", &forged), refused);
+        for (key, value) in [
+            ("group", serde_json::json!("/komizo/production/other")),
+            ("kind", serde_json::json!("komizo.other")),
+            ("version", serde_json::json!(2)),
+            ("unexpected", serde_json::json!(true)),
+            (
+                "limits",
+                serde_json::json!({"memory_bytes":0,"memory_swap_bytes":0,"milli_cpus":0,"pids":0}),
+            ),
+        ] {
+            let mut wrong = record.clone();
+            wrong[key] = value;
+            write(&wrong);
+            assert!(allocation_at(path.clone(), &group).is_err(), "{key}");
+        }
     }
 }

@@ -193,14 +193,16 @@ fn guard_with(application: &str, instance: &str, service: &str, dependencies: bo
         .ok_or_else(|| anyhow!("service is not installed"))?;
     if container.needs.values().any(|c| *c == Condition::Completed) {
         ensure!(
-            !store
-                .unresolved(application, instance)?
-                .iter()
-                .any(|op| (op.reconciliation_required
-                    || op.operation_id != installed.operation_id)
-                    // The failed deployment itself starts this release again.
-                    && !super::return_record::returning(&store, op, &installed)
-                        .unwrap_or(false)),
+            !store.unresolved(application, instance)?.iter().any(|op| {
+                let blocks = if op.reconciliation_required {
+                    super::unfinished::effect(&store, op, &installed)
+                        != super::unfinished::Effect::None
+                } else {
+                    op.operation_id != installed.operation_id
+                };
+                // The failed deployment or its internal recovery can start this release again.
+                blocks && !super::return_record::returning(&store, op, &installed).unwrap_or(false)
+            }),
             "service restart is fenced by an unresolved data operation"
         );
     }
