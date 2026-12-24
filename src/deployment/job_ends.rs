@@ -109,10 +109,19 @@ fn receipts(
             && installed.application == document.release.application,
         "job ends do not select the staged release"
     );
-    let directory = store.root.join("jobs").join(super::super::units::namespace(
-        &installed.application,
-        &installed.instance,
-    )?);
+    // A receipt of an earlier operation is a job that did not run again.
+    Ok(all(store, &installed.application, &installed.instance)?
+        .into_iter()
+        .filter(|receipt| receipt.operation_id == installed.operation_id)
+        .collect())
+}
+
+/// Every receipt of this instance.
+pub(super) fn all(store: &Store, application: &str, instance: &str) -> Result<Vec<Receipt>> {
+    let directory = store
+        .root
+        .join("jobs")
+        .join(super::super::units::namespace(application, instance)?);
     if !directory.try_exists()? {
         return Ok(Vec::new());
     }
@@ -129,17 +138,10 @@ fn receipts(
             .and_then(|name| name.strip_suffix(".json"))
             .filter(|id| hex(id, 64))
             .ok_or_else(|| anyhow!("unexpected job receipt member"))?;
-        let receipt = read(
-            store,
-            &installed.application,
-            &installed.instance,
-            &format!("sha256:{id}"),
-        )?
-        .ok_or_else(|| anyhow!("job receipt disappeared while it was read"))?;
-        // A receipt of an earlier operation is a job that did not run again.
-        if receipt.operation_id == installed.operation_id {
-            receipts.push(receipt);
-        }
+        receipts.push(
+            read(store, application, instance, &format!("sha256:{id}"))?
+                .ok_or_else(|| anyhow!("job receipt disappeared while it was read"))?,
+        );
     }
     Ok(receipts)
 }

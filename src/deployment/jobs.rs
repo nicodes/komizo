@@ -1022,6 +1022,11 @@ fn cleanup_removed_with(
     Ok(())
 }
 
+/// Every receipt of this instance, whatever operation wrote it.
+pub fn receipts(store: &Store, application: &str, instance: &str) -> Result<Vec<Receipt>> {
+    ends::all(store, application, instance)
+}
+
 /// Terminal job receipts of one instance whose release `kept` does not name.
 /// The receipts themselves are never deleted; only their containers are.
 pub fn finished_outside(

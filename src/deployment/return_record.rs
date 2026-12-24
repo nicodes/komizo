@@ -232,7 +232,7 @@ pub fn returning(store: &Store, operation: &Operation, installed: &Installed) ->
         }))
 }
 
-fn admission(store: &Store, operation_id: &str) -> Result<serde_json::Value> {
+pub(super) fn admission(store: &Store, operation_id: &str) -> Result<serde_json::Value> {
     let path = path(store, operation_id)?.with_file_name("admission.json");
     let value = crate::strict::value(
         &store::read_protected(&path, MAX_DOCUMENT_BYTES)?,
@@ -338,6 +338,26 @@ pub fn close(store: &Store, application: &str, instance: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+const OWNER_ENDED: &str = "held-ended.json";
+
+/// An owner stopped or removed the held instance. Also after a recovery, no
+/// deployment starts it again.
+pub fn end_held(store: &Store, operation: &Operation) -> Result<()> {
+    store::atomic(
+        &path(store, &operation.operation_id)?.with_file_name(OWNER_ENDED),
+        &serde_json::to_vec(&serde_json::json!({"kind":"komizo.held-ended",
+            "version":1,"operation_id":operation.operation_id}))?,
+        0o600,
+    )
+}
+
+/// Any file with this name counts, because the safe answer is "stopped".
+pub fn owner_ended(store: &Store, operation_id: &str) -> Result<bool> {
+    Ok(path(store, operation_id)?
+        .with_file_name(OWNER_ENDED)
+        .try_exists()?)
 }
 
 const INTERRUPTED: &str = "interrupted.json";
