@@ -35,6 +35,8 @@ CHECKS = [
     'interrupted_backup_foreign_file_blocks',
     'interrupted_backup_keeps_a_finished_export',
     'interrupted_backup_repaired_after_reboot',
+    'deployment_after_a_stopped_backup',
+    'deployment_after_a_stopped_backup_survives_reboot',
 ]
 
 
@@ -149,7 +151,8 @@ def main():
             checks = {name: report['checks'][name] for name in CHECKS}
             if set(checks.values()) != {'passed'}:
                 raise ValueError(checks)
-            evidence = {'source': {'revision': sources.revision, 'binary_sha256': binary_sha}, 'checks': checks}
+            evidence = {'source': {'revision': sources.revision, 'binary_sha256': binary_sha},
+                        'checks': checks, 'deployment_after_timeout': report['deployment_after_timeout']}
             result = json.dumps(evidence, indent=2) + '\n'
             print(result, end='')
     (args.output / 'backup-deadline-proof.json').write_text(result)
