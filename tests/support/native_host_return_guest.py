@@ -1439,7 +1439,18 @@ def reset(app):
 
 def cases(kind='failures'):
     print(json.dumps({name: {key: value[key] for key in ['row', 'app', 'end', 'stopped', 'instance']}
-        for name, value in CASES.items()}))
+         for name, value in CASES.items()}))
+
+
+def fixture_ready(app):
+    """Check the installed release and its HTTPS page before using another entry point."""
+    value = runtime.submit(runtime.request(app, 'inspect'))
+    current = value.get('installed')
+    if value.get('kind') != 'komizo.instance' or not current or not current['desired_running']:
+        raise ValueError('the ' + app + ' fixture is not running')
+    digest = current['release_digest']
+    answers(app, digest)
+    print(json.dumps({'release_digest': digest}))
 
 
 def evidence():
@@ -1453,4 +1464,4 @@ def evidence():
 if __name__ == '__main__':
     stage, arguments = sys.argv[1], sys.argv[2:]
     {'bootstrap': bootstrap, 'base': base, 'execute': execute, 'after': after, 'interrupted': interrupted,
-     'reset': reset, 'cases': cases, 'evidence': evidence}[stage](*arguments)
+     'reset': reset, 'cases': cases, 'fixture-ready': fixture_ready, 'evidence': evidence}[stage](*arguments)

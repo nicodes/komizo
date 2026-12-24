@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import threading
@@ -39,6 +40,30 @@ GUEST_FILES = {
 }
 HOSTS = {'staticbox': 'staticbox.localhost', 'plainbox': 'plainbox.localhost', 'pgbox': 'pgbox.localhost',
     'freshbox': 'freshbox.localhost', 'lastbox': 'lastbox.localhost', 'preview': 'pr-61.preview.localhost'}
+RETURNS, RESTARTS = 'returns.py', 'restarts.py'
+GROUP_PROGRAMS = {'failures': RETURNS, 'stop': RESTARTS, 'reset': RESTARTS}
+# Move these cases from the longest job without changing their guest stages.
+TRANSFERRED = {
+    'stop': ('plain-stop', 'plain-new-network', 'plain-crash', 'plain-job-created', 'plain-unhealthy', 'plain-proxy-once',
+        'plain-not-ready', 'plain-capacity-settle', 'plain-ready-record', 'plain-deadline'),
+    'reset': ('static-stop', 'static-not-ready'),
+}
+
+
+def partition_cases(catalogs):
+    """Keep each group's original order and append failures in source order."""
+    failures = catalogs['failures']
+    moved = [name for names in TRANSFERRED.values() for name in names]
+    originals = [name for cases in catalogs.values() for name in cases]
+    if len(originals) != len(set(originals)):
+        raise ValueError('the original Return case groups have duplicate names')
+    if len(moved) != len(set(moved)) or not set(moved) <= failures.keys():
+        raise ValueError('a transferred Return case is repeated or absent from the failures')
+    return {
+        'failures': ({name: case for name, case in failures.items() if name not in moved}, {}),
+        **{group: (catalogs[group], {name: case for name, case in failures.items() if name in TRANSFERRED[group]})
+            for group in ('stop', 'reset')},
+    }
 
 
 def log(message):
@@ -118,8 +143,8 @@ def main():
     parser.add_argument('--proxy-binary', type=Path, required=True)
     parser.add_argument('--proxy-receipt', type=Path, required=True)
     parser.add_argument('--only', default='', help='run only the cases whose names have one of these words, separated by commas')
-    parser.add_argument('--group', default='failures', choices=['failures', 'stop', 'reset'],
-        help='failures of a deployment, or a stop of the controller or of the whole guest during it')
+    parser.add_argument('--group', default='failures', choices=GROUP_PROGRAMS,
+        help='trial partition: deployment failures, controller stops, or guest resets')
     parser.add_argument('--output', type=Path, default=ROOT / '.artifacts/native-return')
     args = parser.parse_args()
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
@@ -131,7 +156,8 @@ def main():
     image_record = vm.fixture_image_download_record(baseline)
     source = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
     sources = module('native_host_recovery').Sources(ROOT, source=source, repository_id=os.environ.get('GITHUB_REPOSITORY_ID', ''))
-    away, failed = {}, []
+    away, failed, handoff = {}, [], {}
+    report = None
     with vm.OwnedDirectory(args.output) as disposable:
         directory = disposable.path
         owner, submit, host = (vm.key(directory, name) for name in ['owner', 'submission', 'host'])
@@ -159,44 +185,58 @@ def main():
         network = vm.user_network(ssh_port, {}) + ',hostfwd=tcp:127.0.0.1:' + str(https_port) + '-:443'
         guest = vm.Guest(directory, owner, host.with_suffix('.pub'), ssh_port)
 
-        program = 'cd /root/native-host && python3 -B ' + ('returns.py ' if args.group == 'failures' else 'restarts.py ')
+        def command(program, *words):
+            return 'cd /root/native-host && ' + shlex.join(['python3', '-B', program, *words])
 
-        def stage(*words, timeout=1500):
-            guest.command(program + ' '.join(words), timeout=timeout)
+        def stage(program, *words):
+            guest.command(command(program, *words), timeout=1500)
 
-        def read(*words):
-            return json.loads(guest.command(program + ' '.join(words), timeout=60, capture_output=True).stdout)
+        def read(program, *words):
+            return json.loads(guest.command(command(program, *words), timeout=60, capture_output=True).stdout)
 
-        def cut_off(name):
+        def cut_off(program, name):
             """The guest resets during this stage, so nobody closes the connection."""
             result = vm.run(['ssh', '-o', 'ServerAliveInterval=3', '-o', 'ServerAliveCountMax=4', *guest.arguments,
-                'root@127.0.0.1', program + 'execute ' + name], timeout=600, check=False)
+                'root@127.0.0.1', command(program, 'execute', name)], timeout=600, check=False)
             if result.returncode != 255:
                 raise ValueError('the guest did not reset: ' + str(result.returncode))
             guest.ready(process, time.monotonic() + 240)
 
-        def attempt(name, selected):
+        def attempt(program, name, selected):
             app = selected['app']
             if selected['stopped']:
-                stage('base', app, 'stopped')
+                stage(program, 'base', app, 'stopped')
             page = HOSTS['preview' if selected['instance'] != 'production' else app]
             with Poller(https_port, ca, page) as poller:
                 time.sleep(2)
                 try:
                     if selected.get('kill') == 'reset':
-                        cut_off(name)
+                        cut_off(program, name)
                     else:
-                        stage('execute', name)
+                        stage(program, 'execute', name)
                     if selected.get('kill'):
-                        stage('resumed', name)
+                        stage(program, 'resumed', name)
                     if selected.get('again'):
-                        stage('again', name)
+                        stage(program, 'again', name)
                 finally:
                     time.sleep(2)
                     away[name] = poller.away()
             if selected['end'] == 'interrupted':
-                stage('interrupted', name)
-            stage('after', name)
+                stage(program, 'interrupted', name)
+            stage(program, 'after', name)
+
+        def run_cases(program, cases):
+            for name, selected in cases.items():
+                log('Case ' + name + ' (row ' + selected['row'] + ')')
+                try:
+                    attempt(program, name, selected)
+                except (ValueError, OSError, subprocess.SubprocessError) as error:
+                    failed.append(name)
+                    log('FAILED ' + name + ': ' + type(error).__name__)
+                    try:
+                        stage(program, 'reset', selected['app'])
+                    except (ValueError, OSError, subprocess.SubprocessError):
+                        log('The application ' + selected['app'] + ' could not be reset')
 
         with (args.output / 'console.log').open('wb') as stream:
             driver = os.getpid()
@@ -239,28 +279,25 @@ def main():
                 for name, target in GUEST_FILES.items():
                     guest.copy(SUPPORT / name, '/root/native-host/' + target)
                 log('Installing Core and the applications')
-                stage('bootstrap')
+                stage(RETURNS, 'bootstrap')
                 ca = directory / 'proxy-root.crt'
                 guest.fetch('/var/lib/komizo-proxy/data/pki/authorities/local/root.crt', ca)
-                cases = read('cases', args.group)
+                catalogs = {group: read(program, 'cases', group) for group, program in GROUP_PROGRAMS.items()}
                 words = [word for word in args.only.split(',') if word]
-                for name, selected in cases.items():
-                    if words and not any(word in name for word in words):
-                        continue
-                    log('Case ' + name + ' (row ' + selected['row'] + ')')
-                    try:
-                        attempt(name, selected)
-                    except (ValueError, OSError, subprocess.SubprocessError) as error:
-                        failed.append(name)
-                        log('FAILED ' + name + ': ' + type(error).__name__)
-                        try:
-                            stage('reset', selected['app'])
-                        except (ValueError, OSError, subprocess.SubprocessError):
-                            log('The application ' + selected['app'] + ' could not be reset')
+                original, appended = (
+                    {name: case for name, case in cases.items() if not words or any(word in name for word in words)}
+                    for cases in partition_cases(catalogs)[args.group]
+                )
+                run_cases(GROUP_PROGRAMS[args.group], original)
+                for app in dict.fromkeys(case['app'] for case in appended.values()):
+                    log('Checking the ' + app + ' fixture before the appended failure cases')
+                    handoff[app] = read(RETURNS, 'fixture-ready', app)
+                run_cases(RETURNS, appended)
             finally:
                 try:
-                    report = read('evidence')
-                    (args.output / 'report.json').write_text(json.dumps({**report, 'away': away, 'failed': failed}, sort_keys=True, indent=1) + '\n')
+                    report = read(RETURNS, 'evidence')
+                    (args.output / 'report.json').write_text(json.dumps({**report, 'away': away, 'failed': failed,
+                        'handoff': handoff}, sort_keys=True, indent=1) + '\n')
                     text = table(report, away)
                     (args.output / 'table.md').write_text(text)
                     print(text, flush=True)
@@ -280,6 +317,9 @@ def main():
                         process.wait(timeout=5)
     if failed:
         raise SystemExit('return trial failed: ' + ', '.join(failed))
+    if report is None or report['cases'].keys() != original.keys() | appended.keys() or any(
+            not case.get('next') for case in report['cases'].values()):
+        raise SystemExit('the Return report does not prove a next operation for each selected case')
     log('return trial passed')
 
 
