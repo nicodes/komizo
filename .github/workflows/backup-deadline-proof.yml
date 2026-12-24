@@ -1,0 +1,70 @@
+name: Backup deadline proof
+on:
+  push:
+    branches: [proof/backup-deadline-alpine]
+
+permissions:
+  contents: read
+
+env:
+  MISE_LOCKED: 'true'
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the exact candidate
+        run: |
+          git checkout --detach HEAD^
+          test "$(git rev-parse HEAD)" = 721075a48b5fe5a1fdd0080ec6cc6d6adf9dc04b
+          echo "NATIVE_HOST_SOURCE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Build Core and fetch the pinned proxy
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          mise exec -- rustup target add x86_64-unknown-linux-musl
+          mise exec -- cargo build --locked --release -j 4 --bin komizo-box --target x86_64-unknown-linux-musl
+          mise exec -- python3 -I -B tests/support/native_proxy.py fetch --platform Linux/x86_64
+      - name: Prove backup timeout and restart on the disposable guest
+        run: |
+          mise exec -- python3 -I -B tests/support/native_host_vm.py \
+            --binary .artifacts/rust-target/x86_64-unknown-linux-musl/release/komizo-box \
+            --proxy-binary .artifacts/native-proxy/caddy_Linux_x86_64 \
+            --proxy-receipt .artifacts/native-proxy/caddy_Linux_x86_64.json
+          python3 -I - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path('.artifacts/native-host/report.json').read_text())
+          names = [
+              'stopped_backup_settles',
+              'stopped_backup_settles_with_a_full_disk',
+              'stopped_backup_cleanup_after_the_deadline',
+              'stopped_backup_foreign_file_blocks',
+              'stopped_backup_changed_record_blocks',
+              'stopped_dump_leaves_no_session',
+              'backup_after_a_stopped_dump',
+              'interrupted_backup_repaired_after_restart',
+              'interrupted_backup_foreign_file_blocks',
+              'interrupted_backup_keeps_a_finished_export',
+              'interrupted_backup_repaired_after_reboot',
+          ]
+          checks = {name: report['checks'][name] for name in names}
+          if set(checks.values()) != {'passed'}:
+              raise SystemExit(checks)
+          result = json.dumps({'source': report['source'], 'checks': checks}, indent=2)
+          print(result)
+          Path('.artifacts/backup-deadline-proof.json').write_text(result + '\n')
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: backup-deadline-proof
+          path: .artifacts/backup-deadline-proof.json
+          if-no-files-found: error
+          retention-days: 7
