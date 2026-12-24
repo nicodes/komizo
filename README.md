@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 61c1fd7551abf5da5408256b436c8406154c65e7caf1e543e64853362bb1f9af -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: a348f8078ebf3c3eefd609ac6f33829e9b1cc43dbb02676e2dc004b95b398cae -->
 
 # komizo
 
@@ -623,6 +623,8 @@ Some instances start from a different state:
 - In all other cases, Komizo makes the same decision as after a normal failure. A job that ran when the host stopped has an unknown end, so the instance is held.
 
 A return that failed is tried one more time after the next start of the controller. An owner command `stop`, `recover` or `remove` ends this. After it, Komizo starts nothing on that instance without a command.
+
+If you retry a failed packet deployment in GitHub, choose **Re-run all jobs**. The deployment needs a packet from the current attempt. If the packet jobs passed, **Re-run failed jobs** skips them. The deployment then ends with `Packet deployment refused` and tells you to run all jobs again.
 
 ## Contributor verification
 
