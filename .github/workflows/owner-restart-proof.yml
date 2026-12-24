@@ -1,0 +1,65 @@
+name: Owner restart guest proof
+on:
+  push:
+    branches: [proof/owner-restart-kernel-limits]
+
+permissions:
+  contents: read
+
+env:
+  MISE_LOCKED: 'true'
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the exact candidate
+        run: |
+          git checkout --detach 02ceb11ea974284a0362cbccde5e7208b0639619
+          test "$(git rev-parse 'HEAD^{tree}')" = 5f4bdb343002095d921221a00f01d97d46ebfa4c
+          git diff --quiet HEAD --
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Build the candidate with test fault points
+        run: |
+          sudo apt-get install -y --no-install-recommends musl-tools
+          mise exec -- rustup target add x86_64-unknown-linux-musl
+          mise exec -- cargo build --locked --release -j 4 --features fault-injection --bin komizo-box --bin komizo --target x86_64-unknown-linux-musl
+          mise exec -- python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
+      - name: Check restart allocation and Return in one Alpine guest
+        env:
+          TRIAL_GROUP: failures
+          TRIAL_ONLY: owner-restart,changed-policy-return
+        run: |
+          mise run trial:return
+          python3 -I -B - <<'PY'
+          import json
+          from pathlib import Path
+
+          output = Path('.artifacts/native-return')
+          report = json.loads((output / 'report.json').read_text())
+          cleanup = json.loads((output / 'cleanup.json').read_text())
+          expected = {'owner-restart-applies-limits', 'owner-restart-restores-limits', 'changed-policy-return'}
+          cases = report['cases']
+          if set(cases) != expected or report['failed']:
+              raise SystemExit('the guest did not pass all three focused cases')
+          if any(case['result']['phase'] != 'passed' or not case.get('next') for case in cases.values()):
+              raise SystemExit('a focused case did not have a successful next operation')
+          if not cleanup['owned_guest_removed'] or not cleanup['private_storage_removed']:
+              raise SystemExit('the guest or its storage was left behind')
+          PY
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: owner-restart-proof
+          path: |
+            .artifacts/native-return/*.json
+            .artifacts/native-return/*.log
+            .artifacts/native-return/*.md
+          if-no-files-found: warn
+          retention-days: 7
