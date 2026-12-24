@@ -133,7 +133,10 @@ pub fn resource(application: &str, instance: &str, service: &str) -> Result<Valu
                 .volumes
                 .get(logical)
                 .ok_or_else(|| anyhow!("declared volume binding missing"))?;
-            engine.owned_object("volume", record)?;
+            // `owned` has just proved the volumes that the service mounts.
+            if !container.volumes.iter().any(|mount| mount.name == *logical) {
+                engine.owned_object("volume", record)?;
+            }
             Ok((logical.clone(), serde_json::to_value(record)?))
         })
         .collect::<Result<serde_json::Map<_, _>>>()?;

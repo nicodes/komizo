@@ -466,6 +466,43 @@ class NativeCaptureGuards(unittest.TestCase):
                 self.assertFalse((root / 'images.json').exists())
 
 
+class InstalledResourceQuery(unittest.TestCase):
+    """The question of a backup bundle to the host about its own service."""
+    def query(self, *scripts, **environment):
+        path = ENGINE.parent.parent / 'scripts/backup/helpers/installed_resource.py'
+        spec = importlib.util.spec_from_file_location('installed_resource_query', path)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        module.validate = lambda value, *_: value
+        original, answers, self.seconds = subprocess.run, iter(scripts), []
+        def run(arguments, **options):
+            self.assertEqual(arguments[:2], ['/usr/local/bin/komizo-box', 'resource'])
+            self.seconds.append(options['timeout'])
+            return original(['/bin/sh', '-c', next(answers)], **options)
+        with (patch.object(module.subprocess, 'run', run), patch.dict(module.os.environ, environment),
+                patch.object(module.time, 'sleep', lambda _: None)):
+            try:return module.query('demo', 'postgres')
+            except ValueError as error:return str(error)
+
+    def test_a_refusal_keeps_its_exit_code_and_its_reason(self):
+        refused = 'printf "komizo-box: native engine process failed\\n\\033[1m or exceeded its deadline\\n" >&2; exit 1'
+        self.assertEqual(self.query('exit 3', refused),
+            'protected installed resource query refused with exit code 1: '
+            'komizo-box: native engine process failed [1m or exceeded its deadline'
+            '; first try: protected installed resource query refused with exit code 3')
+        self.assertEqual(self.seconds, [30, 30])
+        self.assertLess(len(self.query(*['head -c 100000 /dev/zero | tr "\\0" x >&2; exit 1'] * 2)), 1400)
+
+    def test_a_query_gets_a_second_try_only_within_the_operation(self):
+        self.assertEqual(self.query('exit 1', 'echo "{}"'), {})
+        self.assertEqual(self.query('echo no-document', 'echo "{}"'), {})
+        end = lambda seconds: str(int(time.time()) + seconds)
+        self.assertEqual(self.query('exit 1', KOMIZO_DEADLINE_UNIX=end(20)),
+            'protected installed resource query refused with exit code 1')
+        self.assertLessEqual(self.seconds[0], 20)
+        self.assertEqual(self.query('exec sleep 30', KOMIZO_DEADLINE_UNIX=end(-5)),
+            'protected installed resource query had no answer after 1 seconds')
+
+
 class NativeRecoverySourceGuards(unittest.TestCase):
     def test_source_is_data_until_its_exact_clean_repository_and_bytes_are_admitted(self):
         spec = importlib.util.spec_from_file_location('native_host_recovery', ENGINE.parent / 'support/native_host_recovery.py')

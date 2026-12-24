@@ -390,6 +390,7 @@ impl Coordinator {
                                 &job.request.application,
                                 &job.request.instance,
                             );
+                            let _beside = super::native::beside_operation();
                             backend.execute(&worker_store, &policy, &job, &mut operation)?;
                             ensure!(
                                 operation.terminal() && operation.ok,
