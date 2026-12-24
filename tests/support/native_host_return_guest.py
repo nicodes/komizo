@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -532,6 +533,9 @@ CASES = {
         'refused, then maintained', None, act=lambda: refuses()),
     'changed-policy-return': case('23', FRESH, 'the policy gets other limits, a deployment returns, the service is killed',
         'returned, then maintained', None, act=lambda: returned_then_maintained()),
+    # The backup changed nothing, so only its owner's requests wait.
+    'unfinished-backup': case('24', DATABASE, 'a backup waits for its owner; services are killed, and one is paused',
+        'maintained, then recovered', None, act=lambda: unfinished_backup()),
 }
 
 
@@ -675,8 +679,8 @@ def expect_policy(app, *, changed, reason=None):
     return ''.join(refusals)
 
 
-def service(app):
-    record = installed(app)['resources']['containers']['api']
+def service(app, name='api'):
+    record = installed(app)['resources']['containers'][name]
     return json.loads(podman('container', 'inspect', record['id']).stdout)[0]
 
 
@@ -689,24 +693,24 @@ def memory_limit(app):
     return int(Path('/sys/fs/cgroup', *parts[:3], 'memory.max').read_text())
 
 
-def kill_service(app):
-    value = service(app)
+def kill_service(app, name='api'):
+    value = service(app, name)
     os.kill(value['State']['Pid'], 9)
     return value
 
 
-def comes_back(app, killed_service, seconds=60):
+def comes_back(app, killed_service, name='api', seconds=60):
     """The same container runs again, with the limits that it had, and serves the same release."""
     began, record = time.monotonic(), installed(app)
     while time.monotonic() - began < seconds:
-        now = service(app)
+        now = service(app, name)
         if now['State']['Running'] and now['State']['Pid'] not in {0, killed_service['State']['Pid']}:
             if now['Id'] != killed_service['Id'] or now['State']['StartedAt'] == killed_service['State']['StartedAt']:
                 raise ValueError('another container runs')
             answers(app, record['release_digest'], seconds=60)
             return round(time.monotonic() - began, 1)
         time.sleep(.5)
-    raise ValueError('the service did not come back: ' + json.dumps(stated(app)['services']['api']))
+    raise ValueError('the service did not come back: ' + json.dumps(stated(app)['services'][name]))
 
 
 class KeptPolicy:
@@ -805,6 +809,68 @@ def returned_then_maintained():
         if memory_limit(app) != limit:
             raise ValueError('maintenance applied other limits')
         return {'seconds after the return': seconds, 'memory limit after the return': limit}
+
+
+def unfinished_backup():
+    app, facts = DATABASE, {}
+    record, before = installed(app), rows()
+    # A file that nobody expects: Core cannot prove that the backup left nothing behind.
+    program = (b'#!/usr/bin/python3\nimport json, pathlib, sys\n'
+        b'request = json.load(sys.stdin)\n'
+        b"(pathlib.Path(request['output_directory']) / 'foreign').write_text('x')\nsys.exit(3)\n")
+    path = ROOT / 'capture-foreign.py'
+    write(path, program, 0o700)
+    with KeptPolicy(app):
+        change_policy(app, lambda value: value['backup'].update(program=str(path), sha256=registry.digest(program)))
+        result = action(app, 'backup')
+    if result.get('phase') != 'needs_reconciliation':
+        raise ValueError('the backup does not wait for its owner: ' + json.dumps(result))
+    operation = result['operation_id']
+    def expect(active):
+        seen = stated(app)
+        value = seen['maintenance']
+        if (value['active'] is not active or [item['operation_id'] for item in seen['unresolved_operations']] != [operation]
+                or [item.get('operation_id') for item in value['blocked']] != ([] if active else [operation])):
+            raise ValueError('status says about the maintenance: ' + json.dumps([value, seen['unresolved_operations']]))
+        return value
+    expect(True)
+    # `member` needs a completed job, so its start has one more guard.
+    for name in ['api', 'member']:
+        facts['seconds until ' + name + ' is back'] = comes_back(app, kill_service(app, name), name)
+    # A backup program that was killed can leave the database frozen.
+    frozen = service(app, 'postgres')
+    podman('pause', frozen['Id'])
+    facts['seconds until the paused database is back'] = comes_back(app, frozen, 'postgres', seconds=120)
+    runtime.until(lambda: rows() == before, seconds=60)
+    # A program of this backup that still runs.
+    group = Path('/sys/fs/cgroup/komizo/control/komizo-backup-' + operation + '.service')
+    group.mkdir()
+    program = subprocess.Popen(['sleep', '600'])
+    try:
+        (group / 'cgroup.procs').write_text(str(program.pid))
+        facts['program runs'] = expect(False)
+        dead = kill_service(app)
+        time.sleep(20)
+        if service(app)['State']['Running']:
+            raise ValueError('a service came back while the program of the backup runs')
+    finally:
+        program.kill()
+        program.wait()
+        runtime.until(lambda: 'populated 0' in (group / 'cgroup.events').read_text(), seconds=10)
+        group.rmdir()
+    facts['seconds after the end of the program'] = comes_back(app, dead)
+    expect(True)
+    if installed(app) != record:
+        raise ValueError('maintenance changed the installed record')
+    refused = deploy(database(label('good')))
+    if refused.get('kind') != 'komizo.error':
+        raise ValueError('an unfinished backup admitted a deployment: ' + json.dumps(refused))
+    recovered = action(app, 'recover', operation=operation)
+    seen = stated(app)
+    if not recovered.get('ok') or seen['unresolved_operations'] or not seen['maintenance']['active']:
+        raise ValueError('recover failed: ' + json.dumps([recovered, seen['maintenance']]))
+    backup()
+    return facts
 
 
 def act(name, selected):

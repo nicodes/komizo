@@ -3200,9 +3200,12 @@ fn snapshot_or_reason(
     if !maintenance_eligible(
         &installed,
         &operation,
-        !super::ledger::unresolved(store, &scope.application, &scope.instance)
-            .context("snapshot: read unresolved operations")?
-            .is_empty(),
+        super::unfinished::block(
+            store,
+            &super::ledger::unresolved(store, &scope.application, &scope.instance)
+                .context("snapshot: read unresolved operations")?,
+            &installed,
+        ),
         controller::now()?,
     ) {
         return Ok(Err("not-eligible"));

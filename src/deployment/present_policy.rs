@@ -10,6 +10,7 @@ use super::{
     observation, proxy,
     store::{self, Installed, Operation, Store},
     udp,
+    unfinished::Effect,
     validation::*,
 };
 use anyhow::{Context, Result, anyhow, ensure};
@@ -220,7 +221,7 @@ fn observe_with(
 /// everything that prevents it. `eligible` is the answer of the loop itself.
 pub(super) fn maintenance(
     installed: &Installed,
-    unresolved: &[Operation],
+    unresolved: &[(&Operation, Effect)],
     eligible: bool,
     present: &Present,
 ) -> Value {
@@ -228,14 +229,18 @@ pub(super) fn maintenance(
     if installed.removed || !installed.desired_running {
         blocked.push(json!({"code":"stopped","reason":"the instance is stopped or removed"}));
     }
-    for operation in unresolved {
-        let (code, reason) = if operation.reconciliation_required {
-            (
+    for (operation, effect) in unresolved {
+        let (code, reason) = match effect {
+            Effect::None => continue,
+            Effect::ProgramCanRun => (
                 "needs_reconciliation",
-                "an owner must recover the operation",
-            )
-        } else {
-            ("operation_running", "the operation has not ended")
+                "the program of an unfinished backup can still run; an owner must recover the operation",
+            ),
+            Effect::Unknown if operation.reconciliation_required => (
+                "needs_reconciliation",
+                "Komizo cannot prove what the operation changed; an owner must recover the operation",
+            ),
+            Effect::Unknown => ("operation_running", "the operation has not ended"),
         };
         blocked.push(json!({"code":code,"reason":reason,"operation_id":operation.operation_id}));
     }
@@ -245,7 +250,12 @@ pub(super) fn maintenance(
     if !eligible && blocked.is_empty() {
         blocked.push(json!({"code":"not_ready","reason":"the instance expired, or its installed operation is not ready"}));
     }
-    json!({"active":blocked.is_empty(),"policy_changed":present.changed,"blocked":blocked})
+    let summary = if blocked.is_empty() {
+        "Komizo checks the services and starts a stopped one again"
+    } else {
+        "Komizo checks no service, and a service that stops stays down"
+    };
+    json!({"active":blocked.is_empty(),"summary":summary,"policy_changed":present.changed,"blocked":blocked})
 }
 
 #[cfg(test)]
@@ -467,9 +477,18 @@ mod tests {
         };
         assert_eq!(
             maintenance(&f.installed, &[], true, &present(None)),
-            json!({"active":true,"policy_changed":true,"blocked":[]})
+            json!({"active":true,"summary":"Komizo checks the services and starts a stopped one again",
+                "policy_changed":true,"blocked":[]})
         );
-        let both = maintenance(&f.installed, &[held, live], false, &present(Some("why")));
+        // An unfinished backup changed nothing.
+        let backup = maintenance(&f.installed, &[(&held, Effect::None)], true, &present(None));
+        assert_eq!(backup["active"], true);
+        let both = maintenance(
+            &f.installed,
+            &[(&held, Effect::Unknown), (&live, Effect::Unknown)],
+            false,
+            &present(Some("why")),
+        );
         assert_eq!(
             codes(&both),
             [
@@ -480,6 +499,17 @@ mod tests {
         );
         assert_eq!(both["blocked"][0]["operation_id"], "b".repeat(32));
         assert_eq!(both["blocked"][2]["reason"], "why");
+        assert_eq!(
+            both["summary"],
+            "Komizo checks no service, and a service that stops stays down"
+        );
+        let program = maintenance(
+            &f.installed,
+            &[(&held, Effect::ProgramCanRun)],
+            false,
+            &present(None),
+        );
+        assert_eq!(codes(&program), ["needs_reconciliation"]);
         // The loop has the last word, also for a reason that nobody named.
         let unnamed = maintenance(&f.installed, &[], false, &present(None));
         assert_eq!(codes(&unnamed), ["not_ready"]);

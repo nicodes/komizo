@@ -393,7 +393,7 @@ fn preparation_preserved_installation(
     preserved_by(store, operation, installed, "deploy")
 }
 
-fn backup_preserved_installation(
+pub(super) fn backup_preserved_installation(
     store: &Store,
     operation: &Operation,
     installed: &Installed,

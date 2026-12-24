@@ -193,8 +193,11 @@ fn guard_with(application: &str, instance: &str, service: &str, dependencies: bo
             !store
                 .unresolved(application, instance)?
                 .iter()
-                .any(|op| op.reconciliation_required
-                    || (op.operation_id != installed.operation_id
+                .any(|op| (op.reconciliation_required
+                    && super::unfinished::effect(&store, op, &installed)
+                        != super::unfinished::Effect::None)
+                    || (!op.reconciliation_required
+                        && op.operation_id != installed.operation_id
                         // The failed deployment itself starts this release again.
                         && !super::return_record::returning(&store, op, &installed)
                             .unwrap_or(false))),

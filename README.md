@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 193521aee406f60bc3a77421d354f9f217998b8d13e01619908e4555ac4a67ad -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: e924d0b86657f1f1d20bca7c12759b13d5f441d2484ebc285b7c365eb9fdb0a5 -->
 
 # komizo
 
@@ -535,17 +535,20 @@ Komizo continues to check the health of the services and starts a stopped servic
 
 | Field | Meaning |
 | --- | --- |
-| `active` | Komizo checks the services of the instance and starts a stopped one again. |
+| `active` | `true`: Komizo checks the services of the instance and starts a stopped one again. `false`: it does neither, so a service that stops stays down. |
+| `summary` | The same in words. |
 | `policy_changed` | The policy is not the one of the last deployment, `start` or `restart`. `null` means that Komizo cannot compare them. |
 | `blocked` | Everything that prevents the maintenance, each with a `code` and a `reason`. |
 
 | `code` | What to do |
 | --- | --- |
 | `policy_refuses` | Repair the policy, or deploy a release that it admits. |
-| `needs_reconciliation` | Recover the operation in `operation_id`. |
+| `needs_reconciliation` | Recover the operation in `operation_id`. Until then, a service that stops stays down. |
 | `operation_running` | Wait for the end of the operation in `operation_id`. |
 | `stopped` | Nothing. The instance is stopped or removed. |
 | `not_ready` | Look at the operations of the instance. A preview can also be at its end time. |
+
+An unfinished backup does not stop the maintenance. A backup changes nothing in the installed release, so Komizo continues to check the services when the operation waits for its owner. It needs two proofs: the installed record is the one from before the backup, and no process of the backup program runs any more. The instance still refuses new requests until an owner recovers the backup. `unresolved_operations` in `status` names it. Each other operation with the end `needs_reconciliation` stops the maintenance.
 
 ### When a deployment fails
 
