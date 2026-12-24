@@ -25,10 +25,11 @@ DUMP = ROOT / 'repair-restore.dump'
 first_database = returns.first_database
 
 
-def case(app, how, build, *steps, reason='job_failed', faults=(), wrote=None, restore=False, **fields):
-    """`wrote` says if the job of the failed release left its row."""
+def case(app, how, build, *steps, reason='job_failed', faults=(), wrote=None, restore=False, last=False, **fields):
+    """`wrote` says if the job of the failed release left its row. After the `last` case nothing can run."""
     value = returns.case('repair', app, how, HELD, build, reason=reason, faults=list(faults), **fields)
-    return {**value, 'steps': list(steps), 'wrote': app == DATABASE if wrote is None else wrote, 'restore': restore}
+    return {**value, 'steps': list(steps), 'wrote': app == DATABASE if wrote is None else wrote, 'restore': restore,
+        'last': last}
 
 
 def step(kind, how='', build=None, *faults, **fields):
@@ -92,10 +93,13 @@ def stops(name, point, how, **fields):
 
 CASES = {
     # The first one, because it needs an application that was never installed.
-    'pg-first': case(DATABASE, 'the job of the first release exits with 7', lambda n: enrolled(fails(n)), repaired(), restore=True),
+    'pg-first': case(DATABASE, 'the job of the first release exits with 7', lambda n: enrolled(fails(n)), repaired(), restore=True,
+        stopped=True),
     'last-first': case(LAST, 'the job of the first release exits with 7; no data',
-        lambda n: plain(n, app=LAST, command='exit 7'), repaired()),
-    'plain-job': case(PLAIN, 'the job exits with 7; no data and no data contract', lambda n: plain(n, command='exit 7'), repaired()),
+        lambda n: plain(n, app=LAST, command='exit 7'),
+        refused('job_missing', GOOD[LAST]), repaired(lambda n: plain(n, app=LAST, command='true'))),
+    'plain-job': case(PLAIN, 'the job exits with 7; no data and no data contract', lambda n: plain(n, command='exit 7'),
+        repaired(lambda n: plain(n, command='true'))),
     'pg-job': case(DATABASE, 'the job writes a row and then exits with 7', fails,
         refused('job_unchanged', same_job),
         refused('job_missing', lambda n: without_job(database(n))),
@@ -115,11 +119,10 @@ CASES = {
     # No repair without a proof.
     'pg-uncertain': case(DATABASE, 'the job exceeds its time, so it has no exit code', lambda n: database(n, after='sleep 60', timeout=12),
         refused('job_uncertain', database), step('owner'), reason='job_uncertain'),
-    'pg-no-database': case(DATABASE, 'the database cannot start with the new settings', lambda n: database(n, shared=['-c', 'port=none']),
-        refused('data_service_failed', database, 120), step('owner'), reason='data_service_started', wrote=False),
     # What an owner decided stays.
-    'plain-owner-stops': case(PLAIN, 'the job fails, then the owner stops the instance', lambda n: plain(n, command='exit 7'),
-        step('stop'), step('blocked'), step('recover'), step('prepared')),
+    'plain-owner-stops': case(PLAIN, 'the job passed, then a service is unhealthy; then the owner stops the instance',
+        lambda n: unhealthy(plain(n, command='true')), step('stop'), step('blocked'), step('recover'), step('prepared'),
+        reason='data_may_have_changed'),
     'pg-owner-recovers': case(DATABASE, 'the job fails for a cause outside the release, and the owner recovers',
         lambda n: database(n, after=SECOND_TIME), refused('job_unchanged', same_job), step('recover'),
         repaired(same_job), wrote=True),
@@ -133,6 +136,10 @@ CASES = {
     # Core stops in the deployment, after the repair.
     **stops('pg-staged', 'release-prepared', 'the repair is finished and the corrected release is staged'),
     **stops('pg-started', 'service-started', 'the repair is finished and the corrected database started', at_once=False),
+    # The last one. The backup before a deployment needs the database of the
+    # installed release, so today not even an owner has a way out of this.
+    'pg-no-database': case(DATABASE, 'the database cannot start with the new settings', lambda n: database(n, shared=['-c', 'port=none']),
+        refused('data_service_failed', database, 120), reason='data_service_started', wrote=False, last=True),
 }
 returns.CASES = CASES
 
@@ -419,6 +426,8 @@ def after(name):
     """The next normal deployment."""
     app = CASES[name]['app']
     value = report()['cases'][name]
+    if CASES[name]['last']:
+        return keep(name, lambda value: value.update(next='refused'))
     base(app)
     if app == DATABASE:
         now = rows()

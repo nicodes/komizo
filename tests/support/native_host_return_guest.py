@@ -789,6 +789,8 @@ def after(name):
             raise ValueError('the prepared release does not start: ' + json.dumps(started))
         backup()
     elif end == HELD and selected['reason'] == 'job_failed' and app in {PLAIN, LAST}:
+        # A release without the failed job would hide what the job left undone.
+        accepted(app, plain(label('good'), app=app, command='true'))
         base(app)
         facts['repair'] = 'the next correct deployment is ready'
     elif end in {HELD, 'interrupted'}:
