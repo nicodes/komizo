@@ -1,8 +1,10 @@
-"""Best-effort deployment announcements; never print webhook credentials."""
+"""Send deployment announcements with warnings limited to safe failure details."""
 
 import json
 import os
 import re
+import socket
+import ssl
 import time
 import urllib.error
 import urllib.request
@@ -11,6 +13,12 @@ import urllib.request
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class WebhookRejected(ValueError):
+    def __init__(self, status):
+        super().__init__("webhook rejected")
+        self.status = status
 
 
 def payload(env):
@@ -73,27 +81,42 @@ def send(env, opener=None, sleep=time.sleep):
         try:
             with opener.open(request, timeout=10) as response:
                 if not 200 <= response.status < 300:
-                    raise ValueError("webhook rejected")
+                    raise WebhookRejected(response.status)
             print("Discord deployment notification delivered.")
             return
         except urllib.error.HTTPError as error:
-            if error.code not in {429, 500, 502, 503, 504} or attempt == 2:
-                raise ValueError("webhook rejected") from None
-            # Bound even an excessive Retry-After; never log response bodies.
-            try:
-                delay = min(5, max(1, float(error.headers.get("Retry-After", "2"))))
-            except ValueError:
-                delay = 2
+            with error:
+                if error.code not in {429, 500, 502, 503, 504} or attempt == 2:
+                    raise WebhookRejected(error.code) from None
+                # Bound even an excessive Retry-After; never log response bodies.
+                try:
+                    delay = min(5, max(1, float(error.headers.get("Retry-After", "2"))))
+                except ValueError:
+                    delay = 2
             sleep(delay)
     raise ValueError("webhook delivery failed")
+
+
+def failure_detail(error):
+    if isinstance(error, WebhookRejected):
+        if type(error.status) is int and 100 <= error.status <= 599:
+            return f" HTTP {error.status}."
+        return ""
+    if isinstance(error, urllib.error.URLError):
+        error = error.reason
+    for failure_class in (TimeoutError, ConnectionError, socket.gaierror, ssl.SSLError):
+        if isinstance(error, failure_class):
+            return f" {failure_class.__name__}."
+    return ""
 
 
 def main():
     try:
         send(os.environ)
-    except Exception:
+    except Exception as error:
         # Exceptions can contain a webhook URL/token or untrusted HTTP body.
-        print("::warning::Discord notification could not be delivered; deployment result is unchanged.")
+        print("::warning::Discord notification could not be delivered; deployment result is unchanged."
+              + failure_detail(error))
 
 
 if __name__ == "__main__":
