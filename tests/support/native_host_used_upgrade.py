@@ -206,6 +206,7 @@ def main():
                 guest.copy(binaries['old'], '/usr/local/bin/komizo-box')
                 guest.command('install -d -m 700 /root/replace-core')
                 guest.copy(ROOT / 'scripts/replace-core.sh', '/root/replace-core/replace-core.sh')
+                guest.command('chmod 600 /root/replace-core/replace-core.sh')
                 for key, path in binaries.items():
                     guest.copy(path, '/root/replace-core/komizo-box-' + key)
                 guest.copy(proxy[0], '/usr/local/bin/caddy')

@@ -81,7 +81,7 @@ exchange() {
 swap() {
   [ -f "$1" ] || stop "$1 does not exist"
   : > "$here/swap.log"
-  setsid "$0" exchange "$1" >> "$here/swap.log" 2>&1 < /dev/null &
+  setsid sh "$0" exchange "$1" >> "$here/swap.log" 2>&1 < /dev/null &
   until grep -q '^result: ' "$here/swap.log"; do sleep 1; done
   cat "$here/swap.log"
   grep -q '^result: passed' "$here/swap.log"

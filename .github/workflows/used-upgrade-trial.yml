@@ -1,13 +1,7 @@
 name: Used upgrade trial
 on:
   push:
-    branches: [engineer-35/234-upgrade-trial]
-  workflow_dispatch:
-    inputs:
-      to:
-        description: Release to upgrade to; empty builds this source
-        type: string
-        default: ''
+    branches: [komizo-manager/234-published-core]
 
 permissions: {}
 
@@ -31,18 +25,10 @@ jobs:
           persist-credentials: false
       - uses: ./.akros
       - uses: ./.github/actions/host-tools
-      - name: Build the new version
-        if: inputs.to == ''
-        run: |
-          set -euo pipefail
-          sudo apt-get install -y --no-install-recommends musl-tools
-          rustup target add x86_64-unknown-linux-musl
-          KOMIZO_VERSION=0.9.1-trial cargo build --locked --release --bin komizo-box --target x86_64-unknown-linux-musl
       - name: Upgrade, go back and upgrade again on a disposable guest
         env:
           GH_TOKEN: ${{ github.token }}
-          TRIAL_TO: ${{ inputs.to || '.artifacts/rust-target/x86_64-unknown-linux-musl/release/komizo-box' }}
-        run: python3 -I -B tests/support/native_host_used_upgrade.py --to "$TRIAL_TO"
+        run: python3 -I -B tests/support/native_host_used_upgrade.py --to v0.10.2
       - name: Keep the trial evidence
         if: always()
         uses: actions/upload-artifact@v7
