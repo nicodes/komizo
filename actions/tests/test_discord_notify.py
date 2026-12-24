@@ -3,6 +3,8 @@ import importlib.util
 import io
 import json
 import pathlib
+import socket
+import ssl
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -12,6 +14,8 @@ spec = importlib.util.spec_from_file_location(
 )
 notify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(notify)
+
+DELIVERY_WARNING = "::warning::Discord notification could not be delivered; deployment result is unchanged."
 
 
 class DiscordNotifyTests(unittest.TestCase):
@@ -24,6 +28,15 @@ class DiscordNotifyTests(unittest.TestCase):
             "GITHUB_ACTOR": "nicodes",
             "DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/123/SECRET",
         }
+
+    def run_main(self, opener):
+        with (
+            patch.object(notify.os, "environ", self.env),
+            patch.object(notify.urllib.request, "build_opener", return_value=opener),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertIsNone(notify.main())
+        return output.getvalue()
 
     def test_preview_failures_are_silent(self):
         self.env["NOTIFY_ENVIRONMENT"] = "preview"
@@ -103,18 +116,51 @@ class DiscordNotifyTests(unittest.TestCase):
 
         opener = Limited()
         delays = []
-        with self.assertRaises(ValueError):
+        with self.assertRaises(ValueError) as raised:
             notify.send(self.env, opener, delays.append)
         self.assertEqual(opener.calls, 3)
         self.assertEqual(delays, [5, 5])
+        self.assertEqual(notify.failure_detail(raised.exception), " HTTP 429.")
+
+    def test_http_error_reports_only_status(self):
+        opener = unittest.mock.Mock()
+        response = io.BytesIO(b"private-response-body")
+        opener.open.side_effect = urllib.error.HTTPError(
+            self.env["DISCORD_WEBHOOK_URL"], 403, "SECRET\n::error::injected",
+            {"X-Example": "private-header"}, response,
+        )
+        self.assertEqual(self.run_main(opener), f"{DELIVERY_WARNING} HTTP 403.\n")
+        opener.open.assert_called_once()
+        self.assertTrue(response.closed)
+
+    def test_non_success_response_reports_only_valid_status(self):
+        opener = unittest.mock.MagicMock()
+        for status, detail in ((302, " HTTP 302."), (999, "")):
+            with self.subTest(status=status):
+                opener.open.return_value.__enter__.return_value.status = status
+                self.assertEqual(self.run_main(opener), f"{DELIVERY_WARNING}{detail}\n")
+
+    def test_transport_errors_report_only_allowlisted_classes(self):
+        private = "SECRET\n::error::injected"
+        failures = (
+            (TimeoutError(private), " TimeoutError."),
+            (urllib.error.URLError(ConnectionResetError(private)), " ConnectionError."),
+            (urllib.error.URLError(socket.gaierror(private)), " gaierror."),
+            (urllib.error.URLError(ssl.SSLError(private)), " SSLError."),
+            (urllib.error.URLError(private), ""),
+        )
+        for error, detail in failures:
+            with self.subTest(detail=detail):
+                opener = unittest.mock.Mock()
+                opener.open.side_effect = error
+                self.assertEqual(self.run_main(opener), f"{DELIVERY_WARNING}{detail}\n")
+                opener.open.assert_called_once()
 
     def test_delivery_errors_do_not_leak_or_fail_deployment(self):
         with patch.object(notify, "send", side_effect=RuntimeError("SECRET\n::error::injected")):
             with contextlib.redirect_stdout(io.StringIO()) as output:
                 notify.main()
-        self.assertIn("::warning::", output.getvalue())
-        self.assertNotIn("SECRET", output.getvalue())
-        self.assertNotIn("::error::", output.getvalue())
+        self.assertEqual(output.getvalue(), f"{DELIVERY_WARNING}\n")
 
 
 if __name__ == "__main__":
