@@ -114,6 +114,7 @@ def table(report, away):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True, help='komizo-box, built with the feature fault-injection')
+    parser.add_argument('--client', type=Path, required=True, help='komizo, the client that the owner uses')
     parser.add_argument('--proxy-binary', type=Path, required=True)
     parser.add_argument('--proxy-receipt', type=Path, required=True)
     parser.add_argument('--only', default='', help='run only the cases whose names have one of these words, separated by commas')
@@ -218,13 +219,14 @@ def main():
                 guest.ready(process, time.monotonic() + 240)
                 guest.command('test "$(cat /sys/module/apparmor/parameters/enabled)" = Y && rc-service apparmor status')
                 guest.copy(args.binary, '/usr/local/bin/komizo-box')
+                guest.copy(args.client, '/usr/local/bin/komizo')
                 guest.copy(args.proxy_binary, '/usr/local/bin/caddy')
                 guest.command('install -d -m 755 /etc/komizo-proxy')
                 guest.copy(args.proxy_receipt, '/etc/komizo-proxy/binary.json')
                 guest.copy(submit.with_suffix('.pub'), '/root/native-host/submission.pub')
                 guest.copy(recipient, '/root/native-host/recipient.crt')
                 guest.copy(bundle, '/root/native-host/capture-pgbox.bundle')
-                guest.command('chmod 644 /etc/komizo-proxy/binary.json; chmod 755 /usr/local /usr/local/bin /usr/local/bin/komizo-box '
+                guest.command('chmod 644 /etc/komizo-proxy/binary.json; chmod 755 /usr/local /usr/local/bin /usr/local/bin/komizo-box /usr/local/bin/komizo '
                     '/usr/local/bin/caddy; chmod 600 /root/native-host/submission.pub; chmod 700 /root/native-host/capture-pgbox.bundle; '
                     'install -d -m 700 /root/native-host/recovery')
                 for name, body in sources.helpers.items():

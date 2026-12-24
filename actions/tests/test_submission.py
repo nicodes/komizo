@@ -396,6 +396,39 @@ class HostDiagnostics(unittest.TestCase):
         self.assertEqual(self.main(unknown), (1, 'Komizo submission refused or outcome unknown; inspect before retrying.'
                                               ' Proposed operation ' + self.proposed + ' is not confirmed admitted.\n'))
 
+    def held(self, **facts):
+        value = submission.Receipt(receipt(self.body, phase='needs_reconciliation', ok=False, reconciliation_required=True))
+        value.diagnostic = json.loads(diagnostic(phase='jobs', code='jobs_failed', reason='unclassified', operation_id=self.proposed,
+            facts={'held': 'job_failed', 'recover': 'evidence', 'then': 'deploy', 'job': 'migrate', **facts}))
+        return value
+
+    def test_main_says_why_an_instance_is_held_and_which_command_explains_it(self):
+        value = self.held(job_end='failed', job_exit_code=7)
+        code, text = self.main([value])
+        self.assertEqual(code, 1)
+        first, *rest = text.splitlines()
+        self.assertEqual(first, submission.failure(value) + '.')
+        self.assertEqual(rest, [
+            'The instance is held: it is stopped, and its data is kept.',
+            'Reason: a job of the new release failed, so the data may have changed.',
+            'The job "migrate" ended with exit code 7.',
+            f'The owner of the host runs this command to see what to do: komizo operation show {self.proposed} --host HOST'])
+
+    def test_a_job_without_an_exit_code_and_an_unknown_reason_are_told_as_they_are(self):
+        lines = submission.explanation(self.held(job_end='no_exit_code', held='new_reason').diagnostic, self.proposed)
+        self.assertIn('Reason: new_reason.', lines)
+        self.assertIn('The job "migrate" started and has no exit code.', lines)
+        self.assertNotIn('255', ''.join(lines))
+
+    def test_a_release_with_the_same_failed_job_and_a_blocked_instance_say_what_to_do(self):
+        lines = submission.explanation(json.loads(diagnostic(reason='job_must_change', facts={'job': 'migrate'})), self.proposed)
+        self.assertEqual(len(lines), 1)
+        self.assertIn('The job "migrate" of this release already ended without success', lines[0])
+        refused = submission.HostRefusal('Host refused')
+        refused.diagnostic = json.loads(diagnostic(reason='instance_needs_reconciliation', facts={'operation_id': 'c'*32}))
+        self.assertIn(f'komizo operation show {"c"*32} --host HOST', self.main(refused)[1])
+        self.assertEqual(submission.explanation(json.loads(diagnostic()), self.proposed), [])
+
     def test_main_reports_an_inspection_refusal_end_to_end(self):
         inspect = {'action': 'inspect', 'release_digest': 'current', 'application': 'mailroom',
                    'instance': 'production', 'timeout_seconds': 60}

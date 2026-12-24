@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -34,6 +35,11 @@ STATIC, PLAIN, DATABASE, FRESH, LAST = 'staticbox', 'plainbox', 'pgbox', 'freshb
 PREVIEW = 'pr-61'
 CADDY = Path('/usr/local/bin/caddy')
 FILLER = Path('/var/lib/komizo-return-filler')
+# The owner of the host types each printed command here, on the guest itself.
+OWNER = Path('/root/owner')
+# Each answer to a deployment, byte for byte, for the delivery actions of older pins.
+ANSWERS = ROOT / 'answers.jsonl'
+HOST = '127.0.0.1'
 
 
 def report():
@@ -225,6 +231,10 @@ def submit(body):
         value = json.loads(result.stdout)
     except ValueError:
         raise ValueError('submit returned no JSON: ' + result.stderr.decode(errors='replace')[-2048:]) from None
+    if body['action'] == 'deploy':
+        with ANSWERS.open('a') as output:
+            output.write(json.dumps({'request': {key: body[key] for key in ['action', 'application', 'instance', 'release_digest', 'nonce']},
+                'stdout': result.stdout.decode(), 'stderr': result.stderr.decode(errors='replace')}) + '\n')
     value['diagnostics'] = [json.loads(line) for line in result.stderr.splitlines()
         if line.startswith(b'{"kind":"komizo.diagnostic"')]
     return value
@@ -422,7 +432,7 @@ def fill_disk():
 # ----- cases -----
 
 def case(row, app, how, end, build, *, faults=(), reason=None, seconds=180, act=None, watch=None, clean=None,
-         stopped=False, instance='production', final=False, then=None, kept=None):
+         stopped=False, instance='production', then=None, kept=None, gone=False):
     return locals()
 
 
@@ -517,12 +527,16 @@ CASES = {
         lambda n: unhealthy(database(n, contract='2')), reason='data_may_have_changed', stopped=True),
     'preview-unhealthy': case('11', PLAIN, 'a new release of a preview is unhealthy', RETURNED,
         lambda n: preview(n, unhealthy), instance=PREVIEW),
-    # Without a data contract no owner evidence exists for a failed job, so
-    # today nothing repairs these two. They are the last ones of their application.
     'plain-job-fails': case('10', PLAIN, 'the job exits with 7', HELD, lambda n: plain(n, command='exit 7'),
-        reason='job_failed', final=True),
+        reason='job_failed'),
+    'plain-job-timeout': case('9', PLAIN, 'the job exceeds its time; no data contract', HELD,
+        lambda n: plain(n, command='while :; do :; done', timeout_seconds=12), reason='job_uncertain'),  # The image has no sleep.
+    'pg-job-gone': case('9', DATABASE, 'the job exceeds its time, then its container is lost', HELD,
+        lambda n: database(n, after='sleep 60', timeout=12), reason='job_uncertain', gone=True),
+    'pg-good-contract': case('12', DATABASE, 'the job passed, then one failure; the release is good, with a different data contract', HELD,
+        lambda n: database(n, contract='2'), faults=['proxy-refresh fail'], reason='data_may_have_changed'),
     'last-job-fails': case('20', LAST, 'the job of the first release exits with 7', HELD,
-        lambda n: plain(n, app=LAST, command='exit 7'), reason='job_failed', final=True),
+        lambda n: plain(n, app=LAST, command='exit 7'), reason='job_failed'),
     'pg-disk-full': case('18', DATABASE, 'the disk is full while the job runs', 'interrupted',
         lambda n: database(n, after='sleep 12'), watch='disk'),
 }
@@ -738,6 +752,12 @@ def verify(selected, value):
         check(record.get('state') == 'held' and record.get('reason') == selected['reason'], 'return.json says ' + json.dumps(record))
         check(not running(app, instance), 'a container still runs')
         check(new['desired_running'] is False, 'the record wants to run')
+        for line in result.get('diagnostics', []):
+            told = line['facts']
+            check(told.get('held') == selected['reason'] and told.get('recover') in {'recover', 'evidence'},
+                'the error line says ' + json.dumps(told))
+            check(('job' in told) == selected['reason'].startswith('job') and told.get('job_exit_code') != 255,
+                'the error line says about the job ' + json.dumps(told))
     if end == READY:
         check(new['release_digest'] == result.get('release_digest'), 'another release is installed')
         check((after['reservation'] or {}).get('startup_operation_id') is None, 'memory for the start is still reserved')
@@ -788,13 +808,8 @@ def after(name):
         if not started.get('ok'):
             raise ValueError('the prepared release does not start: ' + json.dumps(started))
         backup()
-    elif selected['final']:
-        refused = deploy(selected['build'](label('good')))
-        if refused.get('kind') != 'komizo.error':
-            raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
-        facts['owner'] = 'the next deployment is refused'
     elif end in {HELD, 'interrupted'}:
-        facts['owner'] = owner(app, value)
+        facts['owner'] = owner(app, value, selected['gone'])
     if app == DATABASE:
         now = rows()
         lost = [row for row in (value['before'].get('rows') or value['after'].get('rows') or []) if row not in now]
@@ -853,49 +868,125 @@ def killed(app, instance='production'):
     raise ValueError('the service of the returned release did not come back: ' + json.dumps({'state': state, 'maintenance': passes}))
 
 
-def owner(app, value):
-    """The way that an owner has today: stop, recover, and start a correct release.
+class Owner:
+    """An owner who knows nothing, and types each command that Komizo prints."""
+    def __init__(self, app):
+        self.app, self.steps = app, []
 
-    After a failed return the record names the old release, and a start brings it back too.
-    """
-    steps = []
-    def step(name, result):
-        steps.append({'step': name, 'phase': result.get('phase'), 'ok': result.get('ok')})
-        if not result.get('ok'):
-            raise ValueError('owner step ' + name + ' failed: ' + json.dumps(result) + ' '
-                + json.dumps(journal(result.get('operation_id', '-'), 'failure.json')) + ' after ' + json.dumps(steps))
-        return result
-    refused = deploy(GOOD[app](label('good')))
-    if refused.get('kind') != 'komizo.error':
-        raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
+    def type(self, command, *, ok=True):
+        result = subprocess.run(['sh', '-c', command], cwd=OWNER, capture_output=True, timeout=900,
+            env={'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'})
+        out, text = result.stdout.decode(errors='replace'), result.stderr.decode(errors='replace')
+        self.steps.append({'typed': command, 'exit': result.returncode})
+        if ok and result.returncode:
+            raise ValueError('a printed command failed: ' + json.dumps([command, out[-1024:], text[-2048:]]) + ' after '
+                + json.dumps(self.steps))
+        return result.returncode, out, text
+
+    def ask(self, operation):
+        _, out, text = self.type('komizo operation show ' + operation + ' --host ' + HOST)
+        shown = json.loads(out)
+        self.steps[-1]['told'] = text
+        if 'exit code 255' in text:
+            raise ValueError('the text has an exit code that nobody observed: ' + text)
+        return shown, [line[4:] for line in text.splitlines() if line.startswith('    komizo ')]
+
+    def recover(self, operation):
+        """Each command up to the recovery, in the printed order. Returns what comes after it."""
+        shown, commands = self.ask(operation)
+        if shown['repair'] and shown['repair']['step'] == 'stop':
+            for command in commands:
+                self.type(command)
+            shown, commands = self.ask(operation)
+        repair = shown['repair']
+        if not repair or repair['step'] not in {'recover', 'evidence'}:
+            raise ValueError('the owner cannot recover: ' + json.dumps(shown))
+        last = max(index for index, command in enumerate(commands) if command.startswith('komizo recover '))
+        for command in commands[:last + 1]:
+            if ' --evidence ' in command:
+                file = OWNER / command.split()[-1]
+                code, _, text = self.type(command, ok=False)
+                if not code or 'found' not in text:
+                    raise ValueError('evidence without the words of an owner was accepted: ' + text)
+                value = json.loads(file.read_bytes())
+                value['found'] = 'The rows from before are there. The job wrote at most one new row.'
+                write(file, value)
+            _, out, _ = self.type(command)
+            if command.startswith('komizo logs ') and json.loads(out).get('kind') != 'komizo.logs':
+                raise ValueError('no log: ' + out)
+        shown, _ = self.ask(operation)
+        if shown['repair'] or shown['unresolved'] is not False:
+            raise ValueError('the operation is still unresolved: ' + json.dumps(shown))
+        known = {item['job']: [item['end'], item['exit_code']] for item in shown['jobs']}
+        for item in repair['jobs']:
+            if known[item['job']] != [item['end'], item['exit_code']]:
+                raise ValueError('another end of the job is recorded: ' + json.dumps(shown['jobs']))
+        return repair, commands[last + 1:]
+
+    def deployed(self, document):
+        """The deployment that the text asks for. The printed `start` follows it."""
+        result = deploy(document)
+        self.steps.append({'deployment': result.get('phase'), 'ok': result.get('ok')})
+        if result.get('phase') != 'prepared_stopped':
+            raise ValueError('the deployment of the owner: ' + json.dumps(result) + ' after ' + json.dumps(self.steps))
+        return result['release_digest']
+
+    def refused(self, repair):
+        """The same release has the same job, so Komizo says what must change."""
+        before = installed(self.app)
+        document = json.loads((STATE / 'releases' / (repair['release_digest'][7:] + '.json')).read_bytes())
+        result = deploy(document)
+        reasons = [line['reason'] for line in result.get('diagnostics', [])]
+        if result.get('phase') != 'failed' or reasons != ['job_must_change'] or installed(self.app) != before:
+            raise ValueError('the same job was not refused: ' + json.dumps(result))
+        self.steps.append({'the same release again': reasons[0]})
+
+
+def owner(app, value, gone=False):
+    """Bring a held instance back with nothing but the printed commands, until its page answers."""
+    person = Owner(app)
     operation = value['result'].get('operation_id') or value['interrupted']
-    step('stop', action(app, 'stop'))
-    result = action(app, 'recover', operation=operation, **recovery_evidence(app, operation, value))
-    if 'native exit' in str((journal(result.get('operation_id', '-'), 'failure.json') or {}).get('context')):
-        # Core accepts no job without an exit code. An owner has no command for this.
-        steps.append({'step': 'recover', 'refused': 'the job has no exit code; the trial repaired its guest by hand'})
-        mended(app, operation)
+    if gone:
+        jobs = [key for key, item in containers(app).items() if '-job-' in item['name'] and item['state'] != 'running']
+        latest = max(jobs, key=lambda key: json.loads(podman('container', 'inspect', key).stdout)[0]['Created'])
+        podman('rm', '--', latest)
+    refused = deploy(GOOD[app](label('good')))
+    if refused.get('kind') != 'komizo.error' or operation not in json.dumps(refused['diagnostics']):
+        raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
+    repair, commands = person.recover(operation)
+    if gone and repair['logs']:
+        raise ValueError('the lost container has a log: ' + json.dumps(repair))
+    then, good = repair['then'], GOOD[app](label('good'))
+    if then in {'start_previous', 'start_installed'}:
+        # It runs if the cause is gone. If not, Komizo explains that failure too.
+        code, out, text = person.type(commands[0], ok=False)
+        if not code:
+            answers(app, repair['release_digest'])
+            if app == DATABASE:
+                backup()
+            accepted(app, good)
+        else:
+            failed = json.loads(out)
+            if 'What to do:' not in text:
+                raise ValueError('the client does not explain the failed start: ' + text)
+            _, commands = person.recover(failed['operation_id'])
+            stop = next(command for command in commands if command.startswith('komizo stop '))
+            person.type(stop)
+            person.deployed(good)
+            person.type(commands[-1])
     else:
-        step('recover', result)
-    # The old release cannot sign in any more after `pg-rotated-login`.
-    if ((value['return'] or {}).get('reason') == 'return_failed' and 'login' not in value['how']
-            and installed(app)['operation_id'] != operation):
-        old = value['before']['installed']['release_digest']
-        step('start of the old release', action(app, 'start', timeout_seconds=240))
-        answers(app, old)
-        if app == DATABASE:
-            backup()
-    result = step('deploy', deploy(GOOD[app](label('good'))))
-    if result['phase'] == 'prepared_stopped':
-        step('start', action(app, 'start', result['release_digest'], timeout_seconds=240))
-    answers(app, result['release_digest'])
+        if repair['jobs']:
+            person.refused(repair)
+        person.deployed(good)
+        person.type(commands[-1])
+    answers(app, registry.digest(registry.canonical(good)))
     if app == DATABASE:
         backup()
-    return steps
+    return person.steps
 
 
 def mended(app, operation):
-    """Make this guest usable for the next case, without Core. Never a way for a real host."""
+    """Make this guest usable after a case that FAILED, without Core. Never a way for a real host."""
     stopped = action(app, 'stop')
     if not stopped.get('ok'):
         raise ValueError('stop failed: ' + json.dumps(stopped))
@@ -905,22 +996,6 @@ def mended(app, operation):
             path.unlink()
     (STATE / 'reconciliations').mkdir(mode=0o700, exist_ok=True)
     write(STATE / 'reconciliations' / (operation + '.json'), registry.canonical({'resolved_by': stopped['operation_id']}))
-
-
-def recovery_evidence(app, operation, value):
-    """A failed or uncertain job needs an owner who says that the data is good."""
-    record = installed(app)
-    reason = (value['return'] or {}).get('reason') or 'job'
-    if not reason.startswith('job') or record['operation_id'] != operation:
-        return {}
-    contract = json.loads((STATE / 'releases' / (record['release_digest'][7:] + '.json')).read_bytes())['stateful_contract']
-    body = registry.canonical({'kind': 'komizo.recovery-evidence', 'version': 1, 'application': app, 'instance': 'production',
-        'operation_id': operation, 'release_digest': record['release_digest'], 'action': 'forward', 'schema_version': 1,
-        'data_revision': contract['data_revision'], 'credential_revision': contract['credential_revision'],
-        'created_at': int(time.time())})
-    (STATE / 'recovery-evidence').mkdir(mode=0o700, exist_ok=True)
-    write(STATE / 'recovery-evidence' / (operation + '.json'), body)
-    return {'recovery_evidence': registry.digest(body)}
 
 
 def interrupted(name):
@@ -947,6 +1022,18 @@ def interrupted(name):
     note(name + ': ' + operation['phase'] + ' then ' + restarted['phase'])
 
 
+def login():
+    """The owner reaches this guest as any other host: with a key, and with a known host key."""
+    OWNER.mkdir(mode=0o700, exist_ok=True)
+    secret = Path('/root/.ssh/id_ed25519')
+    run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(secret)])
+    with Path('/root/.ssh/authorized_keys').open('ab') as output:
+        output.write(b'\n' + secret.with_suffix('.pub').read_bytes())
+    host = Path('/etc/ssh/ssh_host_ed25519_key.pub').read_text().split()
+    write('/root/.ssh/known_hosts', (HOST + ' ' + ' '.join(host[:2]) + '\n').encode())
+    run(['komizo', 'status', '--host', HOST])
+
+
 def bootstrap():
     directory = Path('/etc/komizo')
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -957,6 +1044,7 @@ def bootstrap():
     write(directory / 'preview-tls.json', {'kind': 'komizo.preview-tls', 'version': 1,
         'domains': [{'registered_domain': 'example.net', 'max_new_names_per_seven_days': 10}]})
     run([BINARY, 'install', '--authorized-keys', str(ROOT / 'submission.pub')], timeout=240)
+    login()
     with Path('/etc/hosts').open('a') as output:
         output.write('127.0.0.1 ' + ' '.join([PLAIN + '.localhost', DATABASE + '.localhost', FRESH + '.localhost', LAST + '.localhost',
             PREVIEW + '.preview.localhost']) + '\n')
@@ -994,8 +1082,7 @@ def reset(app):
     trail = [action(app, 'stop')] if current else []
     for value in blocked:
         operation = value['operation_id']
-        evidence = {'return': journal(operation, 'return.json')}
-        trail.append(action(app, 'recover', operation=operation, **(recovery_evidence(app, operation, evidence) if app == DATABASE else {})))
+        trail.append(action(app, 'recover', operation=operation))
         if not trail[-1].get('ok'):
             mended(app, operation)
     trail = [[value.get('phase'), (journal(value.get('operation_id', '-'), 'failure.json') or {}).get('context')] for value in trail]
@@ -1016,6 +1103,8 @@ def cases(kind='failures'):
 def evidence():
     value = report()
     value['containers'] = podman('ps', '--all', '--format', '{{.Names}} {{.Status}}', ok=False).stdout.decode()[-8192:]
+    # A reset of the guest can cut the last line off.
+    value['answers'] = [json.loads(line) for line in ANSWERS.read_text().splitlines() if line.endswith('}')]
     print(json.dumps(value, sort_keys=True))
 
 
