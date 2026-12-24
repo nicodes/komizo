@@ -15,7 +15,7 @@ use super::{
     validation::*,
 };
 use anyhow::{Result, anyhow, ensure};
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// How many failed operations in a row are read.
 const HISTORY: usize = 256;
@@ -171,8 +171,10 @@ fn prove(facts: &mut impl Facts) -> Result<bool, Verdict> {
             let named = observe(facts, Refusal::MigrationsMissing, |f| f.names_migrations())?;
             require(named, Refusal::MigrationsMissing)?;
         } else {
-            let failed = jobs.contains(&JobEnd::Failed);
-            require(!(failed && data), Refusal::ContractMissing)?;
+            // Nothing says what a job that ran, also with success, did to the
+            // data, and whether the corrected release knows it.
+            let ran = jobs.iter().any(|end| *end != JobEnd::NeverStarted);
+            require(!(ran && data), Refusal::ContractMissing)?;
         }
     }
 
@@ -266,6 +268,40 @@ fn holding(store: &Store, installed: &Installed) -> Result<Vec<(Operation, i64)>
     Ok(found)
 }
 
+/// A deployment of this instance may try a repair. The proofs come later,
+/// before its first effect.
+pub(super) fn admits(store: &Store, installed: &Installed) -> Result<bool> {
+    let Some(held) = held(store, installed)? else {
+        return Ok(false);
+    };
+    Ok(waiting(store, installed, &held, &[])?.is_some())
+}
+
+/// The repairs of this operation that did not finish, oldest first.
+pub(super) fn unfinished_repairs(store: &Store, held: &Operation) -> Result<Vec<Operation>> {
+    let mut repairs = Vec::new();
+    for id in store.operation_ids()? {
+        let operation = store.operation(&id)?;
+        if operation.application != held.application
+            || operation.instance != held.instance
+            || operation.ok
+            || !operation.terminal()
+            || return_record::resumes(store, &id)?.as_ref() != Some(&held.operation_id)
+        {
+            continue;
+        }
+        let at = return_record::admission(store, &id)?["evidence"]["admitted_at"]
+            .as_i64()
+            .ok_or_else(|| anyhow!("internal operation has no time"))?;
+        repairs.push((at, operation));
+    }
+    repairs.sort_by_key(|(at, _)| *at);
+    Ok(repairs
+        .into_iter()
+        .map(|(_, operation)| operation)
+        .collect())
+}
+
 /// An owner stops or removes the instance, so no deployment starts it again.
 pub(super) fn end(store: &Store, installed: &Installed) -> Result<()> {
     for (operation, _) in holding(store, installed)? {
@@ -274,7 +310,7 @@ pub(super) fn end(store: &Store, installed: &Installed) -> Result<()> {
     Ok(())
 }
 
-fn names_new(operation: &Operation, installed: &Installed) -> bool {
+pub(super) fn names_new(operation: &Operation, installed: &Installed) -> bool {
     operation.operation_id == installed.operation_id
         && operation.release_digest == installed.release_digest
 }
@@ -422,12 +458,31 @@ fn work(document: &ReleaseDocument, job: &str) -> Result<Vec<u8>> {
     let mut settings = container.clone();
     settings.artifact.clear();
     settings.needs.clear();
-    // Many releases give their own commit to each container.
-    settings
-        .environment
-        .retain(|_, value| *value != document.release.source.revision);
-    let settings: Value = serde_json::to_value(settings)?;
+    let settings = serde_json::to_string(&settings)?;
+    let settings = without_commit(&settings, &document.release.source.revision);
     canonical(&json!({"image":config_digest,"settings":settings}))
+}
+
+/// Many releases give their own commit to each container, also in a longer
+/// text or in a short form. That alone does not make a job new. A text that
+/// only looks like the commit makes two jobs equal, and that is the safe side.
+fn without_commit(settings: &str, commit: &str) -> String {
+    const SHORT: usize = 7;
+    let Some(short) = commit.get(..SHORT) else {
+        return settings.to_owned();
+    };
+    let mut parts = settings.split(short);
+    let mut result = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        let more = part
+            .bytes()
+            .zip(commit.bytes().skip(SHORT))
+            .take_while(|(a, b)| a == b)
+            .count();
+        result.push_str("commit");
+        result.push_str(&part[more..]);
+    }
+    result
 }
 
 /// The corrected release names each migration of the installed release. The

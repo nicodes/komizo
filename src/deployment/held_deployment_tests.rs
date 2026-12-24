@@ -1,5 +1,6 @@
 use super::{super::return_record::Goal, super::return_record::Return, *};
 use anyhow::anyhow;
+use serde_json::Value;
 
 const PROVEN: [&str; 14] = [
     "installed",
@@ -233,7 +234,7 @@ fn a_failed_job_must_be_there_and_must_be_new() {
 }
 
 #[test]
-fn a_failed_job_on_production_data_needs_a_contract() {
+fn a_job_that_ran_on_production_data_needs_a_contract() {
     let without = |jobs: Vec<JobEnd>, production| {
         verdict(Fake {
             contract: false,
@@ -247,12 +248,18 @@ fn a_failed_job_on_production_data_needs_a_contract() {
         without(vec![JobEnd::Failed], true),
         refused(Refusal::ContractMissing)
     );
+    // Also after a job that passed: nothing says that the corrected release
+    // knows what it did.
+    assert_eq!(
+        without(vec![JobEnd::NeverStarted, JobEnd::Completed], true),
+        refused(Refusal::ContractMissing)
+    );
     assert_eq!(
         without(vec![JobEnd::Failed], false),
         Verdict::Repair { backup: false }
     );
     assert_eq!(
-        without(vec![JobEnd::Completed], true),
+        without(vec![JobEnd::NeverStarted], true),
         Verdict::Repair { backup: true }
     );
 }
@@ -719,6 +726,64 @@ fn a_job_is_new_only_with_another_image_or_other_settings() {
         }),
         Correction::Missing
     );
+}
+
+#[test]
+fn a_commit_inside_a_longer_text_does_not_make_a_job_new() {
+    let host = Host::new();
+    let with = |n: char, text: &dyn Fn(&str) -> String| {
+        release(|r| {
+            commit(r, n);
+            let job = &mut r["workload"]["jobs"]["migrate"];
+            job["environment"]["BUILD"] = json!(text(&n.to_string().repeat(40)));
+            job["command"] = json!(["/app/server", "migrate", text(&n.to_string().repeat(40))]);
+        })
+    };
+    let texts: [&dyn Fn(&str) -> String; 4] = [
+        &|commit| commit.to_owned(),
+        &|commit| format!("mailroom-{commit}-release"),
+        &|commit| format!("v1.2.3+{}", &commit[..7]),
+        &|commit| format!("{}/{commit}", &commit[..12]),
+    ];
+    for (number, text) in texts.into_iter().enumerate() {
+        let failed = with('a', text);
+        host.store.save_release(&failed).unwrap();
+        host.receipt('2', "migrate", &failed, 7);
+        let receipts = jobs::receipts(&host.store, "mailroom", "production").unwrap();
+        let judge =
+            |document: &ReleaseDocument| correction(&host.store, &receipts, document).unwrap();
+        assert_eq!(judge(&with('b', text)), Correction::Same, "{number}");
+        let other = with('b', &|commit| format!("{} safe", text(commit)));
+        assert_eq!(judge(&other), Correction::New, "{number}");
+    }
+}
+
+#[test]
+fn only_the_unfinished_repairs_of_this_operation_are_listed_in_order() {
+    let host = Host::new();
+    let document = release(|_| {});
+    let operation = host.held('2', &document, None);
+    for (n, target, phase, at) in [
+        ('5', '2', "failed", 30),
+        ('6', '2', "failed", 20),
+        ('7', '2', "ready", 10),
+        ('8', '3', "failed", 10),
+        ('9', '2', "jobs", 40),
+    ] {
+        host.operation(n, ("recover", phase), &document, None);
+        host.journal(
+            n,
+            "admission.json",
+            json!({"kind":"komizo.admission","version":1,"operation_id":id(n),
+                "action":"recover","internal":true,"target_operation":id(target),
+                "evidence":{"authority":"controller","admitted_at":at}}),
+        );
+    }
+    // A recovery by an owner is not a repair.
+    host.operation('a', ("recover", "failed"), &document, None);
+    let found = unfinished_repairs(&host.store, &operation).unwrap();
+    let names = found.into_iter().map(|o| which(Some(o)).unwrap());
+    assert_eq!(names.collect::<Vec<_>>(), ['6', '5']);
 }
 
 #[test]

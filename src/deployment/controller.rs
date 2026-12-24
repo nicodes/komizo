@@ -24,7 +24,7 @@ pub struct Job {
     pub admitted_at: i64,
     /// Not a request: Core finishes an operation that a stop interrupted.
     pub internal: bool,
-    policy_digest: String,
+    pub(super) policy_digest: String,
     _guard: Guard,
     response: mpsc::SyncSender<(Operation, Option<Diagnostic>)>,
 }
@@ -365,9 +365,43 @@ fn record_admission(
 /// when it runs.
 const RESUME_QUEUE: Duration = Duration::from_secs(24 * 3600);
 
-/// Queue the internal operation that finishes one interrupted operation. It
-/// uses the action `recover`, which every Core knows, and its own identity. The
-/// record of the interrupted operation does not change.
+/// Record an operation of Komizo itself that finishes `target`. It uses the
+/// action `recover`, which every Core knows, and its own identity. The record
+/// of `target` does not change.
+pub(super) fn internal(
+    store: &Store,
+    target: &Operation,
+    policy: &Policy,
+    policy_digest: &str,
+    installed: Option<&Installed>,
+) -> Result<(Operation, i64)> {
+    let (at, id) = (now()?, store::identity()?);
+    let operation = Operation {
+        kind: "komizo.operation".into(),
+        version: 1,
+        operation_id: id.clone(),
+        application: target.application.clone(),
+        instance: target.instance.clone(),
+        release_digest: target.release_digest.clone(),
+        phase: "admitted".into(),
+        ok: false,
+        previous_release_digest: installed.map(|r| r.release_digest.clone()),
+        reconciliation_required: false,
+        backup: None,
+    };
+    record_admission(
+        store,
+        &operation,
+        &json!({"kind":"komizo.admission","version":1,"operation_id":id,"action":"recover",
+            "internal":true,"policy_digest":policy_digest,"target_operation":target.operation_id,
+            "evidence":{"authority":"controller","admitted_at":at},"remove_volumes":null}),
+        policy,
+        installed,
+    )?;
+    Ok((operation, at))
+}
+
+/// Queue the internal operation that finishes one interrupted operation.
 fn resume(
     backend: &dyn Backend,
     store: &Store,
@@ -387,34 +421,13 @@ fn resume(
         "the interrupted operation is finished"
     );
     let (policy, policy_digest) = policy(policies, application)?;
-    let (at, id) = (now()?, store::identity()?);
+    let installed = store.installed(application, instance)?;
+    let (operation, at) = internal(store, target, &policy, &policy_digest, installed.as_ref())?;
+    let id = operation.operation_id;
     let request: Request = serde_json::from_value(json!({"kind":"komizo.request","version":1,
         "authority":"owner","application":application,"instance":instance,"action":"recover",
         "release_digest":target.release_digest,"operation":target.operation_id,
         "nonce":store::identity()?,"issued_at":at,"expires_at":at + 120}))?;
-    let installed = store.installed(application, instance)?;
-    let operation = Operation {
-        kind: "komizo.operation".into(),
-        version: 1,
-        operation_id: id.clone(),
-        application: application.clone(),
-        instance: instance.clone(),
-        release_digest: target.release_digest.clone(),
-        phase: "admitted".into(),
-        ok: false,
-        previous_release_digest: installed.as_ref().map(|r| r.release_digest.clone()),
-        reconciliation_required: false,
-        backup: None,
-    };
-    record_admission(
-        store,
-        &operation,
-        &json!({"kind":"komizo.admission","version":1,"operation_id":id,"action":"recover",
-            "internal":true,"policy_digest":policy_digest,"target_operation":target.operation_id,
-            "evidence":{"authority":"controller","admitted_at":at},"remove_volumes":null}),
-        &policy,
-        installed.as_ref(),
-    )?;
     let (response, _nobody) = mpsc::sync_channel(1);
     sender
         .send(Job {
@@ -508,6 +521,14 @@ impl Coordinator {
                                     &job.request.application,
                                     &job.request.instance,
                                 )?;
+                                if job.request.action != "recover"
+                                    && let Some(installed) = worker_store.installed(
+                                        &job.request.application,
+                                        &job.request.instance,
+                                    )?
+                                {
+                                    super::held_deployment::end(&worker_store, &installed)?;
+                                }
                             }
                             backend.execute(&worker_store, &policy, &job, &mut operation)?;
                             ensure!(
@@ -977,6 +998,14 @@ impl Coordinator {
         }
         if request.authority == "owner"
             && ["recover", "stop", "secret-set"].contains(&request.action.as_str())
+        {
+            return Ok(());
+        }
+        if request.action == "deploy"
+            && let Some(installed) = self
+                .store
+                .installed(&request.application, &request.instance)?
+            && super::held_deployment::admits(&self.store, &installed)?
         {
             return Ok(());
         }
