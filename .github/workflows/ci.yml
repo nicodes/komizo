@@ -22,6 +22,7 @@ on:
         type: string
 
 permissions: {}
+cache-mode: read
 
 env:
   MISE_LOCKED: 'true'
@@ -43,12 +44,6 @@ jobs:
             platform: Linux
             arch: arm64
             target: aarch64-unknown-linux-musl
-            timeout_minutes: 60
-          - id: 1-Darwin-x86_64
-            runner: macos-15-intel
-            platform: Darwin
-            arch: x86_64
-            target: x86_64-apple-darwin
             timeout_minutes: 60
           - id: 1-Darwin-arm64
             runner: macos-26
@@ -81,6 +76,8 @@ jobs:
         with:
           task: prepare-merge
       - uses: ./.akros
+        with:
+          cache: ${{ matrix.target == 'x86_64-apple-darwin' && 'cargo-target' || '' }}
       - uses: ./.github/actions/build-native
         id: native
         with:
@@ -98,6 +95,39 @@ jobs:
       - name: Record the successful native attempt
         id: native-attempt
         run: printf 'attempt=%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+  build-test-darwin-x86-64:
+    name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Build and test (Darwin-x86_64)
+    if: >-
+      ${{ !(github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == ''))
+          && github.event.pull_request.draft != true }}
+    strategy: &intel-strategy
+      fail-fast: false
+      matrix:
+        include:
+          - id: 1-Darwin-x86_64
+            runner: macos-15-intel
+            platform: Darwin
+            arch: x86_64
+            target: x86_64-apple-darwin
+            timeout_minutes: 60
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    env: &intel-env
+      CARGO_TARGET_DIR: ${{ github.workspace }}/.artifacts/rust-target
+    permissions:
+      contents: read
+    steps: *native-steps
+  build-test-darwin-x86-64-main:
+    name: Main - Build and test (Darwin-x86_64)
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && inputs.head == '')
+    cache-mode: write
+    strategy: *intel-strategy
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout_minutes }}
+    env: *intel-env
+    permissions:
+      contents: read
+    steps: *native-steps
   build-test-linux-x86-64:
     name: ${{ github.event.pull_request.draft == true && 'Draft - ' || '' }}Build and test (Linux-x86_64)
     if: github.event.pull_request.draft != true
