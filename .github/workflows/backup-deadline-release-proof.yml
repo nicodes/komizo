@@ -11,7 +11,7 @@ env:
   RELEASE_TAG: v0.10.3
   RELEASE_SOURCE: ab3ae457ab22c143314414e69ff78332105a5e1f
   RELEASE_TREE: b736331d55c57129bc4a515d6d150d7ac102a25c
-  PROOF_SOURCE: 506e61fedc8c73e922e89da1f46d33fd71e131b3
+  PROOF_SOURCE: 2f153668d6571e6a58be00c06fc19cd2326fdec9
   EXPECTED_CORE_SHA256: d828a734e6c05ecb75b966a59b68d6a1e193152a8aee9c91ba119b185ce01e22
 
 jobs:
@@ -76,7 +76,12 @@ jobs:
             and (.checks | all(. == "passed"))
             and .checks.deployment_after_a_stopped_backup == "passed"
             and .checks.deployment_after_a_stopped_backup_survives_reboot == "passed"
-            and (.deployment_after_timeout | .backup_operation != .deployment_operation)
+            and (.deployment_after_timeout |
+              [.baseline_backup_operation, .backup_operation, .deployment_operation] as $operations
+              | .backup_phase == "failed" and .backup_pointer_preserved == true and .deployment_phase == "ready"
+              and .backup_reconciliation_required == false and .deployment_reconciliation_required == false
+              and ($operations | all(type == "string" and test("^[a-f0-9]{32}$")))
+              and ($operations | unique | length) == 3)
           ' backup-deadline-evidence/backup-deadline-proof.json
           jq -e '.owned_guest_removed and .private_storage_removed' backup-deadline-evidence/cleanup.json
       - uses: actions/upload-artifact@v7
