@@ -16,13 +16,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          fetch-depth: 2
+          fetch-depth: 0
           persist-credentials: false
       - name: Select the exact candidate
         run: |
-          git checkout --detach HEAD^
-          test "$(git rev-parse HEAD)" = 721075a48b5fe5a1fdd0080ec6cc6d6adf9dc04b
-          echo "NATIVE_HOST_SOURCE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          candidate=721075a48b5fe5a1fdd0080ec6cc6d6adf9dc04b
+          git checkout --detach "$candidate"
+          test "$(git rev-parse HEAD)" = "$candidate"
+          echo "NATIVE_HOST_SOURCE=$candidate" >> "$GITHUB_ENV"
       - uses: ./.akros
       - uses: ./.github/actions/host-tools
       - name: Build Core and fetch the pinned proxy
@@ -30,7 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
           mise exec -- rustup target add x86_64-unknown-linux-musl
           mise exec -- cargo build --locked --release -j 4 --bin komizo-box --target x86_64-unknown-linux-musl
-          mise exec -- python3 -I -B tests/support/native_proxy.py fetch --platform Linux/x86_64
+          mise exec -- python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
       - name: Prove backup timeout and restart on the disposable guest
         run: |
           mise exec -- python3 -I -B tests/support/native_host_vm.py \
