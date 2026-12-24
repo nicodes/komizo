@@ -149,8 +149,8 @@ fn make_backup(
 ) -> Result<()> {
     let store = host.store;
     let own = operation.operation_id.clone();
-    // The new backup replaces the pointer. An owner can still find the backup
-    // from before the failed deployment, because Komizo deletes no export.
+    // The new backup replaces the pointer. Keep the old pointer so the owner
+    // can find the export from before the failed deployment.
     if let Some(body) = read_backup_pointer(store, installed)? {
         store::atomic(
             &store

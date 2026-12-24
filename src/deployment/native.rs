@@ -4794,13 +4794,18 @@ fn backup_pointer(store: &Store, installed: &Installed) -> Result<PathBuf> {
     )))
 }
 
-/// The checksum of the backup pointer, or `None` when there is none.
-fn backup_pointer_digest(store: &Store, installed: &Installed) -> Result<Option<String>> {
+/// The protected backup pointer, if the instance has one.
+fn read_backup_pointer(store: &Store, installed: &Installed) -> Result<Option<Vec<u8>>> {
     let path = backup_pointer(store, installed)?;
     if !path.try_exists()? {
         return Ok(None);
     }
-    Ok(Some(document_digest(&store::read_protected(&path, 4096)?)))
+    Ok(Some(store::read_protected(&path, 4096)?))
+}
+
+/// The checksum of the backup pointer, or `None` when there is none.
+fn backup_pointer_digest(store: &Store, installed: &Installed) -> Result<Option<String>> {
+    Ok(read_backup_pointer(store, installed)?.map(|body| document_digest(&body)))
 }
 
 /// A requested backup on its own. A failure that provably left nothing
