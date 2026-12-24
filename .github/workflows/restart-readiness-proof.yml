@@ -1,0 +1,68 @@
+name: Restart readiness proof
+on:
+  push:
+    branches: [proof/211-restart-readiness-on-512]
+
+permissions: {}
+
+env:
+  MISE_LOCKED: 'true'
+  TRIAL_BASE: f9a35807adab20c5b36383ef487683b0ca954bc1
+  TRIAL_CANDIDATE: ac22c5bbbef787d5ee25627c13ca47f099e066c3
+  TRIAL_CANDIDATE_TREE: cf637ded5a2bbbb8d4b004c396710ba0a17d2750
+  TRIAL_SOURCE: d4586c1f15917c6fd72eeb5d045c044a4c920e56
+  TRIAL_SOURCE_TREE: def0fc2ee8147af2f434fbf6529acfeaa3985a96
+
+concurrency:
+  group: restart-readiness-proof-on-512
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    name: Repeat crashes and cancel one open readiness wait
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TRIAL_SOURCE }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check the trial inputs
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD HEAD^ HEAD^^)" = "$(printf '%s\n' "$TRIAL_SOURCE" "$TRIAL_CANDIDATE" "$TRIAL_BASE")"
+          test "$(git rev-parse 'HEAD^{tree}' 'HEAD^^{tree}')" = "$(printf '%s\n' "$TRIAL_SOURCE_TREE" "$TRIAL_CANDIDATE_TREE")"
+          git log -3 --format='Trial commit %H tree %T %s'
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Build Core with fault points
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          nice -n 10 cargo build --locked --release --jobs 4 --features fault-injection --bin komizo-box --bin komizo --target x86_64-unknown-linux-musl
+          python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
+      - name: Run the one-core guest proof
+        run: |
+          nice -n 10 mise exec -- bash -eu -s <<'SCRIPT'
+          target="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release"
+          sha256sum "$target/komizo-box" "$target/komizo" .artifacts/native-proxy/caddy_Linux_x86_64.json
+          exec python3 -I -B tests/support/native_host_return.py --repeat-crashes \
+            --binary "$target/komizo-box" --client "$target/komizo" \
+            --proxy-binary .artifacts/native-proxy/caddy_Linux_x86_64 \
+            --proxy-receipt .artifacts/native-proxy/caddy_Linux_x86_64.json
+          SCRIPT
+      - name: Keep the guest evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: restart-readiness-evidence
+          path: |
+            .artifacts/native-return/*.json
+            .artifacts/native-return/*.log
+            .artifacts/native-return/*.md
+          if-no-files-found: warn
+          retention-days: 14
