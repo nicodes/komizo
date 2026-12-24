@@ -548,6 +548,9 @@ CASES = {
         'refused, then maintained', None, act=lambda: secret_grant_refused()),
     'changed-policy-return': case('23', FRESH, 'the policy gets other limits, a deployment returns, the service is killed',
         'returned, then maintained', None, act=lambda: returned_then_maintained()),
+    # The backup changed nothing, so only its owner's requests wait.
+    'unfinished-backup': case('24', DATABASE, 'a backup waits for its owner; services are killed, and one is paused',
+        'maintained, then recovered', None, act=lambda: unfinished_backup()),
 }
 
 
@@ -833,6 +836,68 @@ def returned_then_maintained():
         if memory_limit(app) != limit:
             raise ValueError('maintenance applied other limits')
         return {'seconds after the return': seconds, 'memory limit after the return': limit}
+
+
+def unfinished_backup():
+    app, facts = DATABASE, {}
+    record, before = installed(app), rows()
+    # A file that nobody expects: Core cannot prove that the backup left nothing behind.
+    program = (b'#!/usr/bin/python3\nimport json, pathlib, sys\n'
+        b'request = json.load(sys.stdin)\n'
+        b"(pathlib.Path(request['output_directory']) / 'foreign').write_text('x')\nsys.exit(3)\n")
+    path = ROOT / 'capture-foreign.py'
+    write(path, program, 0o700)
+    with KeptPolicy(app):
+        change_policy(app, lambda value: value['backup'].update(program=str(path), sha256=registry.digest(program)))
+        result = action(app, 'backup')
+    if result.get('phase') != 'needs_reconciliation':
+        raise ValueError('the backup does not wait for its owner: ' + json.dumps(result))
+    operation = result['operation_id']
+    def expect(active):
+        seen = stated(app)
+        value = seen['maintenance']
+        if (value['active'] is not active or [item['operation_id'] for item in seen['unresolved_operations']] != [operation]
+                or [item.get('operation_id') for item in value['blocked']] != ([] if active else [operation])):
+            raise ValueError('status says about the maintenance: ' + json.dumps([value, seen['unresolved_operations']]))
+        return value
+    expect(True)
+    # `member` needs a completed job, so its start has one more guard.
+    for name in ['api', 'member']:
+        facts['seconds until ' + name + ' is back'] = comes_back(app, kill_service(app, name), name=name)
+    # A backup program that was killed can leave the database frozen.
+    frozen = service(app, 'postgres')
+    podman('pause', frozen['Id'])
+    facts['seconds until the paused database is back'] = comes_back(app, frozen, seconds=120, name='postgres')
+    runtime.until(lambda: rows() == before, seconds=60)
+    for kind in ['backup', 'reconcile']:
+        group = Path('/sys/fs/cgroup/komizo/control') / f'komizo-{kind}-{operation}.service'
+        group.mkdir()
+        program = subprocess.Popen(['sleep', '600'])
+        try:
+            (group / 'cgroup.procs').write_text(str(program.pid))
+            facts[f'{kind} task group is populated'] = expect(False)
+            dead = kill_service(app)
+            time.sleep(20)
+            if service(app)['State']['Running']:
+                raise ValueError(f'a service came back while the {kind} task group was populated')
+        finally:
+            program.kill()
+            program.wait()
+            runtime.until(lambda: 'populated 0' in (group / 'cgroup.events').read_text(), seconds=10)
+            group.rmdir()
+        facts[f'seconds after the {kind} task group is empty'] = comes_back(app, dead)
+        expect(True)
+    if installed(app) != record:
+        raise ValueError('maintenance changed the installed record')
+    refused = deploy(database(label('good')))
+    if refused.get('kind') != 'komizo.error':
+        raise ValueError('an unfinished backup admitted a deployment: ' + json.dumps(refused))
+    recovered = action(app, 'recover', operation=operation)
+    seen = stated(app)
+    if not recovered.get('ok') or seen['unresolved_operations'] or not seen['maintenance']['active']:
+        raise ValueError('recover failed: ' + json.dumps([recovered, seen['maintenance']]))
+    backup()
+    return facts
 
 
 def act(name, selected):

@@ -748,14 +748,25 @@ pub fn status() -> Result<Value> {
             .collect::<BTreeMap<_, _>>();
         // A policy that cannot be used must not hide the other applications.
         let present = super::present_policy::observe(&store, &document, &installed);
+        let effects = unresolved
+            .iter()
+            .map(|operation| {
+                (
+                    operation,
+                    super::unfinished::effect(&store, operation, &installed),
+                )
+            })
+            .collect::<Vec<_>>();
         let eligible = super::native::maintenance_eligible(
             &installed,
             &store.operation(&installed.operation_id)?,
-            !unresolved.is_empty(),
+            effects
+                .iter()
+                .any(|(_, effect)| *effect != super::unfinished::Effect::None),
             controller::now()?,
         );
         let maintained =
-            super::present_policy::maintenance(&installed, &unresolved, eligible, &present);
+            super::present_policy::maintenance(&installed, &effects, eligible, &present);
         let available = present
             .policy
             .as_ref()
