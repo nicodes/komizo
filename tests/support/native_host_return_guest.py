@@ -422,7 +422,7 @@ def fill_disk():
 # ----- cases -----
 
 def case(row, app, how, end, build, *, faults=(), reason=None, seconds=180, act=None, watch=None, clean=None,
-         stopped=False, instance='production', final=False, then=None, kept=None):
+         stopped=False, instance='production', then=None, kept=None):
     return locals()
 
 
@@ -517,12 +517,12 @@ CASES = {
         lambda n: unhealthy(database(n, contract='2')), reason='data_may_have_changed', stopped=True),
     'preview-unhealthy': case('11', PLAIN, 'a new release of a preview is unhealthy', RETURNED,
         lambda n: preview(n, unhealthy), instance=PREVIEW),
-    # Without a data contract no owner evidence exists for a failed job, so
-    # today nothing repairs these two. They are the last ones of their application.
+    # Without a data contract no owner evidence exists for a failed job. The
+    # next correct deployment repairs these two.
     'plain-job-fails': case('10', PLAIN, 'the job exits with 7', HELD, lambda n: plain(n, command='exit 7'),
-        reason='job_failed', final=True),
+        reason='job_failed'),
     'last-job-fails': case('20', LAST, 'the job of the first release exits with 7', HELD,
-        lambda n: plain(n, app=LAST, command='exit 7'), reason='job_failed', final=True),
+        lambda n: plain(n, app=LAST, command='exit 7'), reason='job_failed'),
     'pg-disk-full': case('18', DATABASE, 'the disk is full while the job runs', 'interrupted',
         lambda n: database(n, after='sleep 12'), watch='disk'),
 }
@@ -788,11 +788,9 @@ def after(name):
         if not started.get('ok'):
             raise ValueError('the prepared release does not start: ' + json.dumps(started))
         backup()
-    elif selected['final']:
-        refused = deploy(selected['build'](label('good')))
-        if refused.get('kind') != 'komizo.error':
-            raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
-        facts['owner'] = 'the next deployment is refused'
+    elif end == HELD and selected['reason'] == 'job_failed' and app in {PLAIN, LAST}:
+        base(app)
+        facts['repair'] = 'the next correct deployment is ready'
     elif end in {HELD, 'interrupted'}:
         facts['owner'] = owner(app, value)
     if app == DATABASE:
@@ -854,9 +852,10 @@ def killed(app, instance='production'):
 
 
 def owner(app, value):
-    """The way that an owner has today: stop, recover, and start a correct release.
+    """The way of an owner: stop, recover, and start a correct release.
 
-    After a failed return the record names the old release, and a start brings it back too.
+    A deployment cannot repair a job without an exit code. The repairs without
+    an owner are in native_host_repair_guest.py. After a failed return the record names the old release, and a start brings it back too.
     """
     steps = []
     def step(name, result):
@@ -865,9 +864,10 @@ def owner(app, value):
             raise ValueError('owner step ' + name + ' failed: ' + json.dumps(result) + ' '
                 + json.dumps(journal(result.get('operation_id', '-'), 'failure.json')) + ' after ' + json.dumps(steps))
         return result
-    refused = deploy(GOOD[app](label('good')))
-    if refused.get('kind') != 'komizo.error':
-        raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
+    if (value['return'] or {}).get('reason') == 'job_uncertain':
+        refused = deploy(GOOD[app](label('good')))
+        if refused.get('phase') != 'failed' or 'job_uncertain' not in json.dumps(refused['diagnostics']):
+            raise ValueError('a deployment repaired a job without an exit code: ' + json.dumps(refused))
     operation = value['result'].get('operation_id') or value['interrupted']
     step('stop', action(app, 'stop'))
     result = action(app, 'recover', operation=operation, **recovery_evidence(app, operation, value))
@@ -947,6 +947,13 @@ def interrupted(name):
     note(name + ': ' + operation['phase'] + ' then ' + restarted['phase'])
 
 
+def first_database():
+    _, result = runtime.deploy(database(label('first')), seconds=240)
+    if not result.get('ok') or result.get('phase') != 'ready':
+        raise ValueError('the database application failed: ' + json.dumps(result))
+    backup()
+
+
 def bootstrap():
     directory = Path('/etc/komizo')
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -966,11 +973,7 @@ def bootstrap():
     policies()
     for app in [STATIC, PLAIN]:
         base(app)
-    document = database(label('first'))
-    _, result = runtime.deploy(document, seconds=240)
-    if not result.get('ok') or result.get('phase') != 'ready':
-        raise ValueError('the database application failed: ' + json.dumps(result))
-    backup()
+    first_database()
     result = accepted(PLAIN, preview(label('good')), instance=PREVIEW, ttl_seconds=3600)
     answers(PLAIN, result['release_digest'], PREVIEW)
 
