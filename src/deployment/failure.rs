@@ -99,6 +99,14 @@ pub enum Reason {
     JobNotCompleted {
         job: Option<Name>,
     },
+    /// The instance is held, and this deployment may not repair it.
+    RepairRefused {
+        operation_id: Option<Name>,
+        /// The fact that did not hold, or the step that failed.
+        refusal: &'static str,
+        /// The fact could not be observed.
+        unproven: bool,
+    },
     ActiveOperation,
     TargetChanged,
     SecretMissing {
@@ -124,6 +132,7 @@ impl Reason {
             Self::InstanceNeedsReconciliation { .. } => "instance_needs_reconciliation",
             Self::JobMustChange { .. } => "job_must_change",
             Self::JobNotCompleted { .. } => "job_not_completed",
+            Self::RepairRefused { .. } => "repair_refused",
             Self::ActiveOperation => "active_operation",
             Self::TargetChanged => "target_changed",
             Self::SecretMissing { .. } => "secret_missing",
@@ -200,6 +209,19 @@ impl Reason {
             Self::JobMustChange { job } | Self::JobNotCompleted { job } => {
                 if let Some(job) = named(job) {
                     put("job", job);
+                }
+            }
+            Self::RepairRefused {
+                operation_id,
+                refusal,
+                unproven,
+            } => {
+                if let Some(id) = named(operation_id) {
+                    put("operation_id", id);
+                }
+                put("refusal", json!(refusal));
+                if *unproven {
+                    put("proof", json!("unavailable"));
                 }
             }
             Self::SecretMissing { alias } => {

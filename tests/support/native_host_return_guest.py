@@ -1075,6 +1075,11 @@ def after(name):
         if not started.get('ok'):
             raise ValueError('the prepared release does not start: ' + json.dumps(started))
         backup()
+    elif end == HELD and selected['reason'] == 'job_failed' and app in {PLAIN, LAST}:
+        # A release without the failed job would hide what the job left undone.
+        accepted(app, plain(label('good'), app=app, command='true'))
+        base(app)
+        facts['repair'] = 'the next correct deployment is ready'
     elif end in {HELD, 'interrupted'}:
         facts['owner'] = owner(app, value, selected['gone'])
     if app == DATABASE:
@@ -1190,11 +1195,11 @@ class Owner:
                 raise ValueError('another end of the job is recorded: ' + json.dumps(shown['jobs']))
         return repair, commands[last + 1:]
 
-    def deployed(self, document):
-        """The deployment that the text asks for. The printed `start` follows it."""
+    def deployed(self, document, phase='prepared_stopped'):
+        """The deployment that the text asks for, with its expected end."""
         result = deploy(document)
         self.steps.append({'deployment': result.get('phase'), 'ok': result.get('ok')})
-        if result.get('phase') != 'prepared_stopped':
+        if result.get('phase') != phase or not result.get('ok'):
             raise ValueError('the deployment of the owner: ' + json.dumps(result) + ' after ' + json.dumps(self.steps))
         return result['release_digest']
 
@@ -1209,7 +1214,7 @@ class Owner:
         self.steps.append({'the same release again': reasons[0]})
 
 
-def owner(app, value, gone=False):
+def owner(app, value, gone=False, *, prove_refusal=True):
     """Bring a held instance back with nothing but the printed commands, until its page answers."""
     person = Owner(app)
     operation = value['result'].get('operation_id') or value['interrupted']
@@ -1217,9 +1222,11 @@ def owner(app, value, gone=False):
         jobs = [key for key, item in containers(app).items() if '-job-' in item['name'] and item['state'] != 'running']
         latest = max(jobs, key=lambda key: json.loads(podman('container', 'inspect', key).stdout)[0]['Created'])
         podman('rm', '--', latest)
-    refused = deploy(GOOD[app](label('good')))
-    if refused.get('kind') != 'komizo.error' or operation not in json.dumps(refused['diagnostics']):
-        raise ValueError('a held instance admitted a deployment: ' + json.dumps(refused))
+    if prove_refusal and (value['return'] or {}).get('reason') == 'job_uncertain':
+        refused = deploy(GOOD[app](label('good')))
+        facts = [line.get('facts', {}).get('refusal') for line in refused.get('diagnostics', [])]
+        if refused.get('phase') != 'failed' or facts != ['job_uncertain']:
+            raise ValueError('a deployment repaired a job without an exit code: ' + json.dumps(refused))
     repair, commands = person.recover(operation)
     if gone and repair['logs']:
         raise ValueError('the lost container has a log: ' + json.dumps(repair))
@@ -1236,16 +1243,22 @@ def owner(app, value, gone=False):
             failed = json.loads(out)
             if 'What to do:' not in text:
                 raise ValueError('the client does not explain the failed start: ' + text)
-            _, commands = person.recover(failed['operation_id'])
-            stop = next(command for command in commands if command.startswith('komizo stop '))
-            person.type(stop)
-            person.deployed(good)
-            person.type(commands[-1])
+            next_repair, commands = person.recover(failed['operation_id'])
+            if next_repair.get('deployment_activates'):
+                person.deployed(good, 'ready')
+            else:
+                stop = next(command for command in commands if command.startswith('komizo stop '))
+                person.type(stop)
+                person.deployed(good)
+                person.type(commands[-1])
     else:
         if repair['jobs']:
             person.refused(repair)
-        person.deployed(good)
-        person.type(commands[-1])
+        if repair.get('deployment_activates'):
+            person.deployed(good, 'ready')
+        else:
+            person.deployed(good)
+            person.type(commands[-1])
     answers(app, registry.digest(registry.canonical(good)))
     if app == DATABASE:
         backup()
@@ -1301,6 +1314,13 @@ def login():
     run(['komizo', 'status', '--host', HOST])
 
 
+def first_database():
+    _, result = runtime.deploy(database(label('first')), seconds=240)
+    if not result.get('ok') or result.get('phase') != 'ready':
+        raise ValueError('the database application failed: ' + json.dumps(result))
+    backup()
+
+
 def bootstrap():
     directory = Path('/etc/komizo')
     directory.mkdir(mode=0o700, exist_ok=True)
@@ -1321,11 +1341,7 @@ def bootstrap():
     policies()
     for app in [STATIC, PLAIN]:
         base(app)
-    document = database(label('first'))
-    _, result = runtime.deploy(document, seconds=240)
-    if not result.get('ok') or result.get('phase') != 'ready':
-        raise ValueError('the database application failed: ' + json.dumps(result))
-    backup()
+    first_database()
     result = accepted(PLAIN, preview(label('good')), instance=PREVIEW, ttl_seconds=3600)
     answers(PLAIN, result['release_digest'], PREVIEW)
 
