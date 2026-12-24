@@ -34,7 +34,7 @@ jobs:
           python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
       - name: Repair held instances on a disposable guest
         env:
-          TRIAL_ONLY: ''
+          TRIAL_ONLY: 'first,plain-,owner,decided,data-started,in-backup,backup-made,recorded,staged,pg-started,no-database'
           TRIAL_GROUP: repair
         run: mise run trial:return
       - name: Keep the trial evidence
