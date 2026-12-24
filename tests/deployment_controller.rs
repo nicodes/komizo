@@ -1009,6 +1009,81 @@ fn an_unsettled_backup_or_a_settled_marker_outside_a_backup_still_blocks() {
     assert!(operation.reconciliation_required);
 }
 
+/// Fails in `phase` after its first effects, and has proven or not proven that
+/// the previous release runs again.
+struct Returning {
+    returned: bool,
+    phase: &'static str,
+}
+impl Backend for Returning {
+    fn execute(&self, store: &Store, _: &Policy, _: &Job, operation: &mut Operation) -> Result<()> {
+        for phase in ["staging", "jobs", "installing", "activating", "readiness"] {
+            controller::advance(store, operation, phase)?;
+            if phase == self.phase {
+                break;
+            }
+        }
+        let error = anyhow::anyhow!("synthetic service did not start");
+        Err(if self.returned {
+            error.context(failure::Returned)
+        } else {
+            error
+        })
+    }
+}
+
+#[test]
+fn a_returned_deployment_fails_in_every_phase_without_blocking_the_next_one() {
+    for phase in ["jobs", "installing", "activating", "readiness"] {
+        for returned in [true, false] {
+            let (_dir, original, _gate, _calls, mut request) = setup(false);
+            let (state, policies) = (original.store.root.clone(), original.policies.clone());
+            drop(original);
+            let backend = Arc::new(Returning { returned, phase });
+            let c = Coordinator::new(state, policies, backend).unwrap();
+            let (operation, line, record) = settle(&c, &request);
+            assert_eq!(line["phase"], phase);
+            assert_eq!(record["code"], format!("{phase}_failed"));
+            assert!(!operation.ok);
+            request["nonce"] = json!("c".repeat(32));
+            if returned {
+                assert_eq!(operation.phase, "failed");
+                assert!(!operation.reconciliation_required);
+                assert_eq!(settle(&c, &request).0.phase, "failed");
+                continue;
+            }
+            assert_eq!(operation.phase, "needs_reconciliation");
+            let error = c
+                .admit(
+                    serde_json::to_vec(&request).unwrap(),
+                    0,
+                    1000,
+                    &mut |_| panic!(),
+                )
+                .err()
+                .unwrap();
+            assert_eq!(
+                diagnostic(&error).unwrap()["reason"],
+                "instance_needs_reconciliation"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_returned_marker_outside_a_deployment_or_start_still_blocks() {
+    let (_dir, original, _gate, _calls, _) = setup(false);
+    let (state, policies) = (original.store.root.clone(), original.policies.clone());
+    drop(original);
+    let backend = Arc::new(Returning {
+        returned: true,
+        phase: "jobs",
+    });
+    let c = Coordinator::new(state, policies, backend).unwrap();
+    let (operation, _, _) = settle(&c, &backup_request('e'));
+    assert_eq!(operation.phase, "needs_reconciliation");
+}
+
 #[test]
 fn a_settled_marker_outside_the_jobs_phase_still_blocks() {
     let (_dir, c, _) = settling_in(true, "installing");
@@ -1086,4 +1161,154 @@ fn a_crash_after_the_proofs_but_before_the_failed_phase_still_blocks() {
     assert_eq!(fs::read(journal.join("failure.json")).unwrap(), record);
     let (next, _, _) = settle(&c, &backup_request('c'));
     assert_eq!(next.phase, "failed");
+}
+
+/// Finishes interrupted operations, or fails to.
+struct Resuming {
+    fail: bool,
+    done: mpsc::SyncSender<(String, String)>,
+}
+impl Backend for Resuming {
+    fn unfinished(&self, store: &Store) -> Vec<Operation> {
+        store.unresolved_all().unwrap()
+    }
+    fn execute(
+        &self,
+        store: &Store,
+        _: &Policy,
+        job: &Job,
+        operation: &mut Operation,
+    ) -> Result<()> {
+        assert!(job.internal && job.request.action == "recover");
+        controller::advance(store, operation, "staging")?;
+        controller::advance(store, operation, "jobs")?;
+        let target = job.request.operation.clone().unwrap();
+        self.done
+            .send((operation.operation_id.clone(), target.clone()))?;
+        anyhow::ensure!(!self.fail, "synthetic return did not finish");
+        store::atomic(
+            &store
+                .root
+                .join("reconciliations")
+                .join(format!("{target}.json")),
+            &serde_json::to_vec(&json!({"resolved_by":operation.operation_id}))?,
+            0o600,
+        )?;
+        controller::advance(store, operation, "ready")
+    }
+}
+
+/// An operation that Core interrupted in the phase `jobs`.
+fn interrupted(store: &Store, application: &str, digit: &str) -> Operation {
+    let operation: Operation =
+        serde_json::from_value(json!({"kind":"komizo.operation","version":1,
+        "operation_id":digit.repeat(32),"application":application,"instance":"production",
+        "release_digest":format!("sha256:{}","a".repeat(64)),"phase":"jobs","ok":false,
+        "previous_release_digest":null,"reconciliation_required":false,"backup":null}))
+        .unwrap();
+    store::atomic(
+        &store
+            .root
+            .join("journal")
+            .join(&operation.operation_id)
+            .join("admission.json"),
+        &serde_json::to_vec(&json!({"kind":"komizo.admission","version":1,
+            "operation_id":operation.operation_id,"action":"deploy","target_operation":null}))
+        .unwrap(),
+        0o600,
+    )
+    .unwrap();
+    store.create_operation(&operation).unwrap();
+    operation
+}
+
+#[test]
+fn an_interrupted_operation_is_finished_in_the_queue_after_a_start() {
+    for fail in [false, true] {
+        let (_dir, original, _gate, _calls, mut request) = setup(false);
+        let (store, policies) = (original.store.clone(), original.policies.clone());
+        drop(original);
+        // This application has no policy on the host. It waits for its owner,
+        // and it does not hold up the other one.
+        let broken = interrupted(&store, "absent", "0");
+        let target = interrupted(&store, "mailroom", "1");
+        assert_eq!(store.reconcile_interrupted().unwrap(), 2);
+        let (done, finished) = mpsc::sync_channel(4);
+        let c = Coordinator::new(
+            store.root.clone(),
+            policies,
+            Arc::new(Resuming { fail, done }),
+        )
+        .unwrap();
+        let (id, resumed) = finished.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(resumed, target.operation_id);
+        let operation = wait(&c.store, &id);
+        assert_eq!(operation.phase, if fail { "failed" } else { "ready" });
+        assert!(!operation.reconciliation_required);
+        assert_eq!(
+            store.operation(&target.operation_id).unwrap().phase,
+            "needs_reconciliation"
+        );
+        let unresolved = |application: &str| {
+            store
+                .unresolved(application, "production")
+                .unwrap()
+                .into_iter()
+                .map(|operation| operation.operation_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(unresolved("absent"), [broken.operation_id]);
+        assert_eq!(
+            unresolved("mailroom"),
+            if fail {
+                vec![target.operation_id.clone()]
+            } else {
+                vec![]
+            }
+        );
+        let admission: Value = serde_json::from_slice(
+            &fs::read(store.root.join("journal").join(&id).join("admission.json")).unwrap(),
+        )
+        .unwrap();
+        // An older Core refuses an action that it does not know.
+        assert_eq!(admission["action"], "recover");
+        assert_eq!(admission["target_operation"], target.operation_id.as_str());
+        request["nonce"] = json!("c".repeat(32));
+        let next = c.admit(
+            serde_json::to_vec(&request).unwrap(),
+            0,
+            1000,
+            &mut |_| panic!(),
+        );
+        assert_eq!(next.is_err(), fail);
+    }
+}
+
+#[test]
+fn an_interrupted_internal_operation_leaves_only_its_target_unresolved() {
+    let (_dir, c, _gate, _calls, _) = setup(false);
+    let target = interrupted(&c.store, "mailroom", "1");
+    c.store.reconcile_interrupted().unwrap();
+    let internal = interrupted(&c.store, "mailroom", "2");
+    store::atomic(
+        &c.store
+            .root
+            .join("journal")
+            .join(&internal.operation_id)
+            .join("admission.json"),
+        &serde_json::to_vec(&json!({"kind":"komizo.admission","version":1,
+            "operation_id":internal.operation_id,"action":"recover","internal":true,
+            "target_operation":target.operation_id}))
+        .unwrap(),
+        0o600,
+    )
+    .unwrap();
+    assert_eq!(c.store.reconcile_interrupted().unwrap(), 1);
+    assert_eq!(
+        c.store.operation(&internal.operation_id).unwrap().phase,
+        "failed"
+    );
+    let unresolved = c.store.unresolved("mailroom", "production").unwrap();
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].operation_id, target.operation_id);
 }

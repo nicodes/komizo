@@ -376,6 +376,23 @@ pub fn refresh_background(store: &Store, deadline: Instant) -> Result<()> {
     refresh_locked(store, deadline, true)
 }
 
+/// The preparation of a new preview release failed before anything of the
+/// running preview changed.
+fn preparation_preserved_installation(
+    store: &Store,
+    operation: &Operation,
+    installed: &Installed,
+) -> Result<bool> {
+    if installed.instance == "production"
+        || operation.application != installed.application
+        || operation.instance != installed.instance
+        || operation.previous_release_digest.as_ref() != Some(&installed.release_digest)
+    {
+        return Ok(false);
+    }
+    preserved_by(store, operation, installed, "deploy")
+}
+
 fn backup_preserved_installation(
     store: &Store,
     operation: &Operation,
@@ -388,6 +405,17 @@ fn backup_preserved_installation(
     {
         return Ok(false);
     }
+    preserved_by(store, operation, installed, "backup")
+}
+
+/// The operation was admitted with `action`, and the installed record is still
+/// the one from before it. The first effect on a release changes that record.
+fn preserved_by(
+    store: &Store,
+    operation: &Operation,
+    installed: &Installed,
+    action: &str,
+) -> Result<bool> {
     let journal = store.root.join("journal").join(&operation.operation_id);
     let admission = crate::strict::value(
         &store::read_protected(&journal.join("admission.json"), MAX_DOCUMENT_BYTES)?,
@@ -396,7 +424,7 @@ fn backup_preserved_installation(
     if admission["kind"] != "komizo.admission"
         || admission["version"] != 1
         || admission["operation_id"] != operation.operation_id.as_str()
-        || admission["action"] != "backup"
+        || admission["action"] != action
     {
         return Ok(false);
     }
@@ -436,6 +464,8 @@ fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<
             // may serve after the unchanged installation is reobserved.
             op.reconciliation_required
                 && !backup_preserved_installation(store, op, &installed).unwrap_or(false)
+                && !preparation_preserved_installation(store, op, &installed).unwrap_or(false)
+                && !super::return_record::returning(store, op, &installed).unwrap_or(false)
         }) {
             continue;
         }
@@ -495,27 +525,111 @@ fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<
         )?);
     }
     body.push_str(&render::catchall());
-    let path = Path::new(system::PROXY_CONFIG);
-    if store::read_protected(path, 1 << 20)? == body.as_bytes() {
-        return Ok(());
+    publish(&Host { store, deadline }, body.as_bytes())
+}
+
+/// What a new configuration changes on the host.
+trait Publication {
+    fn current(&self) -> Result<Vec<u8>>;
+    /// The digest of the configuration that the running proxy accepted.
+    fn loaded(&self) -> Result<Option<String>>;
+    fn record(&self, digest: Option<&str>) -> Result<()>;
+    fn validate(&self, body: &[u8]) -> Result<()>;
+    fn install(&self, body: &[u8], rollback: bool) -> Result<()>;
+    fn reload(&self) -> Result<()>;
+}
+
+/// Install and load a configuration. Equal bytes in the file do not prove that
+/// the proxy runs them: a stop between the two steps leaves the old routes in
+/// use. So the record of the loaded configuration goes away before the first
+/// step and comes back after the last one. Without it, the proxy loads again.
+fn publish(host: &impl Publication, body: &[u8]) -> Result<()> {
+    let wanted = document_digest(body);
+    let previous = host.current()?;
+    if previous == body {
+        if host.loaded()?.as_ref() == Some(&wanted) {
+            return Ok(());
+        }
+        host.reload()?;
+        return host.record(Some(&wanted));
     }
-    let staged = store.root.join("proxy-staged.caddy");
-    store::atomic(&staged, body.as_bytes(), 0o600)?;
-    system::caddy_validate(&staged, deadline)?;
-    let previous = store::read_protected(path, 1 << 20)?;
-    system::install(store, path, "platform", "proxy", body.as_bytes(), deadline)?;
-    if let Err(error) = system::caddy_reload(deadline) {
-        system::install(
-            store,
-            path,
-            "platform",
-            "proxy",
-            &previous,
-            Instant::now() + Duration::from_secs(5),
-        )?;
+    host.validate(body)?;
+    host.record(None)?;
+    host.install(body, false)?;
+    if let Err(error) = host.reload() {
+        host.install(&previous, true)?;
         return Err(error);
     }
-    Ok(())
+    host.record(Some(&wanted))
+}
+
+struct Host<'a> {
+    store: &'a Store,
+    deadline: Instant,
+}
+
+impl Host<'_> {
+    fn record_path(&self) -> PathBuf {
+        self.store.root.join("proxy-loaded.json")
+    }
+}
+
+impl Publication for Host<'_> {
+    fn current(&self) -> Result<Vec<u8>> {
+        store::read_protected(Path::new(system::PROXY_CONFIG), 1 << 20)
+    }
+    fn loaded(&self) -> Result<Option<String>> {
+        let path = self.record_path();
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        let value = crate::strict::value(&store::read_protected(&path, 4096)?, 4096)?;
+        Ok(value["sha256"].as_str().map(str::to_owned))
+    }
+    fn record(&self, digest: Option<&str>) -> Result<()> {
+        let path = self.record_path();
+        match digest {
+            Some(digest) => store::atomic(
+                &path,
+                &canonical(
+                    &serde_json::json!({"kind":"komizo.proxy-loaded","version":1,"sha256":digest}),
+                )?,
+                0o600,
+            ),
+            None if path.try_exists()? => {
+                fs::remove_file(&path)?;
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+    fn validate(&self, body: &[u8]) -> Result<()> {
+        let staged = self.store.root.join("proxy-staged.caddy");
+        store::atomic(&staged, body, 0o600)?;
+        system::caddy_validate(&staged, self.deadline)
+    }
+    fn install(&self, body: &[u8], rollback: bool) -> Result<()> {
+        let deadline = if rollback {
+            Instant::now() + Duration::from_secs(5)
+        } else {
+            self.deadline
+        };
+        system::install(
+            self.store,
+            Path::new(system::PROXY_CONFIG),
+            "platform",
+            "proxy",
+            body,
+            deadline,
+        )?;
+        if rollback {
+            return Ok(());
+        }
+        super::fault::point("proxy-installed")
+    }
+    fn reload(&self) -> Result<()> {
+        system::caddy_reload(self.deadline)
+    }
 }
 
 pub fn tree(path: &Path) -> Result<String> {
@@ -723,6 +837,61 @@ mod observation_tests {
     }
 
     #[test]
+    fn a_failed_preview_preparation_preserves_the_routes_of_the_running_preview() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::new(directory.path().canonicalize().unwrap().join("state")).unwrap();
+        let (mut installed, _, _) = fixture();
+        installed.instance = "pr-1".into();
+        let operation = Operation {
+            kind: "komizo.operation".into(),
+            version: 1,
+            operation_id: "4".repeat(32),
+            application: installed.application.clone(),
+            instance: installed.instance.clone(),
+            release_digest: format!("sha256:{}", "9".repeat(64)),
+            phase: "needs_reconciliation".into(),
+            ok: false,
+            previous_release_digest: Some(installed.release_digest.clone()),
+            reconciliation_required: true,
+            backup: None,
+        };
+        let journal = store.root.join("journal").join(&operation.operation_id);
+        let write = |name: &str, value: serde_json::Value| {
+            store::atomic(
+                &journal.join(name),
+                &serde_json::to_vec(&value).unwrap(),
+                0o600,
+            )
+            .unwrap();
+        };
+        let preserved = |installed: &Installed| {
+            preparation_preserved_installation(&store, &operation, installed).unwrap_or(false)
+        };
+        write("previous.json", serde_json::to_value(&installed).unwrap());
+        assert!(!preserved(&installed), "no admission");
+        for (action, expected) in [("deploy", true), ("start", false), ("backup", false)] {
+            write(
+                "admission.json",
+                json!({"kind":"komizo.admission","version":1,
+                    "operation_id":operation.operation_id,"action":action}),
+            );
+            assert_eq!(preserved(&installed), expected, "{action}");
+        }
+        write(
+            "admission.json",
+            json!({"kind":"komizo.admission","version":1,
+                "operation_id":operation.operation_id,"action":"deploy"}),
+        );
+        // The first effect on the running preview changes its record.
+        let mut stopping = installed.clone();
+        stopping.desired_running = false;
+        assert!(!preserved(&stopping));
+        let mut production = installed.clone();
+        production.instance = "production".into();
+        assert!(!preserved(&production));
+    }
+
+    #[test]
     fn repeated_route_targets_share_one_fresh_observation_per_call() {
         let (installed, document, value) = fixture();
         let mut calls = 0;
@@ -769,5 +938,114 @@ mod observation_tests {
                 "{ip}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod publication_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    /// A proxy with its file, its loaded configuration and one failing step.
+    #[derive(Default)]
+    struct Fake {
+        file: RefCell<Vec<u8>>,
+        running: RefCell<Vec<u8>>,
+        loaded: RefCell<Option<String>>,
+        reloads: Cell<u32>,
+        fail: Cell<Option<&'static str>>,
+    }
+    impl Fake {
+        fn step(&self, name: &'static str) -> Result<()> {
+            ensure!(self.fail.get() != Some(name), "{name} failed");
+            Ok(())
+        }
+    }
+    impl Publication for Fake {
+        fn current(&self) -> Result<Vec<u8>> {
+            Ok(self.file.borrow().clone())
+        }
+        fn loaded(&self) -> Result<Option<String>> {
+            Ok(self.loaded.borrow().clone())
+        }
+        fn record(&self, digest: Option<&str>) -> Result<()> {
+            if digest.is_some() {
+                self.step("record")?;
+            }
+            *self.loaded.borrow_mut() = digest.map(str::to_owned);
+            Ok(())
+        }
+        fn validate(&self, _: &[u8]) -> Result<()> {
+            self.step("validate")
+        }
+        fn install(&self, body: &[u8], rollback: bool) -> Result<()> {
+            // A stop of the controller takes the rollback away too.
+            ensure!(
+                !(rollback && self.fail.get() == Some("stop before reload")),
+                "stopped"
+            );
+            *self.file.borrow_mut() = body.to_vec();
+            Ok(())
+        }
+        fn reload(&self) -> Result<()> {
+            self.step("reload")?;
+            self.step("stop before reload")?;
+            self.reloads.set(self.reloads.get() + 1);
+            *self.running.borrow_mut() = self.file.borrow().clone();
+            Ok(())
+        }
+    }
+
+    fn proxy() -> Fake {
+        let proxy = Fake::default();
+        publish(&proxy, b"old").unwrap();
+        proxy
+    }
+
+    #[test]
+    fn an_equal_configuration_is_loaded_one_time() {
+        let proxy = proxy();
+        publish(&proxy, b"old").unwrap();
+        assert_eq!(proxy.reloads.get(), 1);
+    }
+
+    #[test]
+    fn a_stop_between_the_file_and_the_reload_is_repaired() {
+        let proxy = proxy();
+        proxy.fail.set(Some("stop before reload"));
+        assert!(publish(&proxy, b"new").is_err());
+        assert_eq!(*proxy.file.borrow(), b"new");
+        assert_eq!(*proxy.running.borrow(), b"old");
+        proxy.fail.set(None);
+        publish(&proxy, b"new").unwrap();
+        assert_eq!(*proxy.running.borrow(), b"new");
+        assert_eq!(proxy.reloads.get(), 2);
+        publish(&proxy, b"new").unwrap();
+        assert_eq!(proxy.reloads.get(), 2);
+    }
+
+    #[test]
+    fn an_uncertain_reload_is_repeated() {
+        let proxy = proxy();
+        proxy.fail.set(Some("reload"));
+        assert!(publish(&proxy, b"new").is_err());
+        assert_eq!(*proxy.file.borrow(), b"old");
+        // The proxy may have accepted the new routes before the error.
+        *proxy.running.borrow_mut() = b"new".to_vec();
+        assert!(publish(&proxy, b"old").is_err());
+        proxy.fail.set(None);
+        publish(&proxy, b"old").unwrap();
+        assert_eq!(*proxy.running.borrow(), b"old");
+    }
+
+    #[test]
+    fn a_refused_configuration_changes_nothing() {
+        let proxy = proxy();
+        proxy.fail.set(Some("validate"));
+        assert!(publish(&proxy, b"new").is_err());
+        assert_eq!(*proxy.file.borrow(), b"old");
+        proxy.fail.set(None);
+        publish(&proxy, b"old").unwrap();
+        assert_eq!(proxy.reloads.get(), 1);
     }
 }

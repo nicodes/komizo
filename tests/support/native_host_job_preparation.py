@@ -213,8 +213,19 @@ def stopped_upstream(before, after):
         raise ValueError('normal Stop did not preserve the original upstream while accepting wanted=false')
 
 
-def recovered_upstream(stopped, recovered):
-    if stopped!=recovered:raise ValueError('owner recovery changed or started the stopped upstream service')
+def never_started_evidence(application, operation, state=Path('/var/lib/komizo')):
+    """The receipt and the proof that Komizo moved into the journal of the failed operation."""
+    namespace='kmz-'+hashlib.sha256((application+'\0production').encode()).hexdigest()[:20]
+    if list((state/'jobs'/namespace).glob('*.json')):raise ValueError('never-started job still blocks a new operation')
+    journal=state/'journal'/operation;paths=list(journal.glob('job-receipt-*.json'))
+    if len(paths)!=1:raise ValueError('preparation fixture requires exactly one archived job identity')
+    receipt=json.loads(bounded(paths[0],64<<10))
+    proof_path=journal/('job-never-started-'+receipt['identity'][7:]+'.json')
+    proof=bounded(proof_path,64<<10);original=json.loads(proof)['receipt']
+    if (receipt['phase']!='abandoned_before_start' or original['phase']!='uncertain'
+            or any(original[key]!=receipt[key] for key in original if key!='phase')):
+        raise ValueError('archived job receipt differs from its proven original')
+    return original,json.loads(proof)['native']['State'],proof_path,proof
 
 
 def preparation_workload(workload, limits, declared, upstream=False):
@@ -249,69 +260,55 @@ def prepare(report):
             document['artifacts']['job']=runtime.registry.image(ROOT/'registry',app,'a'*40)
             preparation_workload(document['workload'],runtime.limits,declared,app=='prepoverrun')
             body,result,observation=delayed_deploy(runtime,document,pause)
-            receipt=receipts(app)
-            actual=json.loads(run(['podman','--remote=false','container','inspect',receipt['container_id']]).stdout)[0]
-            if (receipt['operation_id']!=observation['operation_id'] or actual['Id']!=receipt['container_id']
-                    or actual['Config']['Timeout']!=receipt['native_timeout_seconds']
-                    or not 0<receipt['native_timeout_seconds']<declared):raise ValueError('native timeout/identity proof differs')
-            observation.update({'declared_total_seconds':declared,'receipt':receipt,'operation':result,
-                'native_state':actual['State']})
             if app=='preptime':
-                started=__import__('datetime').datetime.fromisoformat(actual['State']['StartedAt'].replace('Z','+00:00'))
-                finished=__import__('datetime').datetime.fromisoformat(actual['State']['FinishedAt'].replace('Z','+00:00'))
+                receipt=receipts(app)
+                actual=json.loads(run(['podman','--remote=false','container','inspect',receipt['container_id']]).stdout)[0]
+                state=actual['State']
+                if actual['Id']!=receipt['container_id'] or actual['Config']['Timeout']!=receipt['native_timeout_seconds']:
+                    raise ValueError('native timeout/identity proof differs')
+            else:receipt,state,proof_path,proof=never_started_evidence(app,observation['operation_id'])
+            if (receipt['operation_id']!=observation['operation_id']
+                    or not 0<receipt['native_timeout_seconds']<declared):raise ValueError('native timeout/identity proof differs')
+            observation.update({'declared_total_seconds':declared,'receipt':receipt,'operation':result,'native_state':state})
+            if app=='preptime':
+                started=__import__('datetime').datetime.fromisoformat(state['StartedAt'].replace('Z','+00:00'))
+                finished=__import__('datetime').datetime.fromisoformat(state['FinishedAt'].replace('Z','+00:00'))
                 if (not result.get('ok') or result.get('phase')!='ready' or receipt['phase']!='completed'
-                        or receipt['exit_code']!=0 or actual['State']['Running'] is not False
-                        or actual['State']['ExitCode']!=0 or finished<started
+                        or receipt['exit_code']!=0 or state['Running'] is not False
+                        or state['ExitCode']!=0 or finished<started
                         or observation['total_elapsed_seconds']>=declared):raise ValueError('slow native preparation did not start/exit within unchanged total')
                 runtime.fetch(app,body['release_digest'])
             else:
-                state=actual['State']
-                if (result.get('phase')!='needs_reconciliation' or result.get('ok') is not False
-                        or receipt['phase']!='uncertain' or state['Status'] not in {'configured','created'}
+                if (result.get('phase')!='failed' or result.get('ok') is not False
+                        or state['Status'] not in {'configured','created'}
                         or state['Running'] or state['Paused'] or state['Pid']!=0 or state['ExitCode']!=0 or state['OOMKilled']
                         or state['StartedAt']!='0001-01-01T00:00:00Z' or state['FinishedAt']!='0001-01-01T00:00:00Z'):
                     raise ValueError('preparation overrun did not refuse before any job start')
-                refused=runtime.submit(runtime.request(app,'deploy',body['release_digest'],release=document))
-                if refused.get('kind')!='komizo.error' or receipts(app)!=receipt:raise ValueError('uncertain never-started job replayed without owner recovery')
-                upstream_before=upstream_snapshot(runtime,app,receipt['operation_id'])
-            stopped=runtime.submit(runtime.request(app,'stop',body['release_digest']))
-            if not stopped.get('ok') or runtime.installed(app)['desired_running']:raise ValueError('preparation fixture normal Stop failed')
-            if app=='prepoverrun':
-                upstream_stopped=upstream_snapshot(runtime,app,receipt['operation_id'])
-                stopped_upstream(upstream_before,upstream_stopped)
-                if receipts(app)!=receipt:raise ValueError('normal Stop changed the uncertain job receipt')
-                recovered=runtime.submit(runtime.request(app,'recover',body['release_digest'],operation=receipt['operation_id']))
-                abandoned=receipts(app)
-                proof_path=Path('/var/lib/komizo/journal')/receipt['operation_id']/('job-never-started-'+receipt['identity'][7:]+'.json')
-                proof=bounded(proof_path,64<<10);proof_value=json.loads(proof)
-                if (not recovered.get('ok') or recovered.get('phase')!='ready'
-                        or abandoned['phase']!='abandoned_before_start' or proof_value['receipt']!=receipt
-                        or any(proof_value['native']['State'][key]!=state[key] for key in [
-                            'Running','Paused','Pid','Status','ExitCode','StartedAt','FinishedAt','OOMKilled'])
-                        or run(['podman','--remote=false','container','exists',receipt['container_id']],ok=False).returncode!=1):
-                    raise ValueError('explicit owner recovery did not preserve/remove only never-started identity')
-                upstream_recovered=upstream_snapshot(runtime,app,receipt['operation_id'])
-                recovered_upstream(upstream_stopped,upstream_recovered)
-                staged=runtime.submit(runtime.request(app,'deploy',body['release_digest'],release=document))
-                if not staged.get('ok') or staged.get('phase')!='prepared_stopped':raise ValueError('fresh stopped deployment did not preserve stop intent')
-                fresh=runtime.submit(runtime.request(app,'start',body['release_digest']))
+                if (run(['podman','--remote=false','container','exists',receipt['container_id']],ok=False).returncode!=1
+                        or runtime.installed(app)['resources']['containers']):
+                    raise ValueError('failed first release left a container')
+                # Its job never started and it keeps no data, so the next
+                # deployment needs no owner recovery and runs the job one time.
+                fresh=runtime.submit(runtime.request(app,'deploy',body['release_digest'],release=document))
                 completed=receipts(app)
                 if (not fresh.get('ok') or fresh.get('phase')!='ready' or completed['phase']!='completed'
                         or completed['container_id']==receipt['container_id'] or completed['ownership']==receipt['ownership']
-                        or completed['operation_id']==receipt['operation_id'] or bounded(proof_path,64<<10)!=proof):
+                        or completed['operation_id']!=fresh['operation_id'] or bounded(proof_path,64<<10)!=proof):
                     raise ValueError('fresh normal activation reused old job authority or changed its original evidence')
                 runtime.fetch(app,body['release_digest'])
-                fresh_upstream=runtime.container(runtime.installed(app)['resources']['containers']['upstream'])
-                if not fresh_upstream['State']['Running']:raise ValueError('fresh normal activation did not start its healthy upstream dependency')
-                final=runtime.submit(runtime.request(app,'stop',body['release_digest']))
-                if not final.get('ok'):raise ValueError('recovered preparation fixture did not stop normally')
-                observation.update({'owner_recovery':recovered,'abandoned_receipt':abandoned,'fresh_activation':fresh,
-                    'completed_receipt':completed,'original_receipt_proof_sha256':hashlib.sha256(proof).hexdigest(),
-                    'upstream_before_stop':upstream_before,'upstream_stopped':upstream_stopped,
-                    'upstream_after_recovery':upstream_recovered})
+                upstream_before=upstream_snapshot(runtime,app,fresh['operation_id'])
+            stopped=runtime.submit(runtime.request(app,'stop',body['release_digest']))
+            if not stopped.get('ok') or runtime.installed(app)['desired_running']:raise ValueError('preparation fixture normal Stop failed')
+            if app=='prepoverrun':
+                upstream_stopped=upstream_snapshot(runtime,app,fresh['operation_id'])
+                stopped_upstream(upstream_before,upstream_stopped)
+                if receipts(app)!=completed:raise ValueError('normal Stop changed the completed job receipt')
+                observation.update({'fresh_activation':fresh,'completed_receipt':completed,
+                    'original_receipt_proof_sha256':hashlib.sha256(proof).hexdigest(),
+                    'upstream_before_stop':upstream_before,'upstream_stopped':upstream_stopped})
             observations[app]=observation
     finally:tasks.stop('native-fixture-preparation-load')
     if tasks.populated('/komizo/production/native-fixture-preparation-load'):raise ValueError('owned preparation load remained active')
     write(ROOT/'job-preparation-observation.json',{'one_cpu':True,'fixed_budgets_unchanged':True,'observations':observations})
     report['checks'].update({name:'passed' for name in ['job_preparation_slow_1cpu','job_preparation_overrun_refused',
-        'job_never_started_owner_recovery','job_never_started_fresh_activation']})
+        'job_never_started_return','job_never_started_fresh_activation']})

@@ -123,6 +123,24 @@ fn checked_output(output: Captured) -> Result<Captured> {
     )))
 }
 
+/// The result of a removal, decided by the container and not only by the exit
+/// code. A kernel kill can end the clean-up that the monitor of a container
+/// starts, after it released the network address and before it saved this.
+/// Podman then removes the container completely, but reports an error for the
+/// address. Only a certain "does not exist" replaces that error.
+pub(super) fn removed(
+    removal: Result<Vec<u8>>,
+    exists: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
+    let Err(error) = removal else {
+        return Ok(());
+    };
+    match exists() {
+        Ok(false) => Ok(()),
+        Ok(true) | Err(_) => Err(error),
+    }
+}
+
 fn existence(code: Option<i32>) -> Result<bool> {
     match code {
         Some(0) => Ok(true),
@@ -211,6 +229,61 @@ fn alpine_release(os: &str) -> Result<()> {
     Ok(())
 }
 
+/// Podman completes the configuration at the first start: it adds its own
+/// annotations, the default limits, and `HOME` and `HOSTNAME`. An inspection
+/// from before the start does not have them. Everything else must be equal.
+fn started_with(actual: &Value, expected: &Value) -> bool {
+    let additions = |actual: &Value, expected: &Value, allowed: &[&str]| {
+        let (Some(actual), Some(expected)) = (actual.as_array(), expected.as_array()) else {
+            return actual == expected;
+        };
+        actual.starts_with(expected)
+            && actual[expected.len()..].iter().all(|value| {
+                let name = value.as_str().or_else(|| value["Name"].as_str());
+                name.is_some_and(|name| allowed.iter().any(|allowed| name.starts_with(allowed)))
+            })
+    };
+    let annotations = |actual: &Value, expected: &Value| {
+        let expected = expected.as_object();
+        expected.is_none_or(|expected| {
+            expected
+                .iter()
+                .all(|(key, value)| actual.get(key) == Some(value))
+        }) && actual.as_object().is_none_or(|actual| {
+            actual.keys().all(|key| {
+                expected.is_some_and(|expected| expected.contains_key(key))
+                    || [
+                        "io.container.manager",
+                        "org.opencontainers.image.stopSignal",
+                        "org.systemd.property.KillSignal",
+                        "org.systemd.property.TimeoutStopUSec",
+                    ]
+                    .contains(&key.as_str())
+            })
+        })
+    };
+    let rest = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(value) = value.as_object_mut() {
+            for key in ["Annotations", "Env", "Ulimits"] {
+                value.remove(key);
+            }
+        }
+        value
+    };
+    ["Config", "HostConfig"].iter().all(|key| {
+        let (actual, expected) = (&actual[key], &expected[key]);
+        rest(actual) == rest(expected)
+            && annotations(&actual["Annotations"], &expected["Annotations"])
+            && additions(&actual["Env"], &expected["Env"], &["HOME=", "HOSTNAME="])
+            && additions(
+                &actual["Ulimits"],
+                &expected["Ulimits"],
+                &["RLIMIT_NOFILE", "RLIMIT_NPROC"],
+            )
+    })
+}
+
 fn cleanup_identity(actual: &Value, expected: &Value) -> Result<String> {
     let id = expected["Id"]
         .as_str()
@@ -234,17 +307,10 @@ fn cleanup_identity(actual: &Value, expected: &Value) -> Result<String> {
                 .is_some_and(|value| digest(&normalize_id(value)))
             && expected["AppArmorProfile"] == super::bootstrap::WORKLOAD_PROFILE
             && actual["Id"] == id
-            && [
-                "Config",
-                "HostConfig",
-                "Mounts",
-                "Image",
-                "Name",
-                "AppArmorProfile",
-                "OCIRuntime"
-            ]
-            .iter()
-            .all(|key| actual[key] == expected[key]),
+            && ["Mounts", "Image", "Name", "AppArmorProfile", "OCIRuntime"]
+                .iter()
+                .all(|key| actual[key] == expected[key])
+            && started_with(actual, expected),
         "owned cleanup refused changed or incomplete immutable container identity"
     );
     Ok(id.to_owned())
@@ -558,6 +624,21 @@ impl Engine {
     pub fn run(&self, arguments: &[&str]) -> Result<Vec<u8>> {
         Ok(checked_output(self.capture(arguments)?)?.stdout)
     }
+    /// Podman does not sync all the files that it writes for a new object. After
+    /// a loss of power the object would be gone or damaged, but the record of
+    /// Komizo, which is synced, would still name it. So sync the object first.
+    pub fn persist(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        for directory in ["/etc/containers", "/var/lib/containers"] {
+            use std::os::fd::AsRawFd;
+            let directory = std::fs::File::open(directory)?;
+            ensure!(
+                unsafe { libc::syncfs(directory.as_raw_fd()) } == 0,
+                "native engine state could not be synced"
+            );
+        }
+        Ok(())
+    }
     /// Have the engine drop the port mapping of a container whose payload has
     /// ended. Its monitor normally does so, but may be killed first. `cleanup`
     /// succeeds without effect while the engine still believes the container
@@ -618,6 +699,14 @@ impl Engine {
     }
     pub fn json(&self, arguments: &[&str]) -> Result<Value> {
         crate::strict::value(&self.run(arguments)?, 4 << 20)
+    }
+    /// Remove a stopped container by its recorded ID, never by force.
+    pub(super) fn remove_container(&self, id: &str) -> Result<()> {
+        ensure!(
+            hex(id, 64),
+            "native removal requires an exact owned container ID"
+        );
+        removed(self.run(&["rm", "--", id]), || self.exists("container", id))
     }
     pub fn exists(&self, kind: &str, name_value: &str) -> Result<bool> {
         ensure!(
@@ -1009,6 +1098,16 @@ fn container_metadata_from(
 mod host_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn a_failed_removal_counts_only_if_the_container_is_proven_gone() {
+        let refused = || Err(anyhow!("IPAM error: failed to get ips"));
+        assert!(removed(Ok(vec![]), || panic!("a success needs no question")).is_ok());
+        assert!(removed(refused(), || Ok(false)).is_ok());
+        for exists in [Ok(true), Err(anyhow!("existence is uncertain"))] {
+            let error = removed(refused(), || exists).unwrap_err();
+            assert!(error.to_string().contains("IPAM error"));
+        }
+    }
     #[test]
     fn a_failed_inspection_followed_by_an_uncertain_existence_is_no_reading() {
         let (record, _) = metadata_fixture();
@@ -1547,5 +1646,42 @@ mod host_tests {
         let mut incomplete = expected.clone();
         incomplete["Config"] = json!({});
         assert!(cleanup_identity(&incomplete, &incomplete).is_err());
+    }
+
+    #[test]
+    fn cleanup_accepts_only_what_the_first_start_adds() {
+        use serde_json::json;
+        // Podman 5.8 on Alpine 3.24, before and after `podman start`.
+        let before = json!({"Id":"b".repeat(64),"Image":"sha256:".to_owned()+&"c".repeat(64),"Name":"kmz-fixed-api","AppArmorProfile":super::super::bootstrap::WORKLOAD_PROFILE,"OCIRuntime":"crun","Mounts":[],
+            "HostConfig":{"CgroupParent":"/komizo/production/fixed","Annotations":null,"Ulimits":[{"Name":"RLIMIT_NOFILE","Soft":100,"Hard":200}]},
+            "Config":{"Annotations":null,"Env":["A=1","PATH=/usr/bin","container=podman"],"Labels":{"io.komizo.application":"alpha","io.komizo.instance":"production","io.komizo.service":"api","io.komizo.release":"sha256:".to_owned()+&"d".repeat(64),"io.komizo.ownership":"a".repeat(32)}}});
+        let annotations = json!({"io.container.manager":"libpod","org.opencontainers.image.stopSignal":"15",
+            "org.systemd.property.KillSignal":"15","org.systemd.property.TimeoutStopUSec":"uint64 10000000"});
+        let mut started = before.clone();
+        started["Config"]["Annotations"] = annotations.clone();
+        started["HostConfig"]["Annotations"] = annotations;
+        for entry in ["HOME=/", "HOSTNAME=0123456789ab"] {
+            let environment = started["Config"]["Env"].as_array_mut().unwrap();
+            environment.push(json!(entry));
+        }
+        let limits = started["HostConfig"]["Ulimits"].as_array_mut().unwrap();
+        limits.push(json!({"Name":"RLIMIT_NPROC","Soft":1048576,"Hard":1048576}));
+        cleanup_identity(&started, &before).unwrap();
+        cleanup_identity(&started, &started).unwrap();
+        // A started container never loses these facts again.
+        assert!(cleanup_identity(&before, &started).is_err());
+        for (pointer, value) in [
+            ("/Config/Env/0", json!("A=2")),
+            ("/Config/Env/3", json!("LD_PRELOAD=/x")),
+            ("/Config/Annotations", json!({"run.oci.handler":"x"})),
+            ("/Config/Labels/io.komizo.ownership", json!("e".repeat(32))),
+            ("/HostConfig/CgroupParent", json!("/other")),
+            ("/HostConfig/Ulimits/0/Hard", json!(300)),
+            ("/HostConfig/Ulimits/1/Name", json!("RLIMIT_CORE")),
+        ] {
+            let mut foreign = started.clone();
+            *foreign.pointer_mut(pointer).unwrap() = value;
+            assert!(cleanup_identity(&foreign, &before).is_err(), "{pointer}");
+        }
     }
 }
