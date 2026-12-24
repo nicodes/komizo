@@ -252,11 +252,6 @@ def verify_reboot(report):
     for value in installed['resources']['containers'].values():
         observed=run(['podman','--remote=false','container','inspect',value['name']],ok=False)
         if observed.returncode==0 and json.loads(observed.stdout)[0]['State']['Running']:raise ValueError('stopped PostgreSQL ran at boot')
-    # Release this synthetic app's reservation before starting the independent
-    # PostgreSQL fixture. This test does not assert a small production host fit.
-    secret=runtime.installed('secretbox')
-    if not runtime.submit(runtime.request('secretbox','stop',secret['release_digest'])).get('ok'):
-        raise ValueError('could not release the synthetic secret fixture reservation')
     started=runtime.submit(runtime.request('pgbox','start',expected))
     if not started.get('ok') or query('SELECT value FROM evidence')!=b'retained native row' or query('SELECT count(*) FROM evidence')!=b'1':
         raise ValueError('offline owner restart lost PostgreSQL data or replayed initialization')
