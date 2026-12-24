@@ -1,0 +1,53 @@
+name: Repair trial
+on:
+  push:
+    branches: [proof/135-repair-d5d9a88]
+
+permissions: {}
+
+env:
+  MISE_LOCKED: 'true'
+
+concurrency:
+  group: repair-trial-d5d9a88
+  cancel-in-progress: true
+
+jobs:
+  trial:
+    name: Repair trial
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: d5d9a88c577524ec9d1a488d46e1ed9a5d7f82f1
+          persist-credentials: false
+      - uses: ./.akros
+      - uses: ./.github/actions/host-tools
+      - name: Build Core with fault points
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = d5d9a88c577524ec9d1a488d46e1ed9a5d7f82f1
+          git log -1 --format="Trial source %H"
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          nice -n 10 cargo build --locked --release --jobs 4 --features fault-injection --bin komizo-box --bin komizo --target x86_64-unknown-linux-musl
+          python3 -E -s -B tests/support/native_proxy.py fetch --platform Linux/x86_64
+      - name: Repair held instances on a disposable guest
+        env:
+          TRIAL_ONLY: 'first,plain-,owner,decided,data-started,in-backup,backup-made,recorded,staged,pg-started,no-database'
+          TRIAL_GROUP: repair
+        run: nice -n 10 mise run trial:return
+      - name: Keep the trial evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: repair-trial-evidence
+          path: |
+            .artifacts/native-return/*.json
+            .artifacts/native-return/*.log
+            .artifacts/native-return/*.md
+          if-no-files-found: warn
+          retention-days: 14
