@@ -869,7 +869,7 @@ def backup_retention_trial(guest, directory, baseline, candidate, key, sources):
     def backup():
         result = submit('backup', release)
         if result['phase'] != 'ready' or result['backup']['status'] != 'ready':
-            raise ValueError('retention trial backup did not complete')
+            raise ValueError('retention trial backup did not complete: ' + json.dumps(result)[:4000])
         return result
 
     def copy(result):
@@ -892,6 +892,11 @@ def backup_retention_trial(guest, directory, baseline, candidate, key, sources):
     swap(baseline)
     release = submit('inspect', 'current')['installed']['release_digest']
     swap(candidate)
+    # The runtime checks left this instance stopped, and Core refuses to back up
+    # a stopped instance.
+    started = submit('start', release)
+    if not started.get('ok') or started.get('phase') != 'ready':
+        raise ValueError('retention trial instance did not start: ' + json.dumps(started)[:4000])
     results = [backup() for _ in range(5)]
     copies = [copy(result)[1] for result in results]
     removed = set()
@@ -921,6 +926,9 @@ def backup_retention_trial(guest, directory, baseline, candidate, key, sources):
     if rows != [(application, release, 'accepted\n')]:
         raise ValueError('rollback backup restore changed the fixture data')
     swap(candidate)
+    stopped = submit('stop', release)
+    if not stopped.get('ok') or stopped.get('phase') != 'prepared_stopped':
+        raise ValueError('retention trial instance did not stop: ' + json.dumps(stopped)[:4000])
     print('Backup retention trial: v0.10.3 upgrade; five confirmed, three kept; '
           'v0.10.3 rollback, backup, export and restore passed.', flush=True)
 
