@@ -653,6 +653,8 @@ pub struct Request {
     pub secret_updates: Vec<SecretUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_copy: Option<super::retention::backup_exports::CopyConfirmation>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub expected_secret_generations: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

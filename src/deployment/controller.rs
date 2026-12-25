@@ -341,9 +341,13 @@ fn record_admission(
     installed: Option<&Installed>,
 ) -> Result<()> {
     let journal = store.root.join("journal").join(&operation.operation_id);
+    let mut admission = admission.clone();
+    if admission["action"] == "backup" {
+        admission["backup_confirmation"] = json!(1);
+    }
     store::atomic(
         &journal.join("admission.json"),
-        &serde_json::to_vec(admission)?,
+        &serde_json::to_vec(&admission)?,
         0o600,
     )?;
     store::atomic(
@@ -756,6 +760,14 @@ impl Coordinator {
             + Duration::from_secs(
                 (work_remaining as u64).min(u64::from(policy.operation_timeout_seconds)),
             );
+        if request.action == "backup-confirm" {
+            self.store.reserve(&request, &request_digest, &id)?;
+            let removed =
+                super::retention::backup_exports::confirm(&self.store, &request, deadline)?;
+            return frame(json!({"kind":"komizo.backup-confirmation","version":1,
+                "application":request.application,"instance":request.instance,
+                "release_digest":request.release_digest,"operation_id":request.operation,"removed":removed}));
+        }
         let guard = admission_lease(
             &self.store,
             &request.application,

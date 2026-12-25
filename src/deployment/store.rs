@@ -45,7 +45,7 @@ pub struct Backup {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Export>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Export {
     pub name: String,

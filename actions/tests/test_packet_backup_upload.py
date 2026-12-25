@@ -124,6 +124,25 @@ class UploadBackup(unittest.TestCase):
             'https://objects.example.test/backup-bucket/sampleaddon-bk-20260918T080033Z.receipt.json',
         ])
 
+    def test_copy_confirmation_requires_known_expiry_for_both_objects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cms, receipt = self.pair(root)
+            output = root / 'output'
+            with self.env(GITHUB_OUTPUT=str(output)), patch.object(uploader, 'put_object', side_effect=[90, None]):
+                uploader.upload('sampleapp', cms, receipt, STAMP)
+            self.assertFalse(output.exists())
+            with self.env(GITHUB_OUTPUT=str(output)), patch.object(uploader, 'put_object', side_effect=[90, 80]):
+                uploader.upload('sampleapp', cms, receipt, STAMP)
+            line = output.read_text()
+            self.assertTrue(line.startswith('backup-copy='))
+            copy = json.loads(line.removeprefix('backup-copy='))
+            self.assertEqual(copy['expires_at'], 80)
+            for file in copy['files']:
+                data = (root / file['name']).read_bytes()
+                self.assertEqual(file['size_bytes'], len(data))
+                self.assertEqual(file['sha256'], 'sha256:' + hashlib.sha256(data).hexdigest())
+
     def test_path_style_url_uses_env_hostname_and_bucket(self):
         fake = FakeHTTP([200, 200])
         with tempfile.TemporaryDirectory() as directory, self.env(), patch.object(uploader, 'urlopen', fake):

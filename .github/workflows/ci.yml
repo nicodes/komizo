@@ -205,7 +205,24 @@ jobs:
             git diff --name-only HEAD --
             exit 1
           fi
+      - name: Verify the published backup rollback baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p .artifacts/backup-baseline
+          cd .artifacts/backup-baseline
+          asset=komizo-box_Linux_x86_64
+          gh release download v0.10.3 --repo nicodes/komizo --pattern "$asset" --pattern checksums.txt
+          awk -v asset="$asset" '$2 == asset || $2 == "*" asset {print; seen++} END {if (seen != 1) exit 1}' checksums.txt |
+            sha256sum --check --strict
+          gh attestation verify "$asset" --repo nicodes/komizo \
+            --signer-workflow nicodes/komizo/.github/workflows/release.yml \
+            --source-ref refs/heads/main --source-digest ab3ae457ab22c143314414e69ff78332105a5e1f \
+            --deny-self-hosted-runners
       - name: Run the independent host and consumer acceptance
+        env:
+          KOMIZO_BACKUP_BASELINE: ${{ github.workspace }}/.artifacts/backup-baseline/komizo-box_Linux_x86_64
         run: mise run test:e2e
       - name: Preserve nonsecret native acceptance evidence
         if: always()

@@ -211,4 +211,9 @@ def capture(project, stage, environment, *, pass_fds=(), timeout=1500):
                 or 'sha256:' + actual.hexdigest() != expected['snapshot.cms']['sha256']
                 or actual.hexdigest() != receipt['ciphertext_sha256']):
             raise ValueError('encrypted backup pair has inconsistent ciphertext integrity')
+    if environment.get('GITHUB_OUTPUT'):
+        with open(environment['GITHUB_OUTPUT'], 'a') as output:
+            output.write('backup-operation=' + result['operation_id'] + '\n')
+            output.write('backup-release=' + target + '\n')
+            output.write('backup-files=' + json.dumps(result['backup']['files'], separators=(',', ':')) + '\n')
     return 'export'

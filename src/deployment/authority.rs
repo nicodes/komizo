@@ -279,7 +279,8 @@ pub fn admit(
             "secret-set",
             "data-prepare",
             "data-accept",
-            "export"
+            "export",
+            "backup-confirm"
         ]
         .contains(&request.action.as_str()),
         "unsupported application action"
@@ -389,8 +390,17 @@ pub fn admit(
         );
     }
     ensure!(
+        (request.action == "backup-confirm") == request.backup_copy.is_some()
+            && (request.backup_copy.is_none() || request.operation.is_some()),
+        "backup confirmation requires an explicit backup operation and copy"
+    );
+    if let Some(copy) = &request.backup_copy {
+        copy.validate(now)?;
+    }
+    ensure!(
         request.operation.is_none()
-            || ["inspect", "recover", "export"].contains(&request.action.as_str()),
+            || ["inspect", "recover", "export", "backup-confirm"]
+                .contains(&request.action.as_str()),
         "operation selector is invalid for this action"
     );
     if request.action == "remove" && request.instance == "production" {
@@ -496,7 +506,7 @@ pub fn admit(
             else {
                 return Err(anyhow!("host policy does not admit GitHub authority"));
             };
-            let action = if request.action == "export" {
+            let action = if ["export", "backup-confirm"].contains(&request.action.as_str()) {
                 "backup"
             } else {
                 request.action.as_str()

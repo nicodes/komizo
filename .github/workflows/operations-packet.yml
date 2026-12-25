@@ -101,6 +101,7 @@ jobs:
       shell: bash
       run: python3 -I -B _packet_actions/actions/scripts/packet_backup.py capture "$APPLICATION"
     - name: Upload the verified encrypted backup
+      id: backup-object
       if: inputs.backup-upload && steps.backup.outputs.has-export == 'true'
       env:
         APPLICATION: ${{ inputs.application }}
@@ -112,6 +113,7 @@ jobs:
       shell: bash
       run: python3 -I -B _packet_actions/actions/scripts/packet_backup.py upload "$APPLICATION"
     - name: Retain the verified encrypted backup pair
+      id: backup-artifact
       if: always() && steps.backup.outputs.has-export == 'true'
       uses: actions/upload-artifact@v7
       with:
@@ -120,6 +122,19 @@ jobs:
         include-hidden-files: true
         if-no-files-found: error
         retention-days: 30
+    - name: Confirm the stored backup to Core
+      if: always() && !cancelled() && (steps.backup-artifact.outcome == 'success' || steps.backup-object.outputs.backup-copy != '')
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ github.token }}
+        APPLICATION: ${{ inputs.application }}
+        BACKUP_ARTIFACT_ID: ${{ steps.backup-artifact.outputs.artifact-id }}
+        BACKUP_OBJECT_COPY: ${{ steps.backup-object.outputs.backup-copy }}
+        BACKUP_OPERATION: ${{ steps.backup.outputs.backup-operation }}
+        BACKUP_RELEASE: ${{ steps.backup.outputs.backup-release }}
+        BACKUP_FILES: ${{ steps.backup.outputs.backup-files }}
+      shell: bash
+      run: python3 -I -B _packet_actions/actions/scripts/packet_backup.py confirm "$APPLICATION"
     - name: Retain the distinct absent or stopped backup status
       if: always() && steps.backup.outputs.has-export == 'false'
       uses: actions/upload-artifact@v7

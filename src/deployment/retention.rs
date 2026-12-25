@@ -31,6 +31,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub mod backup_exports;
+
 /// Prefix of the same-filesystem name an asset tree is renamed to before it is
 /// removed. It is never a release name, so a crash cannot leave a partial tree
 /// under one; the next run removes whatever is left.
