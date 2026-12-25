@@ -839,6 +839,101 @@ def owner_recovery(guest, directory, key, sources):
     return checks
 
 
+def backup_retention_trial(guest, directory, baseline, candidate, key, sources):
+    """Use the real owner submission and a separate, checksum-verified copy."""
+    print('Running encrypted backup retention and rollback on the disposable guest', flush=True)
+    application = 'secretbox'
+
+    def submit(action, release, *, accepted=True, **fields):
+        now = int(time.time())
+        request = {'kind': 'komizo.request', 'version': 1, 'authority': 'owner',
+                   'application': application, 'instance': 'production',
+                   'action': action, 'release_digest': release,
+                   'nonce': secrets.token_hex(16), 'issued_at': now, 'expires_at': now + 120,
+                   'timeout_seconds': 90, **fields}
+        result = guest.command('komizo-box submit', input=json.dumps(request).encode(),
+                               capture_output=True, timeout=120, check=False)
+        response = json.loads(result.stdout)
+        if (result.returncode == 0) != accepted:
+            raise ValueError(f'unexpected {action} outcome during backup retention trial')
+        return response
+
+    def swap(binary):
+        guest.copy(binary, '/usr/local/bin/komizo-box.next')
+        expected = hashlib.sha256(binary.read_bytes()).hexdigest()
+        guest.command(f"echo '{expected}  /usr/local/bin/komizo-box.next' | sha256sum -c -"
+                      ' && chmod 755 /usr/local/bin/komizo-box.next'
+                      ' && mv /usr/local/bin/komizo-box.next /usr/local/bin/komizo-box'
+                      ' && rc-service komizo-dns restart && rc-service komizo-expiry restart'
+                      ' && rc-service komizo-controller restart')
+
+    def backup():
+        result = submit('backup', release)
+        if result['phase'] != 'ready' or result['backup']['status'] != 'ready':
+            raise ValueError('retention trial backup did not complete: ' + json.dumps(result)[:4000])
+        return result
+
+    def copy(result):
+        operation = result['operation_id']
+        files = result['backup']['files']
+        target = directory / f'backup-copy-{operation}'
+        target.mkdir(mode=0o700)
+        for metadata in files:
+            body = guest.encrypted_export(result, metadata)
+            path = target / metadata['name']
+            path.write_bytes(body)
+            path.chmod(0o600)
+            if (path.stat().st_size != metadata['size_bytes']
+                    or f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}" != metadata['sha256']):
+                raise ValueError('retention trial copy differs from protected export')
+        return target, {'operation': operation, 'backup_copy': {
+            'location': f'https://backup.example.test/{operation}', 'expires_at': int(time.time()) + 600,
+            'files': files}}
+
+    swap(baseline)
+    release = submit('inspect', 'current')['installed']['release_digest']
+    swap(candidate)
+    # The runtime checks left this instance stopped, and Core refuses to back up
+    # a stopped instance.
+    started = submit('start', release)
+    if not started.get('ok') or started.get('phase') != 'ready':
+        raise ValueError('retention trial instance did not start: ' + json.dumps(started)[:4000])
+    results = [backup() for _ in range(5)]
+    copies = [copy(result)[1] for result in results]
+    removed = set()
+    for confirmation in copies:
+        response = submit('backup-confirm', release, **confirmation)
+        if response.get('operation_id') != confirmation['operation']:
+            raise ValueError('confirmation did not select the verified copy')
+        removed.update(response['removed'])
+    if removed != {record['operation_id'] for record in results[:2]}:
+        raise ValueError('five confirmed backups did not leave the three newest snapshots')
+    for result in results:
+        operation = result['operation_id']
+        base = f'/var/lib/komizo/exports/{operation}'
+        test = '! test' if operation in removed else 'test'
+        guest.command(f'test -f {base}/receipt.json && {test} -f {base}/snapshot.cms')
+
+    swap(baseline)
+    rollback = backup()
+    target, confirmation = copy(rollback)
+    if submit('backup-confirm', release, accepted=False, **confirmation).get('code') != 'request_refused':
+        raise ValueError('old Core did not refuse the new request')
+    restored = directory / 'backup-rollback-restored'
+    restored.mkdir(mode=0o700)
+    sources.snapshot().unseal(target, key, restored)
+    with sqlite3.connect(f'file:{restored / "data.db"}?mode=ro', uri=True) as database:
+        rows = database.execute('SELECT application,release_digest,value FROM evidence').fetchall()
+    if rows != [(application, release, 'accepted\n')]:
+        raise ValueError('rollback backup restore changed the fixture data')
+    swap(candidate)
+    stopped = submit('stop', release)
+    if not stopped.get('ok') or stopped.get('phase') != 'prepared_stopped':
+        raise ValueError('retention trial instance did not stop: ' + json.dumps(stopped)[:4000])
+    print('Backup retention trial: v0.10.3 upgrade; five confirmed, three kept; '
+          'v0.10.3 rollback, backup, export and restore passed.', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', required=True, type=Path)
@@ -981,6 +1076,9 @@ def main():
                 print('Running exact native workload effects and protected recovery fixtures',flush=True)
                 guest.command('python3 /root/native-host/acceptance.py runtime', timeout=900)
                 owner_checks=owner_recovery(guest,directory,recovery_key,sources)
+                baseline_binary = os.environ.get('KOMIZO_BACKUP_BASELINE')
+                if args.profile == 'functional' and baseline_binary:
+                    backup_retention_trial(guest, directory, Path(baseline_binary), binary, recovery_key, sources)
                 (args.output / 'owner-recovery.json').write_text(json.dumps({'version': 1,
                     'source': {'revision': os.environ.get('NATIVE_HOST_SOURCE'), 'binary_sha256': binary_sha},
                     'checks': owner_checks}, sort_keys=True) + '\n')

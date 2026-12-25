@@ -22,7 +22,7 @@ import release_packet
 
 
 MAX_REQUEST = 4 << 20
-ACTIONS = {'deploy', 'start', 'stop', 'restart', 'inspect', 'backup', 'export', 'remove'}
+ACTIONS = {'deploy', 'start', 'stop', 'restart', 'inspect', 'backup', 'export', 'remove', 'backup-confirm'}
 NONCE = re.compile(r'[a-f0-9]{32}\Z')
 UDP_NAME = re.compile(r'[a-z][a-z0-9-]{0,30}\Z')
 # The native controller returns these phases; only operation inspection may
@@ -199,7 +199,7 @@ def registry_authority(environment):
 
 def request(application, instance, action, environment, *, descriptor=None, release_digest=None,
             release_proof=None, expected_secret_generations=None, ttl_seconds=None, timeout_seconds=1500,
-            operation=None, export_name=None, now=None, nonce=None, validity=120, token_request=identity):
+            operation=None, export_name=None, backup_copy=None, now=None, nonce=None, validity=120, token_request=identity):
     workflow(environment)
     if (not isinstance(application, str) or not release_packet.NAME.fullmatch(application)
             or not isinstance(instance, str) or not release_packet.NAME.fullmatch(instance)
@@ -265,7 +265,7 @@ def request(application, instance, action, environment, *, descriptor=None, rele
             raise ValueError('publication proof is limited to exact release admission')
         body['release_proof'] = producer_proof(release_proof, release_digest, descriptor['source']['revision'])
     if operation is not None:
-        if action not in {'inspect', 'export'} or not isinstance(operation, str) or not NONCE.fullmatch(operation):
+        if action not in {'inspect', 'export', 'backup-confirm'} or not isinstance(operation, str) or not NONCE.fullmatch(operation):
             raise ValueError('operation selection requires an exact inspection or recovery identity')
         body['operation'] = operation
     if action == 'export':
@@ -274,6 +274,12 @@ def request(application, instance, action, environment, *, descriptor=None, rele
         body['export_name'] = export_name
     elif export_name is not None:
         raise ValueError('only export can select a protected ciphertext file')
+    if action == 'backup-confirm':
+        if operation is None or not isinstance(backup_copy, dict):
+            raise ValueError('backup confirmation requires its exact operation and copy')
+        body['backup_copy'] = backup_copy
+    elif backup_copy is not None:
+        raise ValueError('only a backup confirmation can report a stored copy')
     authority = registry_authority(environment)
     if authority is not None:
         if action != 'deploy':
@@ -321,6 +327,16 @@ def receipt(raw, submitted):
         value = json.loads(raw, object_pairs_hook=oci_registry.unique_object)
     except (ValueError, UnicodeError):
         raise ValueError('submission outcome is unknown; inspect the durable operation before retrying') from None
+    if submitted['action'] == 'backup-confirm':
+        expected = {key: submitted[key] for key in ('application', 'instance', 'release_digest')}
+        expected.update(kind='komizo.backup-confirmation', version=1, operation_id=submitted['operation'])
+        if (not isinstance(value, dict) or set(value) != set(expected) | {'removed'}
+                or any(value[key] != item for key, item in expected.items())
+                or type(value['version']) is not int
+                or not isinstance(value['removed'], list)
+                or any(not isinstance(item, str) or not NONCE.fullmatch(item) for item in value['removed'])):
+            raise ValueError('backup confirmation returned an invalid identity')
+        return value
     inspecting_operation = submitted['action'] == 'inspect' and submitted.get('operation') is not None
     if inspecting_operation and (not isinstance(submitted['release_digest'], str)
             or not oci_registry.DIGEST.fullmatch(submitted['release_digest'])):

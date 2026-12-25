@@ -2,6 +2,7 @@
 """PUT sealed backup ciphertext to S3-compatible storage from a CI runner."""
 import argparse
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import hmac
 import http.client
@@ -264,7 +265,14 @@ def put_object(url, body, content_type, access_key, secret_key, host, deadline=N
             status = getattr(response, 'status', None) or response.getcode()
             if status not in {200, 201, 204}:
                 raise RuntimeError(f'backup PUT returned HTTP {status}')
-            return status
+            expiration = getattr(response, 'headers', {}).get('x-amz-expiration', '')
+            match = re.search(r'(?:^|,\s*)expiry-date="([^"]+)"', expiration)
+            if match:
+                try:
+                    return int(parsedate_to_datetime(match[1]).timestamp())
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            return None
     except urllib.error.HTTPError as error:
         if error.code in {409, 412}:
             raise ValueError(f'backup object already exists{error_detail(error)}') from error
@@ -296,15 +304,25 @@ def upload_pair(slug, cms_body, receipt, taken_at):
     host, bucket = secret['BACKUP_S3_HOSTNAME'], secret['BACKUP_S3_BUCKET']
     cms_url = f'https://{host}/{bucket}/{cms_key}'
     receipt_url = f'https://{host}/{bucket}/{receipt_key}'
-    put_object(cms_url, cms_body, 'application/octet-stream',
-               secret['BACKUP_S3_ACCESS_KEY'], secret['BACKUP_S3_SECRET_KEY'], host, cms_body.deadline)
+    cms_expiry = put_object(cms_url, cms_body, 'application/octet-stream',
+                            secret['BACKUP_S3_ACCESS_KEY'], secret['BACKUP_S3_SECRET_KEY'], host, cms_body.deadline)
     cms_body.unchanged()
     try:
-        put_object(receipt_url, receipt_body, 'application/json',
-                   secret['BACKUP_S3_ACCESS_KEY'], secret['BACKUP_S3_SECRET_KEY'], host, cms_body.deadline)
+        receipt_expiry = put_object(receipt_url, receipt_body, 'application/json',
+                                    secret['BACKUP_S3_ACCESS_KEY'], secret['BACKUP_S3_SECRET_KEY'], host, cms_body.deadline)
     except (ValueError, RuntimeError, OSError) as error:
         raise RuntimeError(f'receipt PUT failed after {cms_key} may now exist') from error
-    return {'slug': slug, 'cms_key': cms_key, 'receipt_key': receipt_key, 'hostname': host}
+    result = {'slug': slug, 'cms_key': cms_key, 'receipt_key': receipt_key, 'hostname': host}
+    if cms_expiry and receipt_expiry and os.environ.get('GITHUB_OUTPUT'):
+        copy = {'location': cms_url, 'expires_at': min(cms_expiry, receipt_expiry),
+                'files': [
+                    {'name': 'snapshot.cms', 'size_bytes': cms_body.size, 'sha256': 'sha256:' + cms_body.sha256},
+                    {'name': 'receipt.json', 'size_bytes': len(receipt_body),
+                     'sha256': 'sha256:' + hashlib.sha256(receipt_body).hexdigest()},
+                ]}
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+            output.write('backup-copy=' + json.dumps(copy, separators=(',', ':')) + '\n')
+    return result
 
 
 def main():
