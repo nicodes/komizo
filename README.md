@@ -64,13 +64,23 @@ komizo-box install --authorized-keys /absolute/path/submission-public-keys
 
 Bootstrap verifies the Caddy executable and provenance receipt, manages fixed OpenRC infrastructure services and creates the restricted `komizo-submit` account and independent unprivileged `komizo-proxy` account. Individual applications do not receive host SSH accounts. GitHub application/action authorization is checked independently inside the protected controller; possession of a submission key grants no application authority.
 
-To replace `komizo-box` with a newer version, install the new executable, restart the `komizo-dns` service, and then restart the `komizo-controller` service. Submit nothing until all three steps are done. Keep this order: while containers run, a newer controller refuses the DNS service of the older version and restarts again and again. The controller sends a diagnostic line before a refused or failed result, and a `submit` from an older version cannot read it: that submitter loses the receipt. A newer `submit` works with an older controller.
-
 Komizo does not edit the host firewall. If an application uses a public UDP port, [allow it in the forward path](#allow-the-traffic-through-the-owners-firewall).
 
 To enable SSH host key discovery for CI, add `"ssh_host_keys": {"hostname": "server.example", "port": 22}` to `/etc/komizo/proxy.json`. Assign that hostname to the host's public ingress and reserve it for the platform. Caddy manages TLS and serves the public key document at `https://server.example/.well-known/komizo-ssh-host-keys`. Bootstrap publishes the document from the system `sshd` configuration. When enabling discovery on an installed host or after reloading `sshd` with rotated keys, run `komizo-box publish-ssh-host-keys` as root and verify a fresh HTTPS fetch and strict SSH connection before relying on discovery.
 
 Policy types and finite constraints are defined in [the deployment model](src/deployment/model.rs) and [validation](src/deployment/validation.rs). Protected policy, state and secret files remain private. Installed public assets use a separate readable, immutable serving cache.
+
+### Replace Core on a running host
+
+Use [`scripts/replace-core.sh`](scripts/replace-core.sh) on the host as root. Keep it in a private directory with the replacement `komizo-box` binary. Verify the binary's release checksum and attestation before you run the script.
+
+- `sh replace-core.sh check FILE` checks the host and the replacement. It records the running containers and the operations that wait for an owner. It saves the installed binary as `komizo-box-before` if that file does not exist.
+- `sh replace-core.sh swap FILE` replaces the binary and restarts `komizo-dns`, `komizo-expiry`, and `komizo-controller` in that order. The swap continues if the SSH session ends. Read `swap.log` for the result.
+- `sh replace-core.sh after` checks the services, running executables, containers, operations, and health checks after the swap.
+
+To roll back, run `sh replace-core.sh swap ./komizo-box-before` from the script directory, then run `sh replace-core.sh after`.
+
+If you replace the binary manually, use the same restart order. Submit nothing until the services have restarted. While containers run, a newer controller refuses the DNS service of the older version. An older `submit` cannot read the diagnostic line that a newer controller sends before a refused or failed result, so it loses the receipt. A newer `submit` works with an older controller.
 
 ## Author and deliver an application
 
@@ -507,6 +517,14 @@ To retire production, stop the instance and inspect its installed release and vo
 
 Protected backup bundles capture the actual installed descriptor and data, encrypt snapshots to the owner's public recovery certificate and export exact ciphertext/receipt pairs. The private recovery key stays with the owner. Retained data can be captured when an API never started. Migration or credential recovery requires independently verified owner evidence.
 
+Core keeps the newest three complete backups of each instance, the current backup, and every backup without a valid confirmation. Core never removes backups made before v0.11.0 under this retention policy.
+
+In the deployment and operations workflows, **Confirm the stored backup to Core** runs after a successful GitHub artifact upload or a verified object store upload. The step selects the verified copy with the latest known future expiry. It sends a `backup-confirm` request with the backup operation, release, copy location, expiry, and the sizes and SHA-256 hashes of the snapshot and receipt. If confirmation fails, the workflow can continue and Core keeps the unconfirmed backup.
+
+After accepting a confirmation, Core checks the backups of the same instance. Core can remove an older encrypted snapshot only if three newer complete backups exist and the older snapshot has a matching, unexpired external copy confirmation. Core also requires an installed instance with no unresolved operations and checks that the older snapshot is intact and is not the current backup. Core removes only `snapshot.cms`. It keeps the receipt and operation history.
+
+In `komizo-box status`, `backups` lists totals by application across its instances. `count` is the number of completed backups that still have a local snapshot. `size_bytes` includes those snapshots and their readable receipts. `unconfirmed` counts those local backups with no valid confirmation. If Core cannot read the operation inventory, `backups` is `null`.
+
 Four time limits apply to a requested backup. Each one must leave time for the limits above it:
 
 | Limit | Set in | Value | It covers |
@@ -654,6 +672,8 @@ If you retry a failed packet deployment in GitHub, choose **Re-run all jobs**. T
 ## Contributor verification
 
 Contributor tools are pinned in `mise.toml`. The repository owns the native build, acceptance tests, and release workflows. Akros checks the repository contract and verifies release inputs.
+
+If you change `README.md`, update its SHA-256 in `.github/readme-source.toml` in the same commit.
 
 ```sh
 mise run help

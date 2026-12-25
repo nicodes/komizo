@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import tarfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / 'postgres-runtime/su-exec'
@@ -333,6 +333,42 @@ class SourceOwnedEntrypoint(unittest.TestCase):
             for current in variants:
                 with self.assertRaises(ValueError):
                     self.contract.reader_identity(current, image, value['Name'], 'owned-token', value['Id'])
+
+    def test_image_file_retries_one_short_read(self):
+        path = '/usr/local/bin/['
+        raw = b'\x7fELF\0\n'
+        expected = hashlib.sha256(raw).hexdigest()
+        short = subprocess.CompletedProcess([], 0, b'6\n' + raw[:4])
+        complete = subprocess.CompletedProcess([], 0, b'6\n' + raw)
+        reader = Mock(side_effect=[short, complete])
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            self.assertEqual(self.contract.verified_image_file(path, expected, reader), raw)
+        self.assertEqual(reader.call_count, 2)
+        reader.assert_called_with(path)
+        self.assertIn('retrying once', output.getvalue())
+        self.assertIn('4 bytes read, image size 6, exit code 0', output.getvalue())
+
+    def test_image_file_reports_failed_reads_and_hash_mismatches(self):
+        path = '/usr/local/lib/example.so'
+        raw = b'\x7fELF\0\n'
+        expected = hashlib.sha256(raw).hexdigest()
+        for body, status, reason, attempts in [
+            (raw[:4], 0, 'Short image file read after retry', 2),
+            (b'\x7fELF\1\n', 0, 'Image file differs from contract', 1),
+            (raw, 9, 'Image file read failed', 1),
+        ]:
+            with self.subTest(reason=reason):
+                reader = Mock(return_value=subprocess.CompletedProcess([], status, b'6\n' + body))
+                with contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(AssertionError, reason) as raised:
+                        self.contract.verified_image_file(path, expected, reader)
+                diagnostic = str(raised.exception)
+                self.assertIn(path, diagnostic)
+                self.assertIn(f'expected SHA-256 {expected}', diagnostic)
+                self.assertIn(f'actual SHA-256 {hashlib.sha256(body).hexdigest()}', diagnostic)
+                self.assertIn(f'{len(body)} bytes read, image size 6, exit code {status}', diagnostic)
+                self.assertEqual(reader.call_count, attempts)
 
 
 if __name__ == '__main__':

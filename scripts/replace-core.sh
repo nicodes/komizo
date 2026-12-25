@@ -1,7 +1,7 @@
 #!/bin/sh
 # Replace komizo-box on a running host, and go back in the same way.
 #
-#   replace-core.sh check FILE   change nothing; say if FILE can be installed
+#   replace-core.sh check FILE   leave services running; say if FILE can be installed
 #   replace-core.sh swap FILE    install FILE and restart what runs it
 #   replace-core.sh after        compare the host with what `check` saw
 #
@@ -15,7 +15,9 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 here=$(cd "$(dirname "$0")" && pwd)
 installed=/usr/local/bin/komizo-box
 state=/var/lib/komizo
-group=/sys/fs/cgroup/komizo/control/controller
+groups=/sys/fs/cgroup/komizo
+group=$groups/control/controller
+proc=/proc
 
 stop() { printf 'result: STOP, %s\n' "$*"; exit 1; }
 passed() { printf 'result: passed\n'; exit 0; }
@@ -27,6 +29,17 @@ in_flight() { operations -L '"phase":"\(ready\|prepared_stopped\|failed\|needs_r
 services() {
   for service in komizo-dns komizo-controller komizo-proxy komizo-expiry; do
     started "$service" || stop "$service is not started"
+  done
+}
+
+check_executables() {
+  pids=$(cat "$groups/$2/cgroup.procs") || stop "cannot read the process list for $1"
+  for pid in $pids; do
+    # A process can exit after we read the list.
+    executable=$(readlink "$proc/$pid/exe") || continue
+    case "$executable" in
+      *' (deleted)') stop "$1 runs a deleted program (PID $pid): $executable" ;;
+    esac
   done
 }
 
@@ -50,8 +63,8 @@ check() {
   passed
 }
 
-# Runs apart from the SSH session. The order matters: a controller refuses a
-# DNS service that runs another version.
+# Runs apart from the SSH session. Restart both Core workers before the
+# controller admits operations. The controller refuses DNS from another version.
 exchange() {
   if started komizo-controller; then
     running=$(in_flight)
@@ -72,6 +85,8 @@ exchange() {
   fi
   rc-service komizo-dns restart || stop 'komizo-dns did not restart'
   printf '%s komizo-dns restarted\n' "$(date -u +%T)"
+  rc-service komizo-expiry restart || stop 'komizo-expiry did not restart'
+  printf '%s komizo-expiry restarted\n' "$(date -u +%T)"
   # The service command has its own limit of 120 seconds. Never put a shorter one around it.
   rc-service komizo-controller "$verb" || stop 'komizo-controller did not start'
   printf '%s komizo-controller ready\n' "$(date -u +%T)"
@@ -97,6 +112,10 @@ checked_since() {
 after() {
   printf 'installed: %s\n' "$("$installed" version)"
   services
+  check_executables komizo-dns control/dns
+  check_executables komizo-expiry control/watchdogs
+  check_executables komizo-controller control/controller
+  check_executables komizo-proxy proxy/server
   "$installed" dns-guard || stop 'the DNS service is refused'
   containers | diff "$here/containers-before" - || stop 'a container changed'
   operations -l '"phase":"needs_reconciliation"' | diff "$here/waiting-before" - || stop 'another operation waits for an owner'
