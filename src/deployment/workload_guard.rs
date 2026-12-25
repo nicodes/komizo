@@ -26,6 +26,19 @@ pub(crate) struct Lifetimes {
     payload: (u32, u64),
     monitor: (u32, u64),
 }
+impl Lifetimes {
+    /// A missing or reused PID proves that this exact payload ended.
+    pub(super) fn payload_exited(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            linux::payload_exited(self.payload)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+}
 #[cfg(test)]
 impl Lifetimes {
     pub(crate) fn for_test(pid: u32, start: u64) -> Self {
@@ -584,6 +597,31 @@ mod linux {
             conmon_argv(&self.read("cmdline", 32768)?, id)
         }
     }
+
+    pub(super) fn payload_exited((pid, start): (u32, u64)) -> bool {
+        match Process::open(pid) {
+            Ok(process) => process.start != start,
+            Err(error) => process_ended(&error),
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn exit_observation_selects_the_exact_payload_lifetime() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = Process::open(pid).unwrap().start;
+        let live = payload_exited((pid, start));
+        let reused = payload_exited((pid, start + 1));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!live);
+        assert!(reused);
+        assert!(payload_exited((pid, start)));
+    }
     /// Protected control files of the container's own resource group.
     struct Controls(File);
     impl Controls {
@@ -810,9 +848,17 @@ fn kernel_limits(memory: &str, swap: &str, pids: &str, cpu: &str, limits: &Limit
     Ok(())
 }
 pub fn verify_limits(value: &Value, group: &Group, limits: &Limits) -> Result<()> {
+    verified_lifetimes(value, group, limits).map(drop)
+}
+
+pub(super) fn verified_lifetimes(
+    value: &Value,
+    group: &Group,
+    limits: &Limits,
+) -> Result<Option<Lifetimes>> {
     #[cfg(target_os = "linux")]
     {
-        linux::verify(value, group, Some(limits)).map(drop)
+        linux::verify(value, group, Some(limits))
     }
     #[cfg(not(target_os = "linux"))]
     {
