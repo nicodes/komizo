@@ -193,10 +193,14 @@ def image_reader(image):
         reader_identity(values[0], image, name, token, container_id)
         return values[0]
 
-    def execute(reference, arguments):
+    def execute(reference, arguments, *, check=True):
         if reference != image or inspect()['State']['Running'] is not True:
             raise ValueError('runtime image reader subject changed or stopped')
-        return native().run(['exec', container_id, *arguments], check=True, capture_output=True, timeout=30)
+        return native().run(['exec', container_id, *arguments], check=check, capture_output=True, timeout=30)
+
+    def read_sized(reference, path):
+        return execute(reference, ['/bin/sh', '-euc',
+            'stat -Lc %s -- "$1"; exec cat -- "$1"', 'read-image-file', path], check=False)
 
     try:
         started = native().run(['run', '--detach', '--name', name, '--pull=never', '--network=none',
@@ -210,7 +214,8 @@ def image_reader(image):
             raise ValueError('runtime image reader has no exact native ID')
         inspect()
         yield (lambda reference, path: execute(reference, ['cat', path]).stdout,
-               lambda reference, text: execute(reference, ['/bin/sh', '-euc', text]).stdout.decode())
+               lambda reference, text: execute(reference, ['/bin/sh', '-euc', text]).stdout.decode(),
+               read_sized)
     finally:
         present = native().run(['container', 'exists', name], capture_output=True, timeout=30)
         if present.returncode == 0:
@@ -220,6 +225,27 @@ def image_reader(image):
                 raise ValueError('owned runtime image reader survived cleanup')
         elif present.returncode != 1:
             raise ValueError('runtime image reader cleanup presence is uncertain')
+
+
+def verified_image_file(path, expected_hash, read_sized):
+    for attempt in range(2):
+        result = read_sized(path)
+        header, separator, raw = result.stdout.partition(b'\n')
+        size = int(header) if separator and re.fullmatch(rb'[0-9]{1,20}', header) else None
+        actual_hash = hashlib.sha256(raw).hexdigest()
+        diagnostic = (f'{path!r}: expected SHA-256 {expected_hash}, actual SHA-256 {actual_hash}, '
+                      f'{len(raw)} bytes read, image size {size if size is not None else "unknown"}, '
+                      f'exit code {result.returncode}')
+        if size is not None and len(raw) < size:
+            if attempt == 0:
+                print(f'Short image file read; retrying once: {diagnostic}', file=sys.stderr, flush=True)
+                continue
+            raise AssertionError(f'Short image file read after retry: {diagnostic}')
+        if result.returncode != 0 or size is None:
+            raise AssertionError(f'Image file read failed: {diagnostic}')
+        if len(raw) != size or actual_hash != expected_hash:
+            raise AssertionError(f'Image file differs from contract: {diagnostic}')
+        return raw
 
 
 def image_contract(image, *, wrapper=None):
@@ -244,13 +270,23 @@ def image_contract(image, *, wrapper=None):
     assert environment(actual['Config']) == environment(base['Config']) | {
         'PG_MAJOR':'18','PG_VERSION':'18.6','PGDATA':'/var/lib/postgresql/18/docker','LANG':'en_US.utf8'}
 
-    with image_reader(image) as (inspect_file, command):
-        upstream = (ROOT/'postgres-runtime/runtime/entrypoint/docker-entrypoint.sh').read_bytes()
-        assert hashlib.sha256(upstream).hexdigest()==pin['entrypoint_source']['files_sha256']['docker-entrypoint.sh']
+    with image_reader(image) as (inspect_file, command, read_sized):
+        def verify_file(path, expected_hash):
+            return verified_image_file(path, expected_hash, lambda path: read_sized(image, path))
+
+        source = ROOT/'postgres-runtime/runtime/entrypoint/docker-entrypoint.sh'
+        upstream = source.read_bytes()
+        expected = pin['entrypoint_source']['files_sha256']['docker-entrypoint.sh']
+        actual_hash = hashlib.sha256(upstream).hexdigest()
+        assert actual_hash == expected, (f'{source.name}: expected SHA-256 {expected}, '
+                                         f'actual SHA-256 {actual_hash}, {len(upstream)} bytes read')
         assert upstream.count(b'exec gosu postgres ') == 1
-        assert inspect_file(image,'/usr/local/bin/docker-entrypoint.sh') == upstream.replace(
-            b'exec gosu postgres ',b'exec su-exec postgres '), 'Entrypoint changed beyond the reviewed launcher replacement'
-        verify_wrapper(entrypoint, wrapper_bytes, lambda path: inspect_file(image, path),
+        expected_entrypoint = upstream.replace(b'exec gosu postgres ', b'exec su-exec postgres ')
+        installed_entrypoint = verify_file('/usr/local/bin/docker-entrypoint.sh',
+                                           hashlib.sha256(expected_entrypoint).hexdigest())
+        assert installed_entrypoint == expected_entrypoint
+        verify_wrapper(entrypoint, wrapper_bytes,
+                       lambda path: verify_file(path, hashlib.sha256(wrapper_bytes).hexdigest()),
                        lambda text: command(image, text))
         runtime = json.loads(inspect_file(image,'/usr/local/share/komizo-postgres-runtime.json'))
         assert runtime['kind']=='komizo.postgres-runtime' and runtime['version']==1 and runtime['pin']==pin
@@ -270,10 +306,9 @@ def image_contract(image, *, wrapper=None):
             control=inspect_file(image,'/var/lib/dpkg/status.d/'+name).decode()
             assert 'Version: '+version+'+komizo1\n' in control
         assert set(pin['postgresql']['configure']) <= set(shlex.split(command(image,'pg_config --configure')))
-        sample = inspect_file(image, '/usr/local/share/postgresql/postgresql.conf.sample')
         sample_patch = next(patch for patch in pin['postgresql']['source_patches']
                             if patch['path'] == 'src/backend/utils/misc/postgresql.conf.sample')
-        assert hashlib.sha256(sample).hexdigest() == sample_patch['sha256_after'], 'Installed interface default differs from the declared source patch'
+        verify_file('/usr/local/share/postgresql/postgresql.conf.sample', sample_patch['sha256_after'])
         assert command(image,'postgres --version').strip()=='postgres (PostgreSQL) 18.6'
         assert command(image,'pg_config --version').strip()=='PostgreSQL 18.6'
         assert command(image,'readlink /var/run').strip()=='/run', 'The frozen entrypoint socket path lost its canonical alias'
@@ -284,8 +319,7 @@ def image_contract(image, *, wrapper=None):
         for name,record in runtime['executables'].items():
             path=record['path']
             assert path in ['/usr/local/bin/'+name,'/usr/bin/'+name]
-            actual_bytes=inspect_file(image,path)
-            assert hashlib.sha256(actual_bytes).hexdigest()==record['sha256']
+            actual_bytes=verify_file(path, record['sha256'])
             if record['kind']=='elf':
                 assert actual_bytes[:4]==b'\x7fELF'
                 linked=command(image,'ldd '+path)
@@ -299,8 +333,8 @@ def image_contract(image, *, wrapper=None):
         for path, record in payloads.items():
             assert payload_path(path), 'Invalid runtime ELF payload inventory path: ' + repr(path)[:4096]
             assert set(record) == {'sha256', 'kind', 'needed', 'dynamic_dependencies'}
-            raw = inspect_file(image, path)
-            assert raw.startswith(b'\x7fELF') and hashlib.sha256(raw).hexdigest() == record['sha256']
+            raw = verify_file(path, record['sha256'])
+            assert raw.startswith(b'\x7fELF'), f'Not an ELF payload: {path!r}'
             assert record['kind'] in {'static', 'dynamic'} and isinstance(record['needed'], list)
             if record['kind'] == 'dynamic':
                 linked = command(image, 'ldd ' + shlex.quote(path))
@@ -312,9 +346,8 @@ def image_contract(image, *, wrapper=None):
             'library': 'libxxhash.so.0', 'host_builder_would_resolve': True,
             'runtime_missing_library_refused': True, 'selected_library_restored': True}
         command(image, 'test "$(id -u postgres):$(id -g postgres)" = \'999:999\'\ntest "$(getconf GNU_LIBC_VERSION)" = \'glibc 2.41\'\nlocale -a | grep -Fx \'en_US.utf8\'\ntest ! -e /usr/local/bin/gosu\ntest ! -e /etc/ssl/private/ssl-cert-snakeoil.key\ntest ! -e /usr/bin/gpg\ntest ! -e /usr/bin/perl\n! command -v mountpoint\ntest "$(readlink /usr/bin/awk)" = mawk\n! test -u /usr/local/bin/su-exec\n! test -g /usr/local/bin/su-exec\n')
-        launcher = inspect_file(image,'/usr/local/bin/su-exec')
         stamp = inspect_file(image,'/usr/local/share/komizo-su-exec.sha256').decode().strip()
-        assert hashlib.sha256(launcher).hexdigest() == stamp
+        launcher = verify_file('/usr/local/bin/su-exec', stamp)
         assert launcher[:6] == b'\x7fELF\x02\x01', 'Launcher is not a native static ELF64 executable'
         offset, entry_size, count = struct.unpack_from('<Q',launcher,32)[0], *struct.unpack_from('<HH',launcher,54)
         assert entry_size >= 56 and offset + count * entry_size <= len(launcher)
