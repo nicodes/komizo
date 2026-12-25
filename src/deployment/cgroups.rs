@@ -311,6 +311,42 @@ fn write(directory: &File, name: &str, value: &str) -> Result<()> {
     control(directory, name, true)?.write_all(value.as_bytes())?;
     Ok(())
 }
+
+fn optional_control(directory: &File, name: &str) -> Result<Option<String>> {
+    match text(directory, name) {
+        Ok(value) => Ok(Some(value)),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Clear IO overrides that are no longer part of an empty instance allocation.
+fn clear_instance_io(directory: &File, controls: &ResourceControls) -> Result<()> {
+    if controls.io_weight.is_none()
+        && let Some(weight) = optional_control(directory, "io.weight")?
+        && weight.trim() != "default 100"
+    {
+        write(directory, "io.weight", "default 100")?;
+    }
+    if let Some(rates) = optional_control(directory, "io.max")? {
+        for line in rates.lines() {
+            let Some((device, _)) = line.split_once(' ') else {
+                continue;
+            };
+            if !controls.io_max.iter().any(|rate| rate.device == device) {
+                write(directory, "io.max", &format!("{device} rbps=max wbps=max"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn enable(directory: &File) -> Result<()> {
     let available = text(directory, "cgroup.controllers")?;
     let available = available.split_whitespace().collect::<Vec<_>>();
@@ -404,6 +440,18 @@ pub fn prepare(
         // live groups are read back; policy changes require prior quiescence.
         capacity::verify_cgroup(&group.path(), limits, controls)?;
     } else {
+        // Instance groups can be reused with other limits by restart or Return.
+        // IO files are optional, and their old settings do not reset on stop.
+        if group
+            .relative
+            .rsplit_once('/')
+            .is_some_and(|(pool, child)| {
+                child.starts_with("kmz-")
+                    && matches!(pool, "/komizo/production" | "/komizo/previews")
+            })
+        {
+            clear_instance_io(&directory, controls)?;
+        }
         for (name, value) in values(limits, controls)? {
             write(&directory, name, &value)?;
         }

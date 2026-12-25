@@ -435,6 +435,19 @@ fn preserved_by(
     Ok(previous == serde_json::to_value(installed)?)
 }
 
+fn render_installations(store: &Store, background: bool) -> Result<Vec<Arc<Installed>>> {
+    let mut installations = if background {
+        super::ledger::instances(store)?
+    } else {
+        instances(store)?.into_iter().map(Arc::new).collect()
+    };
+    // Replacing an instance record can change its directory order without changing its routes.
+    installations.sort_unstable_by(|left, right| {
+        (&left.application, &left.instance).cmp(&(&right.application, &right.instance))
+    });
+    Ok(installations)
+}
+
 /// The maintenance loop runs this each second. In the `background` it uses
 /// what it remembers of finished records and healthy services.
 fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<()> {
@@ -448,11 +461,7 @@ fn refresh_locked(store: &Store, deadline: Instant, background: bool) -> Result<
     let mut body = globals(&policy);
     body.push_str(&platform_site(&policy));
     let mut hosts = BTreeMap::new();
-    let installations = if background {
-        super::ledger::instances(store)?
-    } else {
-        instances(store)?.into_iter().map(Arc::new).collect()
-    };
+    let installations = render_installations(store, background)?;
     for installed in installations.into_iter().filter(|r| r.desired_running) {
         let unresolved = if background {
             super::ledger::unresolved(store, &installed.application, &installed.instance)?
@@ -789,6 +798,39 @@ mod observation_tests {
         assert!(healthy(&state(true, ""), false));
         assert!(!healthy(&state(false, ""), false));
         assert!(!healthy(&json!({}), false));
+    }
+
+    #[test]
+    fn proxy_renders_installations_in_a_stable_order() {
+        let (mut first, _, _) = fixture();
+        first.application = "alpha".into();
+        let mut preview = first.clone();
+        preview.instance = "pr-1".into();
+        let mut last = first.clone();
+        last.application = "beta".into();
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let entries = [&preview, &first, &last];
+        let expected = [
+            ("alpha", "pr-1"),
+            ("alpha", "production"),
+            ("beta", "production"),
+        ];
+        for (name, order) in [("forward", entries), ("reverse", [&last, &first, &preview])] {
+            let store = Store::new(root.join(name)).unwrap();
+            for installed in order {
+                store.save_installed(installed).unwrap();
+            }
+            for background in [false, true] {
+                let installed = render_installations(&store, background).unwrap();
+                let actual: Vec<_> = installed
+                    .iter()
+                    .map(|record| (record.application.as_str(), record.instance.as_str()))
+                    .collect();
+                assert_eq!(actual, expected, "{name}, background={background}");
+            }
+        }
     }
 
     #[test]

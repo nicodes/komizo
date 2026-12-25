@@ -70,3 +70,5 @@ reason = "Reusable delivery workflow. The caller selects a trusted runner throug
 name = "Komizo"
 kind = "foundation"
 component = "komizo"
+[workflows]
+merge = "ci"

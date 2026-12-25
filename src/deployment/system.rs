@@ -795,15 +795,30 @@ pub fn instance_allocation(
             .ok_or_else(|| anyhow!("preview allocation missing"))?;
         (&preview.limits, &preview.controls)
     };
-    let group = cgroups::instance_group(&policy.application, instance)?;
+    set_instance_allocation(
+        store,
+        system,
+        &policy.application,
+        instance,
+        limits,
+        controls,
+    )
+}
+
+pub(super) fn set_instance_allocation(
+    store: &Store,
+    system: &System,
+    application: &str,
+    instance: &str,
+    limits: &Limits,
+    controls: &ResourceControls,
+) -> Result<()> {
+    let group = cgroups::instance_group(application, instance)?;
     resource_config(
         store,
         &group,
-        &format!(
-            "cgroup-{}",
-            units::namespace(&policy.application, instance)?
-        ),
-        (&policy.application, instance),
+        &format!("cgroup-{}", units::namespace(application, instance)?),
+        (application, instance),
         limits,
         controls,
         system.deadline,
@@ -838,6 +853,22 @@ pub fn recorded_allocation(application: &str, instance: &str) -> Result<Instance
         units::namespace(application, instance)?
     ))?;
     allocation_at(path, &cgroups::instance_group(application, instance)?)
+}
+
+pub(super) fn protected_allocation(
+    store: &Store,
+    application: &str,
+    instance: &str,
+) -> Result<InstanceAllocation> {
+    let allocation = recorded_allocation(application, instance)?;
+    verify_unit(
+        store,
+        &allocation.path,
+        application,
+        instance,
+        &allocation.sha256,
+    )?;
+    Ok(allocation)
 }
 
 fn allocation_at(path: PathBuf, group: &Group) -> Result<InstanceAllocation> {

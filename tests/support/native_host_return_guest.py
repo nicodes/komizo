@@ -548,6 +548,10 @@ CASES = {
         'refused, then maintained', None, act=lambda: secret_grant_refused()),
     'changed-policy-return': case('23', FRESH, 'the policy gets other limits, a deployment returns, the service is killed',
         'returned, then maintained', None, act=lambda: returned_then_maintained()),
+    'owner-restart-applies-limits': case('25', DATABASE, 'the owner restarts with new limits',
+        'ready with the new limits', None, act=lambda: owner_restart_with_limits(False)),
+    'owner-restart-restores-limits': case('25', DATABASE, 'the new allocation fails after stopping the services',
+        'failed with the old services and limits restored', None, act=lambda: owner_restart_with_limits(True)),
     # The backup changed nothing, so only its owner's requests wait.
     'unfinished-backup': case('24', DATABASE, 'a backup waits for its owner; services are killed, and one is paused',
         'maintained, then recovered', None, act=lambda: unfinished_backup()),
@@ -699,13 +703,17 @@ def service(app, name='api'):
     return json.loads(podman('container', 'inspect', record['id']).stdout)[0]
 
 
-def memory_limit(app):
-    """The limit that the kernel has for the whole instance."""
+def instance_group(app):
     group = Path('/proc', str(service(app)['State']['Pid']), 'cgroup').read_text().strip().split('::')[1]
     parts = group.strip('/').split('/')
     if parts[:2] != ['komizo', 'production']:
         raise ValueError('the service is outside its instance group: ' + group)
-    return int(Path('/sys/fs/cgroup', *parts[:3], 'memory.max').read_text())
+    return Path('/sys/fs/cgroup', *parts[:3])
+
+
+def memory_limit(app):
+    """The limit that the kernel has for the whole instance."""
+    return int((instance_group(app) / 'memory.max').read_text())
 
 
 def kill_service(app, name='api'):
@@ -823,19 +831,86 @@ def returned_then_maintained():
     if installed(app) is None:
         base(app)
     record = installed(app)
+    limit = memory_limit(app)
     with KeptPolicy(app):
         raised = runtime.limits(112, 250, 96)
         change_policy(app, lambda value: value.update(limits=raised))
         result = deploy(unhealthy(plain(label('changed-policy-return'), app=app)))
-        state = (journal(result.get('operation_id', '-'), 'return.json') or {}).get('state')
-        if result.get('phase') != 'failed' or state != 'returned' or installed(app)['operation_id'] != record['operation_id']:
-            raise ValueError('the deployment did not return: ' + json.dumps([result, state]))
+        operation = result.get('operation_id', '-')
+        returned = journal(operation, 'return.json') or {}
+        failure = journal(operation, 'failure.json') or {}
+        if (result.get('phase') != 'failed' or returned.get('state') != 'returned'
+                or failure.get('facts', {}).get('category') != 'unhealthy'
+                or installed(app)['operation_id'] != record['operation_id']):
+            raise ValueError('the unhealthy deployment did not return: ' + json.dumps([result, returned, failure]))
         expect_policy(app, changed=True)
-        limit = memory_limit(app)
+        if memory_limit(app) != limit:
+            raise ValueError('Return did not restore the previous instance limits')
         seconds = comes_back(app, kill_service(app))
         if memory_limit(app) != limit:
             raise ValueError('maintenance applied other limits')
-        return {'seconds after the return': seconds, 'memory limit after the return': limit}
+        return {'operation': operation, 'seconds after the return': seconds,
+                'memory limit after the return': limit}
+
+
+def owner_restart_with_limits(fail):
+    app = DATABASE
+    before = installed(app)
+    before_rows = rows()
+    before_reservation = reservation(app)
+    old_limits = before_reservation['limits']
+    new_limits = runtime.limits(288, 650, 208)
+    services = before['resources']['containers']
+    before_services = {name: service(app, name) for name in services}
+    allocation_file = STATE / 'service-configs' / ('cgroup-' + instance_group(app).name + '.json')
+    before_allocation = allocation_file.read_bytes()
+    new_controls = {'cpu_weight': 200, 'memory_high_bytes': 250 * MiB}
+    with KeptPolicy(app):
+        change_policy(app, lambda value: value.update(limits=new_limits, controls=new_controls))
+        if fail:
+            write(FAULTS, b'restart-allocation fail\n')
+        try:
+            result = action(app, 'restart')
+        finally:
+            pending = FAULTS.read_text().strip() if FAULTS.exists() else ''
+            FAULTS.unlink(missing_ok=True)
+        if pending or result.get('phase') != ('failed' if fail else 'ready') or result.get('ok') is not (not fail):
+            raise ValueError('owner restart did not settle: ' + json.dumps(result))
+        if fail:
+            failure = journal(result['operation_id'], 'failure.json')
+            if 'restart-allocation' not in failure['context'] or allocation_file.read_bytes() != before_allocation:
+                raise ValueError('the forced allocation failure did not restore the protected record')
+        after = installed(app)
+        expected_operation = before['operation_id'] if fail else result['operation_id']
+        if (not after['desired_running'] or after['operation_id'] != expected_operation
+                or after['release_digest'] != before['release_digest']
+                or after['resources']['volumes'] != before['resources']['volumes']
+                or after['secret_snapshots'] != before['secret_snapshots']
+                or rows() != before_rows or stated(app)['unresolved_operations']):
+            raise ValueError('owner restart changed the installed release or data, or replayed its job')
+        for name, old_service in before_services.items():
+            current = service(app, name)
+            if (current['Id'] != old_service['Id'] or not current['State']['Running']
+                    or current['State']['StartedAt'] == old_service['State']['StartedAt']):
+                raise ValueError('owner restart did not restart the same service: ' + name)
+        limits = old_limits if fail else new_limits
+        expected_reservation = {**before_reservation, 'limits': limits, 'memory_reservation_bytes': limits['memory_bytes']}
+        if reservation(app) != expected_reservation or json.loads(allocation_file.read_bytes())['limits'] != limits:
+            raise ValueError('owner restart left a different capacity reservation or kernel record')
+        group = instance_group(app)
+        cpu, period = map(int, (group / 'cpu.max').read_text().split())
+        pids = int((group / 'pids.max').read_text())
+        memory = memory_limit(app)
+        controls = json.loads(before_allocation)['controls'] if fail else new_controls
+        if memory != limits['memory_bytes'] or pids != limits['pids'] or cpu * 1000 != period * limits['milli_cpus']:
+            raise ValueError('owner restart left different memory, PID or CPU limits in the kernel')
+        if ((group / 'memory.high').read_text().strip() != str(controls.get('memory_high_bytes') or 'max')
+                or int((group / 'cpu.weight').read_text()) != (controls.get('cpu_weight') or 100)):
+            raise ValueError('owner restart left different memory pressure or CPU weight controls')
+        answers(app, before['release_digest'])
+    return {'operation': result['operation_id'], 'memory_bytes': memory, 'pids': pids,
+            'milli_cpus': cpu * 1000 // period, 'release_digest': before['release_digest'],
+            'retained_rows': len(before_rows)}
 
 
 def unfinished_backup():
@@ -1364,7 +1439,18 @@ def reset(app):
 
 def cases(kind='failures'):
     print(json.dumps({name: {key: value[key] for key in ['row', 'app', 'end', 'stopped', 'instance']}
-        for name, value in CASES.items()}))
+         for name, value in CASES.items()}))
+
+
+def fixture_ready(app):
+    """Check the installed release and its HTTPS page before using another entry point."""
+    value = runtime.submit(runtime.request(app, 'inspect'))
+    current = value.get('installed')
+    if value.get('kind') != 'komizo.instance' or not current or not current['desired_running']:
+        raise ValueError('the ' + app + ' fixture is not running')
+    digest = current['release_digest']
+    answers(app, digest)
+    print(json.dumps({'release_digest': digest}))
 
 
 def evidence():
@@ -1378,4 +1464,4 @@ def evidence():
 if __name__ == '__main__':
     stage, arguments = sys.argv[1], sys.argv[2:]
     {'bootstrap': bootstrap, 'base': base, 'execute': execute, 'after': after, 'interrupted': interrupted,
-     'reset': reset, 'cases': cases, 'evidence': evidence}[stage](*arguments)
+     'reset': reset, 'cases': cases, 'fixture-ready': fixture_ready, 'evidence': evidence}[stage](*arguments)

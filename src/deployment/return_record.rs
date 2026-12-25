@@ -4,6 +4,7 @@ use super::{
     MAX_DOCUMENT_BYTES,
     capacity::Allocation,
     controller,
+    model::{Limits, ResourceControls},
     store::{self, Installed, Operation, Store},
     validation::*,
 };
@@ -50,6 +51,14 @@ pub struct Backup {
     pub operation_id: String,
 }
 
+/// The kernel allocation of the previous release before any deployment effects.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct KernelAllocation {
+    pub limits: Limits,
+    pub controls: ResourceControls,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Return {
@@ -67,6 +76,8 @@ pub struct Return {
     pub backup: Option<Backup>,
     /// The capacity of the previous release, to put back.
     pub allocation: Option<Allocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) kernel_allocation: Option<KernelAllocation>,
     /// Known before the stop: this deployment has no return, and why.
     pub impossible: Option<String>,
     /// Why the previous release does not run again.
@@ -104,6 +115,7 @@ impl Return {
             previous_release_digest: previous.map(|r| r.release_digest.clone()),
             backup: None,
             allocation: None,
+            kernel_allocation: None,
             impossible: None,
             reason: None,
             unproven: false,
@@ -144,6 +156,14 @@ impl Return {
                 && (self.state == State::Held) == self.reason.is_some(),
             "invalid return record"
         );
+        if let Some(allocation) = &self.kernel_allocation {
+            ensure!(
+                self.goal == Goal::PreviousRelease,
+                "unexpected return kernel allocation"
+            );
+            allocation.limits.validate()?;
+            allocation.controls.validate(&allocation.limits)?;
+        }
         Ok(())
     }
 

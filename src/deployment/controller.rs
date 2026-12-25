@@ -533,7 +533,7 @@ impl Coordinator {
                         // After effects began, an operation ends as failed only
                         // when its backend proved it settled: a standalone
                         // backup, in `jobs`, that left nothing behind, or a
-                        // deployment or start after which the instance is as it
+                        // deployment, start or restart after which the instance is as it
                         // was before. The record above is durable
                         // first, so a crash before the save below leaves a
                         // live operation that startup marks for owner
@@ -542,7 +542,7 @@ impl Coordinator {
                             "backup" => {
                                 operation.phase == "jobs" && error.is_some_and(failure::settled)
                             }
-                            "deploy" | "start" => error.is_some_and(failure::returned),
+                            "deploy" | "start" | "restart" => error.is_some_and(failure::returned),
                             // The interrupted operation still says what the
                             // instance needs, and it stays unresolved.
                             "recover" => job.internal,

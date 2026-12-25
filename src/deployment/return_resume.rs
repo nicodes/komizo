@@ -277,7 +277,6 @@ fn check(
         if document.release.workload.services.contains_key(&name) {
             start_service(
                 store,
-                policy,
                 &mut current,
                 document,
                 &name,
