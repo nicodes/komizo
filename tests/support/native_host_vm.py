@@ -864,7 +864,8 @@ def backup_retention_trial(guest, directory, baseline, candidate, key, sources):
         guest.command(f"echo '{expected}  /usr/local/bin/komizo-box.next' | sha256sum -c -"
                       ' && chmod 755 /usr/local/bin/komizo-box.next'
                       ' && mv /usr/local/bin/komizo-box.next /usr/local/bin/komizo-box'
-                      ' && rc-service komizo-dns restart && rc-service komizo-controller restart')
+                      ' && rc-service komizo-dns restart && rc-service komizo-expiry restart'
+                      ' && rc-service komizo-controller restart')
 
     def backup():
         result = submit('backup', release)
