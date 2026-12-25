@@ -780,7 +780,8 @@ pub fn status() -> Result<Value> {
         instances.push(instance);
     }
     let observed_at = controller::now()?;
-    let backups = super::retention::backup_exports::totals(&store, observed_at)?;
+    // An unreadable operation record must not hide the rest of the status.
+    let backups = super::retention::backup_exports::totals(&store, observed_at).ok();
     Ok(
         json!({"kind":"komizo.status","version":1,"observed_at":observed_at,"host":{"boot_id":bounded_text(std::path::Path::new("/proc/sys/kernel/random/boot_id")).map(|s|s.trim().to_owned()),"resources":physical_resources(),"storage":storage_resources()?,"controller_resources":cgroup_resources(&super::cgroups::pool_group(super::cgroups::Pool::Control).path()),"proxy_resources":cgroup_resources(&super::cgroups::pool_group(super::cgroups::Pool::Proxy).path())},"instances":instances,"backups":backups}),
     )

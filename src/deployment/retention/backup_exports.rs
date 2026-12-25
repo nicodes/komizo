@@ -239,12 +239,19 @@ fn inventory(store: &Store) -> Result<Vec<Operation>> {
         .collect()
 }
 
-fn collect(store: &Store, application: &str, deadline: Instant) -> Result<Vec<String>> {
+/// The newest three count for one instance, so that backups of another instance
+/// of the application cannot push them out.
+fn collect(
+    store: &Store,
+    application: &str,
+    instance: &str,
+    deadline: Instant,
+) -> Result<Vec<String>> {
     let now = controller::now()?;
     let operations = inventory(store)?;
     let mut captures: Vec<_> = operations
         .iter()
-        .filter(|op| op.application == application)
+        .filter(|op| op.application == application && op.instance == instance)
         .filter_map(|op| capture(store, op, now).ok().flatten())
         .collect();
     captures.sort_unstable_by_key(|c| std::cmp::Reverse(c.at));
@@ -306,7 +313,7 @@ pub(in crate::deployment) fn confirm(
         }
     }
     let _collection = staging_lease(store, deadline)?;
-    collect(store, &request.application, deadline)
+    collect(store, &request.application, &request.instance, deadline)
 }
 
 #[derive(Default, Serialize)]

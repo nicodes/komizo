@@ -79,6 +79,10 @@ impl Fixture {
     }
 
     fn backup(&self, index: u8, at: i64) {
+        self.backup_in(index, at, INSTANCE);
+    }
+
+    fn backup_in(&self, index: u8, at: i64, instance: &str) {
         let snapshot = format!("synthetic sealed bytes {index}");
         let checksum = document_digest(snapshot.as_bytes());
         let receipt = canonical(&json!({
@@ -100,6 +104,7 @@ impl Fixture {
             }
         });
         let mut operation = self.operation(index);
+        operation.instance = instance.into();
         operation.backup = Some(Backup {
             status: "ready".into(),
             release_digest: Some(release()),
@@ -204,6 +209,19 @@ fn removes_only_older_confirmed_snapshots_and_keeps_the_records() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn newer_backups_of_another_instance_do_not_count_toward_three() {
+    let f = Fixture::new();
+    for index in 6..=8 {
+        f.backup_in(index, f.now - 50 + i64::from(index), "preview");
+    }
+    for index in 1..=5 {
+        confirm(&f.store, &f.request(index), deadline()).unwrap();
+    }
+    assert!((3..=8).all(|index| f.local(index)));
+    assert!(!f.local(1) && !f.local(2));
 }
 
 #[test]
