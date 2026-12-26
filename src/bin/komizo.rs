@@ -1,27 +1,38 @@
+#[path = "komizo/help.rs"]
+mod help;
 mod packet;
+
+use std::{ffi::OsString, io::Write};
 
 fn main() {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if arguments.first().is_some_and(|arg| arg == "packet") {
-        if let Err(error) = packet::run(&arguments[1..]) {
-            eprintln!("komizo: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.is_empty() || args == ["--help"] || args == ["-h"] {
-        print!("{}", komizo::deployment::operator::USAGE);
-        return;
-    }
-    let mut output = std::io::stdout();
-    let result = if matches!(args[0].as_str(), "release" | "application") {
-        komizo::deployment::commands::offline(&args, &mut output)
-    } else {
-        komizo::deployment::operator::run(&args, &mut output)
-    };
-    if let Err(error) = result {
+    if let Err(error) = run(&arguments, &mut std::io::stdout()) {
         eprintln!("komizo: {error}");
         std::process::exit(1);
+    }
+}
+
+fn run(arguments: &[OsString], output: &mut dyn Write) -> anyhow::Result<()> {
+    if help::requested(arguments, output)? {
+        return Ok(());
+    }
+    if arguments[0] == "packet" {
+        return packet::run(&arguments[1..]).map_err(|error| anyhow::anyhow!("{error}"));
+    }
+    let mut args = arguments
+        .iter()
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow::anyhow!("command arguments must be UTF-8"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if matches!(args[0].as_str(), "--version" | "-V") {
+        args[0] = "version".to_owned();
+    }
+    if matches!(args[0].as_str(), "release" | "application") {
+        komizo::deployment::commands::offline(&args, output)
+    } else {
+        komizo::deployment::operator::run(&args, output)
     }
 }

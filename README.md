@@ -1,4 +1,4 @@
-<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 1c50d32ab40852eca90e38b2b2db344d05fc621b1aa6dac43e2fd4e1623713b7 -->
+<!-- Generated from private documentation source. Do not edit directly. Source SHA256: 95cca7d26477e7baeaa170113636eb1da4d7b7b8639a57336d3e0a99a9c47ebd -->
 
 # komizo
 
@@ -17,6 +17,20 @@ curl -fsSL https://komizo.dev/install | sh
 The installer requires an authenticated GitHub CLI session for release attestation verification. It verifies the selected archive checksum and signing workflow, then atomically installs `komizo` to `~/.local/bin`. It starts no services.
 
 The four owner archives contain the workstation-native client. Linux host executors and audited Caddy executables with build receipts are separate release assets. Host installation uses verified executable artifacts; it requires no source compiler on the server.
+
+## Get CLI help
+
+Run `komizo --help` to list the commands. Put `--help` or `-h` after a command or subcommand to see its arguments. You can also run `komizo help COMMAND [SUBCOMMAND]`.
+
+```sh
+komizo packet plan --help
+komizo help operation show
+komizo release validate -h
+komizo recover --help
+komizo --version
+```
+
+Help does not read input files, write files, or connect to a host. `komizo version`, `komizo --version` and `komizo -V` print the same version.
 
 ## Operate a host
 
