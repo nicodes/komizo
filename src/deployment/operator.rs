@@ -9,8 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const USAGE: &str = "komizo -- native owner client\n\n  komizo packet plan MANIFEST OUTPUT [--preview-instance pr-N]\n  komizo packet build MANIFEST OUTPUT [--preview-instance pr-N] [--format json]\n  komizo packet verify DIRECTORY SOURCE [--format json]\n  komizo application validate FILE\n  komizo release validate FILE\n  komizo release render FILE --assets-root DIR [--upstreams FILE] [--http]\n  komizo status --host HOST [--identity PATH]\n  komizo inspect|start|stop|restart|backup --host HOST --application APP [--instance production]\n  komizo recover --host HOST --application APP --operation OPERATION_ID [--write-evidence FILE|--evidence FILE]\n  komizo logs --host HOST --application APP --service SERVICE_OR_JOB\n  komizo operations --host HOST [--application APP] [--unresolved|--failed]\n  komizo operation show OPERATION_ID --host HOST [--stderr]\n  komizo request --host HOST --file REQUEST.json\n  komizo capabilities\n  komizo version\n\nRestart applies the current resource limits to the same installed release.\nSSH uses the owner's root identity and strict known-host verification.\n";
-
 fn options(args: &[String]) -> Result<BTreeMap<&str, &str>> {
     ensure!(
         args.len().is_multiple_of(2),
