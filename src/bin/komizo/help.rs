@@ -8,12 +8,14 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     (
         "packet plan",
         " MANIFEST OUTPUT [--preview-instance pr-N] [--format json]",
-        "Check the inputs for a delivery packet locally. This command writes no packet or output files.",
+        "Check the inputs for a delivery packet locally. This command writes no packet or output files.\n\
+         JSON manifest errors give a reason and next step, with a syntax location when available.",
     ),
     (
         "packet build",
         " MANIFEST OUTPUT [--preview-instance pr-N] [--format json]",
-        "Build a delivery packet from a clean, committed checkout.",
+        "Build a delivery packet from a clean, committed checkout.\n\
+         Use --format json for the same manifest diagnostics as packet plan.",
     ),
     (
         "packet verify",

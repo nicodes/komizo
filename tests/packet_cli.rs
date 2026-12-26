@@ -67,7 +67,7 @@ fn checkout(manifest: &str) -> tempfile::TempDir {
             "Add packet fixture",
         ],
     );
-    for tool in ["gh", "komizo-box"] {
+    for tool in ["gh", "komizo-box", "ssh"] {
         let path = root.join(tool);
         fs::write(
             &path,
@@ -332,6 +332,81 @@ fn packet_preflight_reports_inputs_without_building_or_using_github() {
     assert_eq!(result["result"]["missing_inputs"], json!(["site"]));
     assert!(result["result"]["prerequisites"]["repository_id_lookup"].is_null());
     assert!(result["result"]["next_argv"].is_null());
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(!root.join("packets").exists());
+    assert!(!root.join("external-tool-called").exists());
+}
+
+#[test]
+fn packet_manifest_diagnostics_are_safe_and_shared() {
+    for (manifest, path, reason, next_step, position) in [
+        (
+            MANIFEST.to_owned(),
+            "sample-absent.toml",
+            "manifest_missing",
+            "Select the path",
+            None,
+        ),
+        (
+            "# sample-input-marker\nversion = @\n".to_owned(),
+            "packet.toml",
+            "invalid_toml",
+            "Fix the TOML syntax",
+            Some((2, 11)),
+        ),
+        (
+            format!("{MANIFEST}\n[renderer]\ntag = 'sample-input-marker'\n"),
+            "packet.toml",
+            "retired_renderer",
+            "Remove the renderer setting",
+            None,
+        ),
+        (
+            format!("{MANIFEST}\nsample-input-marker = true\n"),
+            "packet.toml",
+            "manifest_invalid",
+            "Check that the manifest",
+            None,
+        ),
+    ] {
+        let checkout = checkout(&manifest);
+        let root = checkout.path();
+        let index = fs::read(root.join(".git/index")).unwrap();
+        let plan = packet_report(
+            komizo(root, &["packet", "plan", path, "packets/out"]),
+            false,
+        );
+        let build = packet_report(
+            komizo(
+                root,
+                &["packet", "build", path, "packets/out", "--format", "json"],
+            ),
+            false,
+        );
+        let error = &plan["error"];
+        assert_eq!(error, &build["error"]);
+        assert_eq!(error["code"], "invalid_manifest");
+        assert_eq!(error["reason"], reason);
+        assert!(error["next_step"].as_str().unwrap().starts_with(next_step));
+        if let Some((line, column)) = position {
+            assert_eq!(error["line"], line);
+            assert_eq!(error["column"], column);
+        } else {
+            assert!(error.get("line").is_none());
+            assert!(error.get("column").is_none());
+        }
+        for private_value in [
+            path,
+            "packets/out",
+            "sample-input-marker",
+            "example/fixture",
+        ] {
+            assert!(!plan.to_string().contains(private_value), "{plan}");
+        }
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert!(!root.join("packets").exists());
+        assert!(!root.join("external-tool-called").exists());
+    }
 }
 
 #[test]

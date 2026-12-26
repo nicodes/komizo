@@ -81,14 +81,6 @@ struct Manifest {
     stateful_contract_source: Option<String>,
 }
 
-fn read_manifest(path: &str, bytes: &[u8]) -> Result<Manifest> {
-    let document = parse_toml(path, std::str::from_utf8(bytes)?)?;
-    if document.get("renderer").is_some() {
-        return Err("Remove the [renderer] pin from the packet manifest. Komizo validates releases with its integrated renderer.".into());
-    }
-    Ok(document.try_into()?)
-}
-
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -119,6 +111,44 @@ struct PacketFailure {
     code: &'static str,
     message: &'static str,
     reason: Box<dyn std::error::Error>,
+    manifest_reason: Option<ManifestReason>,
+}
+
+#[derive(Debug)]
+enum ManifestReason {
+    Missing,
+    Syntax(Option<(usize, usize)>),
+    RetiredRenderer,
+    Other,
+}
+
+impl ManifestReason {
+    fn add_details(&self, error: &mut Value) {
+        let (reason, next_step) = match self {
+            Self::Missing => (
+                "manifest_missing",
+                "Select the path of a committed packet manifest.",
+            ),
+            Self::Syntax(_) => (
+                "invalid_toml",
+                "Fix the TOML syntax in the packet manifest and commit the change.",
+            ),
+            Self::RetiredRenderer => (
+                "retired_renderer",
+                "Remove the renderer setting from the packet manifest and commit the change.",
+            ),
+            Self::Other => (
+                "manifest_invalid",
+                "Check that the manifest is a committed version 1 TOML file with valid packet fields.",
+            ),
+        };
+        error["reason"] = json!(reason);
+        error["next_step"] = json!(next_step);
+        if let Self::Syntax(Some((line, column))) = self {
+            error["line"] = json!(line);
+            error["column"] = json!(column);
+        }
+    }
 }
 
 impl std::fmt::Display for PacketFailure {
@@ -138,6 +168,7 @@ fn stage<T>(
         code,
         message,
         reason,
+        manifest_reason: (code == "invalid_manifest").then_some(ManifestReason::Other),
     })
 }
 
@@ -176,10 +207,14 @@ pub(super) fn run(args: &[OsString]) -> Result<()> {
             println!("{}", value[key].as_str().ok_or("Missing packet result")?);
         }
         Err(error) if json_output => {
+            let mut details = json!({"code": error.code, "message": error.message});
+            if let Some(reason) = error.manifest_reason {
+                reason.add_details(&mut details);
+            }
             println!(
                 "{}",
                 json!({"kind": "komizo.packet", "version": 1, "operation": operation, "ok": false,
-                "error": {"code": error.code, "message": error.message}})
+                "error": details})
             );
             std::process::exit(1);
         }
@@ -249,6 +284,57 @@ struct PacketInputs {
     artifacts: BTreeMap<String, String>,
 }
 
+fn load_manifest(root: &Path, revision: &str, path: &str) -> Outcome<(Manifest, String)> {
+    let failure = |manifest_reason, reason| PacketFailure {
+        code: "invalid_manifest",
+        message: "Use a committed version 1 packet manifest without a renderer pin.",
+        reason,
+        manifest_reason: Some(manifest_reason),
+    };
+    let bytes = tracked_bytes(root, revision, path, DOCUMENT_BYTES).map_err(|error| {
+        let missing = checkout_path(root, path).is_ok_and(|file| {
+            file.symlink_metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        });
+        let reason = if missing {
+            ManifestReason::Missing
+        } else {
+            ManifestReason::Other
+        };
+        failure(reason, error)
+    })?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| failure(ManifestReason::Other, error.into()))?;
+    let document: toml::Value = toml::from_str(text).map_err(|error: toml::de::Error| {
+        let position = error.span().and_then(|span| {
+            let prefix = text.get(..span.start.min(text.len()))?;
+            let line = 1 + prefix.bytes().filter(|&byte| byte == b'\n').count();
+            let column = 1 + prefix.rsplit('\n').next()?.chars().count();
+            Some((line, column))
+        });
+        failure(
+            ManifestReason::Syntax(position),
+            format!("{path}: {error}").into(),
+        )
+    })?;
+    if document.get("renderer").is_some() {
+        return Err(failure(
+            ManifestReason::RetiredRenderer,
+            "Remove the [renderer] pin from the packet manifest. Komizo validates releases with its integrated renderer.".into(),
+        ));
+    }
+    let manifest: Manifest = document
+        .try_into()
+        .map_err(|error: toml::de::Error| failure(ManifestReason::Other, error.into()))?;
+    if manifest.version != 1 || manifest.files.len() > MEMBERS - 2 {
+        return Err(failure(
+            ManifestReason::Other,
+            "Expected a version 1 manifest with a bounded file list".into(),
+        ));
+    }
+    Ok((manifest, document_digest(&bytes)))
+}
+
 fn prepare(
     root: &Path,
     manifest_path: &str,
@@ -266,19 +352,7 @@ fn prepare(
         "invalid_checkout",
         "Use an unchanged, committed checkout with local Git objects.",
     )?;
-    let read = || -> Result<(Manifest, String)> {
-        let bytes = tracked_bytes(root, &revision, manifest_path, DOCUMENT_BYTES)?;
-        let manifest = read_manifest(manifest_path, &bytes)?;
-        if manifest.version != 1 || manifest.files.len() > MEMBERS - 2 {
-            return Err("Expected a version 1 manifest with a bounded file list".into());
-        }
-        Ok((manifest, document_digest(&bytes)))
-    };
-    let (manifest, manifest_digest) = stage(
-        read(),
-        "invalid_manifest",
-        "Use a committed version 1 packet manifest without a renderer pin.",
-    )?;
+    let (manifest, manifest_digest) = load_manifest(root, &revision, manifest_path)?;
     let repo = || -> Result<(String, Option<String>)> {
         let repository = source_repository(root)?;
         let id = context_repository_id(&repository)?;
